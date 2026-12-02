@@ -138,6 +138,7 @@ fun DesktopStatisticsSurface(
     onOpenArtist: (String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     modifier: Modifier = Modifier,
+    wrappedBanner: (@Composable () -> Unit)? = null,
 ) {
     val visibleTopSongs = remember(model.topSongs) { model.topSongs.take(20) }
     val visibleTopArtists = remember(model.topArtists) { model.topArtists.take(12) }
@@ -149,6 +150,11 @@ fun DesktopStatisticsSurface(
                 selectedRange = selectedRange,
                 onRangeSelected = onRangeSelected,
             )
+            wrappedBanner?.let { banner ->
+                Box(Modifier.padding(horizontal = 24.dp, vertical = 6.dp)) {
+                    banner()
+                }
+            }
             StatisticsEmptyState(Modifier.fillMaxWidth().weight(1f))
         }
         return
@@ -164,6 +170,14 @@ fun DesktopStatisticsSurface(
                 selectedRange = selectedRange,
                 onRangeSelected = onRangeSelected,
             )
+        }
+
+        if (wrappedBanner != null) {
+            item(key = "statistics_wrapped_banner") {
+                Box(Modifier.padding(horizontal = 24.dp, vertical = 4.dp)) {
+                    wrappedBanner()
+                }
+            }
         }
 
         item(key = "statistics_summary") {

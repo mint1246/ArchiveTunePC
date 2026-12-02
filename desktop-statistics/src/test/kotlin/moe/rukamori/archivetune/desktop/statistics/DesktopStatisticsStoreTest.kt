@@ -174,6 +174,25 @@ class DesktopStatisticsStoreTest {
         }
     }
 
+    @Test
+    fun availableYearsAndEarliestTrackSupportWrappedQueries() {
+        val file = Files.createTempDirectory("archivetune-statistics-wrapped").resolve("statistics.json")
+        val y2025 = Instant.parse("2025-11-15T18:30:00Z").toEpochMilli()
+        val y2026First = Instant.parse("2026-01-01T02:15:00Z").toEpochMilli()
+        val y2026Later = Instant.parse("2026-06-10T10:00:00Z").toEpochMilli()
+        DesktopStatisticsStore(file, ZoneOffset.UTC, StatisticsWriteMode.Immediate).use { store ->
+            store.recordAudible(SONG_TWO, y2025, 60_000L, y2025 + 30_000L)
+            store.recordAudible(SONG_ONE, y2026First, 90_000L, y2026First + 30_000L)
+            store.recordAudible(SONG_TWO, y2026Later, 120_000L, y2026Later + 30_000L)
+
+            assertEquals(listOf(2026, 2025), store.availableYears())
+            val start2026 = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
+            val end2026 = Instant.parse("2027-01-01T00:00:00Z").toEpochMilli()
+            val intro = store.earliestTrack(StatisticsRange.between(start2026, end2026))
+            assertEquals(SONG_ONE.id, intro?.first?.id)
+        }
+    }
+
     private companion object {
         val SONG_ONE = StatisticsSongMetadata(
             id = "song-1",

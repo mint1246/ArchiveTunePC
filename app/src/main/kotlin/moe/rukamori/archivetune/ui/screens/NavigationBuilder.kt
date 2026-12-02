@@ -151,6 +151,7 @@ fun NavGraphBuilder.navigationBuilder(
             },
             onOpenArtist = { artistId -> navController.navigate("artist/$artistId") },
             onOpenAlbum = { albumId -> navController.navigate("album/$albumId") },
+            onOpenWrapped = { navController.navigate("year_in_music") },
         )
     }
     composable("stems") {

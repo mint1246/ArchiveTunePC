@@ -143,6 +143,12 @@ fun ArchiveTuneApp(controller: MusicController) {
                         controller = controller,
                         onBack = { route = "main" },
                         onOpenFriends = { route = "main"; page = "Friends" },
+                        onOpenWrapped = { route = "wrapped" },
+                        modifier = Modifier.weight(1f),
+                    )
+                    displayed.route == "wrapped" -> SharedWrappedScreen(
+                        controller = controller,
+                        onClose = { route = "main" },
                         modifier = Modifier.weight(1f),
                     )
                     displayed.route == "history" -> AndroidHistoryContent(controller, { route = "main" }, Modifier.weight(1f))
@@ -203,15 +209,18 @@ fun ArchiveTuneApp(controller: MusicController) {
                 Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 12.dp, bottom = if (track == null) 100.dp else 174.dp)) {
                 FloatingActionButton(onClick = { more = true }) { Icon(painterResource(Res.drawable.more_horiz), "more") }
                 DropdownMenu(more, { more = false }) {
+                    DropdownMenuItem(text = { Text("2026 Wrapped") }, onClick = { more = false; route = "wrapped" })
                     DropdownMenuItem(text = { Text("Refresh") }, onClick = { more = false; controller.loadHome(true) })
                     DropdownMenuItem(text = { Text("Search") }, onClick = { more = false; page = "Search"; route = "query" })
                 }
             }
             }
-            AndroidPlayerHost(controller, expanded = playerOpen, onExpandedChange = { playerOpen = it }, modifier = Modifier.zIndex(1f),
-                navigationProximity = navProximity,
-                collapsedBottomInset = bottomInset + navHeight + 14.dp * navProximity,
-                onProgressChange = { playerProgress = it }, onPresenceChange = { playerPresence = it })
+            if (route != "wrapped") {
+                AndroidPlayerHost(controller, expanded = playerOpen, onExpandedChange = { playerOpen = it }, modifier = Modifier.zIndex(1f),
+                    navigationProximity = navProximity,
+                    collapsedBottomInset = bottomInset + navHeight + 14.dp * navProximity,
+                    onProgressChange = { playerProgress = it }, onPresenceChange = { playerPresence = it })
+            }
             AndroidPlaybackErrorDialog(controller)
         }
     }

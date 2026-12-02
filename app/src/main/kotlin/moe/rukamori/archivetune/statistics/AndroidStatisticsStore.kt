@@ -276,6 +276,53 @@ class AndroidStatisticsStore(
         return result
     }
 
+    /** Distinct local calendar years with recorded listening data, newest first. */
+    fun queryAvailableYears(): List<Int> {
+        val db = writableDb()
+        val years = LinkedHashSet<Int>()
+        db.query(
+            "SELECT DISTINCT hourStartEpochMs FROM $TABLE_HOUR WHERE listeningTimeMs > 0 OR playCount > 0",
+            emptyArray(),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val epochMs = cursor.getLong(0)
+                years += java.time.Instant.ofEpochMilli(epochMs).atZone(zoneId).year
+            }
+        }
+        return years.sortedDescending()
+    }
+
+    /** Earliest recorded song (with its local bucket start timestamp) in [range]. */
+    fun queryEarliestSong(range: AndroidStatisticsEpochRange): Pair<AndroidStatisticsMedia, Long>? {
+        val db = writableDb()
+        val where = rangeWhere(range, "h")
+        val args = rangeArgs(range)
+        val sql =
+            """
+            SELECT s.songId, s.title, s.artworkUrl, h.hourStartEpochMs
+            FROM $TABLE_HOUR h
+            JOIN $TABLE_SONG s ON s.songId = h.songId
+            $where
+            ORDER BY h.hourStartEpochMs ASC
+            LIMIT 1
+            """.trimIndent()
+        db.query(sql, args.toTypedArray()).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val songId = cursor.getString(0)
+                val media =
+                    AndroidStatisticsMedia(
+                        stableId = songId,
+                        title = cursor.getString(1),
+                        subtitle = artistText(db, songId),
+                        artworkUrl = cursor.getStringOrNull(2),
+                        target = AndroidStatisticsTarget.Song(songId),
+                    )
+                return media to cursor.getLong(3)
+            }
+        }
+        return null
+    }
+
     private fun upsertMetadata(
         db: SupportSQLiteDatabase,
         song: AndroidStatisticsSong,

@@ -52,6 +52,7 @@ dependencies {
     implementation(project(":desktop-settings"))
     implementation(project(":sdk-lifecycle"))
     implementation(project(":update-sdk"))
+    implementation(project(":statistics-sdk"))
     implementation(project(":desktop-statistics"))
     implementation(project(":desktop-audio-analysis"))
     implementation(project(":desktop-audio-analysis-runtime"))

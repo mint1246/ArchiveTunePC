@@ -113,6 +113,7 @@ internal fun AndroidFullSettingsContent(
     controller: MusicController,
     onBack: () -> Unit,
     onOpenFriends: () -> Unit,
+    onOpenWrapped: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val library = controller.library?.collectAsState()?.value
@@ -121,7 +122,12 @@ internal fun AndroidFullSettingsContent(
     var page by rememberSaveable { mutableStateOf("Settings") }
 
     if (page == "Statistics") {
-        AndroidStatisticsContent(controller = controller, onBack = { page = "Settings" }, modifier = modifier)
+        AndroidStatisticsContent(
+            controller = controller,
+            onBack = { page = "Settings" },
+            onOpenWrapped = onOpenWrapped,
+            modifier = modifier,
+        )
         return
     }
 

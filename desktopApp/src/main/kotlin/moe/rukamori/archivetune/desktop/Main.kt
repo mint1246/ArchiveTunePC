@@ -279,6 +279,7 @@ fun main() {
                 }
                 var showLyrics by remember { mutableStateOf(false) }
                 var showStems by remember { mutableStateOf(false) }
+                var showWrapped by remember { mutableStateOf(false) }
                 var showQueue by remember { mutableStateOf(false) }
                 var showDevices by remember { mutableStateOf(false) }
                 var hasEnteredLyrics by remember { mutableStateOf(false) }
@@ -392,6 +393,17 @@ fun main() {
                         )
                     }
                 }
+                val wrappedContent: @Composable (Modifier, Boolean) -> Unit = remember {
+                    { modifier, _ ->
+                        moe.rukamori.archivetune.desktop.ui.DesktopWrappedHost(
+                            services = musicServices,
+                            browse = browse,
+                            beatPulse = beatPulseProvider,
+                            onClose = { showWrapped = false },
+                            modifier = modifier,
+                        )
+                    }
+                }
                 DisposableEffect(window) {
                     musicServices.attachWindowsMediaWindow(window)
                     val previousMinimum = window.minimumSize
@@ -419,13 +431,23 @@ fun main() {
                         windowDragModifier = windowDragModifier,
                         windowControls = windowControls,
                         immersiveContent = when {
+                            showWrapped -> wrappedContent
                             showStems -> stemContent
                             showLyrics -> lyricsContent
                             else -> null
                         },
-                        immersiveTitle = if (showStems) "Stem player" else "Lyrics",
-                        immersiveDescription = if (showStems) "4-track stem mix" else "Immersive now playing",
+                        immersiveTitle = when {
+                            showWrapped -> "Wrapped"
+                            showStems -> "Stem player"
+                            else -> "Lyrics"
+                        },
+                        immersiveDescription = when {
+                            showWrapped -> "Your ArchiveTune Wrapped"
+                            showStems -> "6-track stem mix"
+                            else -> "Immersive now playing"
+                        },
                         onDismissImmersive = {
+                            showWrapped = false
                             showLyrics = false
                             showStems = false
                         },
@@ -479,6 +501,11 @@ fun main() {
                                 onOpenChat = { friend -> openChatFriendId = friend.id },
                                 onOpenDevices = { showDevices = true },
                                 onBeatVisualPreferencesChanged = beatSync::setVisualPreferences,
+                                onOpenWrapped = {
+                                    showLyrics = false
+                                    showStems = false
+                                    showWrapped = true
+                                },
                                 modifier = modifier,
                             )
                         },

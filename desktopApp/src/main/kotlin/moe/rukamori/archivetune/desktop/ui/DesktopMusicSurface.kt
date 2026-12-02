@@ -360,7 +360,7 @@ internal class DesktopBrowseController(
 }
 
 @Composable
-internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, modifier: Modifier = Modifier) {
+internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, onOpenWrapped: () -> Unit = {}, modifier: Modifier = Modifier) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val playlistMutations = remember(services, browse, scope) {
         services.playlistMutations(object : DesktopPlaylistBrowseEffects {
@@ -687,6 +687,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 onAddToQueue = ::enqueueSong,
                 onAddToPlaylist = ::choosePlaylist,
                 onSetLiked = ::setLiked,
+                onOpenWrapped = onOpenWrapped,
                 modifier = modifier,
             )
             moe.rukamori.archivetune.desktop.state.DesktopDestination.EXPLORE -> DesktopExploreSurface(
@@ -714,6 +715,10 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                         presentation.songsById[id]?.toSongItem()?.let(::open)
                     }
                 }
+                val wrappedBannerReport = remember(statisticsRevision) {
+                    val period = services.statistics.defaultWrappedPeriod()
+                    services.statistics.wrappedPresentation(period).report
+                }
                 DesktopStatisticsSurface(
                     model = presentation.model,
                     selectedRange = statisticsRange,
@@ -725,6 +730,14 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                     },
                     onOpenAlbum = { id ->
                         presentation.albumTargets[id]?.let { browse.openAlbum(it, scope) }
+                    },
+                    wrappedBanner = {
+                        DesktopWrappedBannerCard(
+                            periodLabel = wrappedBannerReport.period.displayLabel,
+                            totalMinutes = wrappedBannerReport.totalMinutes,
+                            topArtistName = wrappedBannerReport.topArtist?.title,
+                            onOpenWrapped = onOpenWrapped,
+                        )
                     },
                     modifier = modifier,
                 )

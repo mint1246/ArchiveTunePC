@@ -323,6 +323,28 @@ class DesktopStatisticsStore(
         }
     }
 
+    /** Distinct local calendar years that contain recorded listening activity, newest first. */
+    fun availableYears(): List<Int> = lock.withLock {
+        hours.entries
+            .asSequence()
+            .filter { (_, bySong) -> bySong.values.any { it.listeningTimeMs > 0L || it.playCount > 0L } }
+            .map { (hourStart, _) -> Instant.ofEpochMilli(hourStart).atZone(zoneId).year }
+            .toCollection(LinkedHashSet())
+            .sortedDescending()
+    }
+
+    /** Earliest recorded song (with its local bucket start timestamp) in the requested [range]. */
+    fun earliestTrack(range: StatisticsRange = StatisticsRange.All): Pair<StatisticsSongMetadata, Long>? = lock.withLock {
+        for ((hourStart, bySong) in selectedHoursLocked(range)) {
+            val active = bySong.entries.firstOrNull { (_, measure) ->
+                measure.listeningTimeMs > 0L || measure.playCount > 0L
+            } ?: continue
+            val metadata = songs[active.key] ?: StatisticsSongMetadata(active.key, active.key)
+            return@withLock metadata to hourStart
+        }
+        null
+    }
+
     /** Forces the latest in-memory state to disk and reports any persistence failure. */
     fun flush(): Result<Unit> = lock.withLock {
         pendingWrite?.cancel(false)

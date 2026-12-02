@@ -43,6 +43,7 @@ import org.jetbrains.compose.resources.painterResource
 internal fun AndroidStatisticsContent(
     controller: MusicController,
     onBack: () -> Unit,
+    onOpenWrapped: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val library = controller.library?.collectAsState()?.value
@@ -106,6 +107,12 @@ internal fun AndroidStatisticsContent(
                             },
                         )
                     }
+                    SharedWrappedLaunchBanner(
+                        totalMinutes = (overview.totalListeningMs / 60_000L).coerceAtLeast(0L),
+                        topArtistName = overview.topArtists.firstOrNull()?.title,
+                        onOpenWrapped = onOpenWrapped,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
                 }
             }
 

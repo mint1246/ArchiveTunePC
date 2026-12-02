@@ -91,11 +91,21 @@ fun DesktopHomeSurface(
     onAddToQueue: (SongItem) -> Unit,
     onAddToPlaylist: (SongItem) -> Unit,
     onSetLiked: (SongItem, Boolean) -> Unit,
+    onOpenWrapped: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val playbackIdentity = rememberPlaybackIdentity(services.playback)
     val accountState by services.account.state.collectAsState()
     val homeSnapshot by services.homeStore.snapshot.collectAsState()
+    val statsRevision by services.statistics.revision.collectAsState()
+    val wrappedBannerReport = remember(statsRevision, onOpenWrapped) {
+        if (onOpenWrapped == null) {
+            null
+        } else {
+            val period = services.statistics.defaultWrappedPeriod()
+            services.statistics.wrappedPresentation(period).report.takeIf { it.hasData }
+        }
+    }
     val remoteState by services.homeRepository.state.collectAsState()
     val similarRecommendations by services.similarRecommendations.collectAsState()
     val scope = rememberCoroutineScope()
@@ -245,6 +255,18 @@ fun DesktopHomeSurface(
                 if (chips.isNotEmpty()) {
                     item(key = "home_category_chips") {
                         HomeCategoryChips(chips = chips, selectedChip = selectedChip, onChipSelected = ::selectChip)
+                    }
+                }
+
+                if (onOpenWrapped != null && wrappedBannerReport != null) {
+                    item(key = "home_wrapped_banner") {
+                        DesktopWrappedBannerCard(
+                            periodLabel = wrappedBannerReport.period.displayLabel,
+                            totalMinutes = wrappedBannerReport.totalMinutes,
+                            topArtistName = wrappedBannerReport.topArtist?.title,
+                            onOpenWrapped = onOpenWrapped,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+                        )
                     }
                 }
 

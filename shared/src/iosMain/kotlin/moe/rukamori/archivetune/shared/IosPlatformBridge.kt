@@ -18,7 +18,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import platform.CoreGraphics.CGPointMake
 import platform.CoreGraphics.CGRect
+import platform.CoreGraphics.CGRectMake
+import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSCachesDirectory
 import platform.Foundation.NSData
@@ -34,6 +37,7 @@ import platform.Foundation.dataTaskWithURL
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUUID
 import platform.Foundation.NSUserDomainMask
+import platform.Foundation.dataWithContentsOfURL
 import platform.Foundation.create
 import platform.Foundation.stringWithContentsOfFile
 import platform.Foundation.writeToFile
@@ -50,6 +54,9 @@ import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 internal class IosPlatformBridge : MusicPlatformBridge {
     override val canShare: Boolean = true
@@ -361,6 +368,173 @@ internal class IosPlatformBridge : MusicPlatformBridge {
 
     override fun clearAudioCache() {
         clearDirectory(cachesSubdir("audio_cache"))
+    }
+
+    override suspend fun postWrappedStory(
+        card: WrappedStoryCardPayload,
+        preferInstagram: Boolean,
+    ): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            val artwork = card.artworkUrl?.let { urlStr ->
+                val url = NSURL(string = urlStr) ?: return@let null
+                val data = NSData.dataWithContentsOfURL(url) ?: return@let null
+                UIImage.imageWithData(data)
+            }
+            val image = renderWrappedStoryUiImage(card, artwork)
+            val pngData = UIImagePNGRepresentation(image)
+                ?: error("Could not encode Wrapped Story image")
+
+            suspendCancellableCoroutine<String> { cont ->
+                dispatch_async(dispatch_get_main_queue()) {
+                    val igUrl = NSURL(string = "instagram-stories://share")
+                    if (preferInstagram && igUrl != null && UIApplication.sharedApplication.canOpenURL(igUrl)) {
+                        val item: Map<Any?, Any> = mapOf(
+                            "com.instagram.sharedSticker.backgroundImage" to pngData,
+                            "com.instagram.sharedSticker.backgroundTopColor" to argbToHex(card.theme.bgStartHex),
+                            "com.instagram.sharedSticker.backgroundBottomColor" to argbToHex(card.theme.bgEndHex),
+                        )
+                        UIPasteboard.generalPasteboard.setItems(listOf(item))
+                        UIApplication.sharedApplication.openURL(
+                            url = igUrl,
+                            options = emptyMap<Any?, Any?>(),
+                            completionHandler = null,
+                        )
+                        cont.resume("Opened in Instagram Stories")
+                    } else {
+                        val presenter = topPresenter()
+                        if (presenter == null) {
+                            cont.resume("Ready to share")
+                        } else {
+                            val sheet = UIActivityViewController(
+                                activityItems = listOf(image),
+                                applicationActivities = null,
+                            )
+                            sheet.popoverPresentationController?.sourceView = presenter.view
+                            presenter.presentViewController(sheet, animated = true, completion = null)
+                            cont.resume("Opened iOS Share Sheet")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun saveWrappedStory(
+        card: WrappedStoryCardPayload,
+    ): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            val artwork = card.artworkUrl?.let { urlStr ->
+                val url = NSURL(string = urlStr) ?: return@let null
+                val data = NSData.dataWithContentsOfURL(url) ?: return@let null
+                UIImage.imageWithData(data)
+            }
+            val image = renderWrappedStoryUiImage(card, artwork)
+            suspendCancellableCoroutine<String> { cont ->
+                dispatch_async(dispatch_get_main_queue()) {
+                    UIImageWriteToSavedPhotosAlbum(image, null, null, null)
+                    cont.resume("Saved 9:16 Story PNG to Photos")
+                }
+            }
+        }
+    }
+
+    private fun renderWrappedStoryUiImage(
+        card: WrappedStoryCardPayload,
+        artwork: UIImage?,
+    ): UIImage {
+        val width = 1080.0
+        val height = 1920.0
+        val format = UIGraphicsImageRendererFormat.defaultFormat().apply { scale = 1.0 }
+        val renderer = UIGraphicsImageRenderer(size = CGSizeMake(width, height), format = format)
+        val bgStart = uiColorFromArgb(card.theme.bgStartHex)
+        val accent = uiColorFromArgb(card.theme.accentHex)
+        val secondary = uiColorFromArgb(card.theme.secondaryHex)
+        val fg = uiColorFromArgb(card.theme.fgHex)
+        val contour = uiColorFromArgb(card.theme.contourHex)
+
+        return renderer.imageWithActions { _ ->
+            bgStart.setFill()
+            UIBezierPath.bezierPathWithRect(CGRectMake(0.0, 0.0, width, height)).fill()
+
+            // Topographic elevation contour rings
+            for (ring in 1..8) {
+                val radius = 150.0 + ring * 82.0
+                val path = UIBezierPath()
+                val cx = width * 0.80
+                val cy = height * 0.22
+                for (step in 0..72) {
+                    val theta = (step / 72.0) * 2.0 * PI
+                    val wobble = sin(theta * 3.0 + ring * 0.5) * 24.0
+                    val x = cx + cos(theta) * (radius + wobble)
+                    val y = cy + sin(theta) * (radius * 0.82 + wobble)
+                    if (step == 0) path.moveToPoint(CGPointMake(x, y)) else path.addLineToPoint(CGPointMake(x, y))
+                }
+                path.closePath()
+                path.lineWidth = 2.4
+                (if (ring % 2 == 0) contour else accent).colorWithAlphaComponent(0.18).setStroke()
+                path.stroke()
+            }
+
+            // Header badge
+            drawIosText(card.badge, CGRectMake(76.0, 96.0, width - 152.0, 52.0), UIFont.boldSystemFontOfSize(24.0), accent)
+            drawIosText(card.eyebrow, CGRectMake(76.0, 170.0, width - 152.0, 56.0), UIFont.boldSystemFontOfSize(28.0), secondary)
+
+            // Artwork hero if present
+            var cursorY = 260.0
+            if (artwork != null) {
+                val artRect = CGRectMake((width - 420.0) / 2.0, cursorY, 420.0, 420.0)
+                val clip = UIBezierPath.bezierPathWithRoundedRect(artRect, cornerRadius = 40.0)
+                clip.addClip()
+                artwork.drawInRect(artRect)
+                cursorY += 468.0
+            }
+
+            drawIosText(card.headline, CGRectMake(76.0, cursorY, width - 152.0, 160.0), UIFont.boldSystemFontOfSize(72.0), fg)
+            cursorY += 150.0
+            drawIosText(card.subheadline, CGRectMake(76.0, cursorY, width - 152.0, 86.0), UIFont.boldSystemFontOfSize(34.0), accent)
+            cursorY += 100.0
+
+            card.detailLines.take(4).forEach { line ->
+                drawIosText(line, CGRectMake(76.0, cursorY, width - 152.0, 74.0), UIFont.systemFontOfSize(30.0), fg.colorWithAlphaComponent(0.86))
+                cursorY += 72.0
+            }
+
+            if (card.topArtists.isNotEmpty() || card.topSongs.isNotEmpty()) {
+                val listTop = cursorY.coerceAtLeast(1060.0)
+                val colW = (width - 180.0) / 2.0
+                drawIosText("TOP ARTISTS", CGRectMake(76.0, listTop, colW, 44.0), UIFont.boldSystemFontOfSize(24.0), accent)
+                drawIosText("TOP SONGS", CGRectMake(104.0 + colW, listTop, colW, 44.0), UIFont.boldSystemFontOfSize(24.0), secondary)
+                card.topArtists.take(5).forEachIndexed { idx, label ->
+                    drawIosText(label, CGRectMake(76.0, listTop + 56.0 + idx * 58.0, colW, 50.0), UIFont.boldSystemFontOfSize(28.0), fg)
+                }
+                card.topSongs.take(5).forEachIndexed { idx, label ->
+                    drawIosText(label, CGRectMake(104.0 + colW, listTop + 56.0 + idx * 58.0, colW, 50.0), UIFont.boldSystemFontOfSize(28.0), fg)
+                }
+            }
+
+            drawIosText(card.footerLabel, CGRectMake(76.0, height - 130.0, width - 152.0, 52.0), UIFont.boldSystemFontOfSize(26.0), fg.colorWithAlphaComponent(0.76))
+        }
+    }
+
+    private fun drawIosText(text: String, rect: kotlinx.cinterop.CValue<CGRect>, font: UIFont, color: UIColor) {
+        val attrs: Map<Any?, Any> = mapOf(
+            NSFontAttributeName to font,
+            NSForegroundColorAttributeName to color,
+        )
+        (text as NSString).drawInRect(rect, withAttributes = attrs)
+    }
+
+    private fun uiColorFromArgb(argb: Long): UIColor {
+        val a = ((argb ushr 24) and 0xFF) / 255.0
+        val r = ((argb ushr 16) and 0xFF) / 255.0
+        val g = ((argb ushr 8) and 0xFF) / 255.0
+        val b = (argb and 0xFF) / 255.0
+        return UIColor(red = r, green = g, blue = b, alpha = a)
+    }
+
+    private fun argbToHex(argb: Long): String {
+        val rgb = (argb and 0xFFFFFFL).toString(16).padStart(6, '0').uppercase()
+        return "#$rgb"
     }
 
     private fun directorySizeBytes(dirPath: String): Long {

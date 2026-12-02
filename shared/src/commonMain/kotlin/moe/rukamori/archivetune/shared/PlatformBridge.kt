@@ -18,6 +18,7 @@ data class MusicStorageUsage(
  */
 interface MusicPlatformBridge {
     val canShare: Boolean get() = false
+    val canPostStory: Boolean get() = canShare
     val canDownload: Boolean get() = false
     val canImportLocalFiles: Boolean get() = false
     val canSignInYouTube: Boolean get() = false
@@ -27,6 +28,18 @@ interface MusicPlatformBridge {
     fun copyToClipboard(text: String) {}
     fun openUrl(url: String) {}
     fun setKeepScreenAwake(enabled: Boolean) {}
+
+    suspend fun postWrappedStory(
+        card: WrappedStoryCardPayload,
+        preferInstagram: Boolean = true,
+    ): Result<String> {
+        shareText(card.fallbackShareText)
+        return Result.success("Shared text recap")
+    }
+
+    suspend fun saveWrappedStory(
+        card: WrappedStoryCardPayload,
+    ): Result<String> = Result.failure(UnsupportedOperationException("Story image save unavailable on this platform"))
 
     suspend fun downloadAudio(
         trackId: String,

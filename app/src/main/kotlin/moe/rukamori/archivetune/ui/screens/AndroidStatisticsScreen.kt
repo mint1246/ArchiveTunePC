@@ -75,6 +75,7 @@ fun AndroidStatisticsRoute(
     onOpenSong: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     onOpenAlbum: (String) -> Unit,
+    onOpenWrapped: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: AndroidStatisticsViewModel = hiltViewModel(),
 ) {
@@ -101,6 +102,7 @@ fun AndroidStatisticsRoute(
                 onRangeSelected = viewModel::selectRange,
                 countPartyListening = countPartyListening,
                 onCountPartyListeningChange = onCountPartyListeningChange,
+                onOpenWrapped = onOpenWrapped,
                 onOpenTarget = { target ->
                     when (target) {
                         is AndroidStatisticsTarget.Song -> onOpenSong(target.id)
@@ -121,8 +123,10 @@ fun AndroidStatisticsScreen(
     countPartyListening: Boolean,
     onCountPartyListeningChange: (Boolean) -> Unit,
     onOpenTarget: (AndroidStatisticsTarget) -> Unit,
+    onOpenWrapped: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val currentYear = remember { java.time.LocalDate.now().year }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 32.dp),
@@ -134,6 +138,16 @@ fun AndroidStatisticsScreen(
                 onRangeSelected = onRangeSelected,
                 countPartyListening = countPartyListening,
                 onCountPartyListeningChange = onCountPartyListeningChange,
+            )
+        }
+
+        item(key = "statistics_wrapped_banner") {
+            AndroidWrappedLaunchBanner(
+                year = currentYear,
+                totalMinutes = (overview.summary.totalListeningMs / 60_000L).coerceAtLeast(0L),
+                topArtistName = overview.topArtists.firstOrNull()?.title,
+                onOpenWrapped = onOpenWrapped,
+                modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
 
