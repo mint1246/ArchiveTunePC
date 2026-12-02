@@ -66,6 +66,10 @@ internal fun socialNotificationSpec(
                 route = "social/chat/${event.message.senderId}",
             )
         }
+
+        is SocialRealtimeEvent.DeviceCommand,
+        is SocialRealtimeEvent.DeviceCommandResult,
+        -> null
     }
 
 private const val SOCIAL_FRIENDS_ROUTE = "social/friends"

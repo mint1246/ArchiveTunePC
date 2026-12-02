@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "check": "tsc --noEmit",
+    "test": "tsc --outDir .wrangler/test-dist --noEmit false && node --test test/*.test.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "wrangler": "wrangler"

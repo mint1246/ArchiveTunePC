@@ -29,9 +29,83 @@ export interface Presence {
   updatedAt?: number;
 }
 
+export type DevicePlatform = "android" | "windows" | "linux" | "macos" | "ios" | "unknown";
+
+export type DeviceRepeatMode = "off" | "all" | "one";
+
+export interface DevicePlaybackState {
+  isPlaying: boolean;
+  songId?: string;
+  title?: string;
+  artist?: string;
+  artworkUrl?: string;
+  positionMs: number;
+  durationMs: number;
+  volume?: number;
+  shuffleEnabled?: boolean;
+  repeatMode?: DeviceRepeatMode;
+  canSkipNext?: boolean;
+  canSkipPrevious?: boolean;
+  updatedAt: number;
+}
+
+export interface ConnectedDevice {
+  deviceId: string;
+  name: string;
+  platform: DevicePlatform;
+  connectedAt: number;
+  playback: DevicePlaybackState;
+}
+
+export interface SharedSongWire {
+  id: string;
+  title: string;
+  artists: Array<{ name: string }>;
+  artworkUri?: string;
+}
+
+export interface SharedQueueWire {
+  title?: string;
+  currentIndex: number;
+  items: SharedSongWire[];
+}
+
+export type DeviceCommandAction =
+  | "play"
+  | "pause"
+  | "toggle_play_pause"
+  | "next"
+  | "previous"
+  | "seek"
+  | "set_volume"
+  | "set_shuffle"
+  | "set_repeat"
+  | "play_song"
+  | "play_queue"
+  | "transfer_to";
+
+export interface DeviceCommand {
+  commandId: string;
+  targetDeviceId: string;
+  fromDeviceId: string;
+  action: DeviceCommandAction;
+  sentAt: number;
+  positionMs?: number;
+  volume?: number;
+  shuffleEnabled?: boolean;
+  repeatMode?: DeviceRepeatMode;
+  autoPlay?: boolean;
+  song?: SharedSongWire;
+  queue?: SharedQueueWire;
+  destinationDeviceId?: string;
+}
+
 export interface SocketAttachment {
   userId: string;
   deviceId: string;
+  deviceName?: string;
+  platform?: DevicePlatform;
   connectedAt: number;
   presence: Presence;
+  playback?: DevicePlaybackState;
 }

@@ -48,9 +48,18 @@ class AndroidSocialRealtime(
         deviceId: String,
         onConnected: suspend () -> Unit,
         onMessage: (String) -> Unit,
+    ) = connect(token, deviceId, null, SocialDevicePlatform.UNKNOWN, onConnected, onMessage)
+
+    override suspend fun connect(
+        token: String,
+        deviceId: String,
+        deviceName: String?,
+        platform: SocialDevicePlatform,
+        onConnected: suspend () -> Unit,
+        onMessage: (String) -> Unit,
     ) {
         client.webSocket(
-            urlString = api.liveUrl(deviceId),
+            urlString = api.liveUrl(deviceId, deviceName, platform),
             request = { header("Authorization", "Bearer $token") },
         ) {
             session = this
@@ -66,10 +75,26 @@ class AndroidSocialRealtime(
     }
 
     override suspend fun publishPresence(presence: SocialPresence) {
-        val payload = socialPresenceUpdateJson(presence).toString()
-        sendMutex.withLock {
-            session?.send(Frame.Text(payload))
-        }
+        sendTextFrame(socialPresenceUpdateJson(presence).toString())
+    }
+
+    override suspend fun publishDeviceHello(name: String, platform: SocialDevicePlatform) {
+        sendTextFrame(SocialWireJson.encodeDeviceHello(name, platform).toString())
+    }
+
+    override suspend fun publishDeviceState(playback: SocialDevicePlaybackState) {
+        sendTextFrame(SocialWireJson.encodeDeviceState(playback).toString())
+    }
+
+    override suspend fun sendDeviceCommand(command: SocialDeviceCommand): Boolean {
+        val payload = SocialWireJson.encodeDeviceCommandPayload(command, includeType = true).toString()
+        return sendTextFrame(payload)
+    }
+
+    private suspend fun sendTextFrame(payload: String): Boolean = sendMutex.withLock {
+        val active = session ?: return@withLock false
+        active.send(Frame.Text(payload))
+        true
     }
 
     override fun disconnect() {

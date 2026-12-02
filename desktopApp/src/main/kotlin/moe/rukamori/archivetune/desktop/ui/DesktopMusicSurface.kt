@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Group
@@ -50,6 +51,8 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -357,7 +360,7 @@ internal class DesktopBrowseController(
 }
 
 @Composable
-internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, modifier: Modifier = Modifier) {
+internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, modifier: Modifier = Modifier) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val playlistMutations = remember(services, browse, scope) {
         services.playlistMutations(object : DesktopPlaylistBrowseEffects {
@@ -649,6 +652,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 social = social,
                 playTogether = playTogether,
                 onOpenChat = onOpenChat,
+                onOpenDevices = onOpenDevices,
                 modifier = modifier,
             )
             moe.rukamori.archivetune.desktop.state.DesktopDestination.LIBRARY -> LocalLibrary(
@@ -2367,6 +2371,9 @@ private fun DesktopPlayerTransportButtons(
     lyricsActive: Boolean,
     onShowStems: () -> Unit,
     onShowPartyDialog: () -> Unit,
+    onShowDevices: (() -> Unit)? = null,
+    otherDevicesOnline: Int = 0,
+    remoteControlActive: Boolean = false,
     onShowQueue: () -> Unit,
     queueVisible: Boolean,
     scope: CoroutineScope,
@@ -2441,6 +2448,25 @@ private fun DesktopPlayerTransportButtons(
             )
         }
     }
+    onShowDevices?.let { openDevices ->
+        DesktopTooltip(if (remoteControlActive) "Controlling remote device" else "Devices") {
+            IconButton(onClick = openDevices) {
+                BadgedBox(
+                    badge = {
+                        if (otherDevicesOnline > 0 && !remoteControlActive) {
+                            Badge()
+                        }
+                    },
+                ) {
+                    Icon(
+                        Icons.Rounded.Devices,
+                        "Devices",
+                        tint = if (remoteControlActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
     DesktopTooltip("Queue") {
         IconButton(onClick = onShowQueue, enabled = item != null || queueVisible) {
             Icon(
@@ -2457,16 +2483,27 @@ private fun DesktopPlayerTransportButtons(
 @Composable internal fun DesktopMiniPlayer(
     services: DesktopMusicServices,
     playTogether: PlayTogetherManager,
+    social: DesktopSocialManager? = null,
+    deviceRemote: moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController? = null,
     browse: DesktopBrowseController,
     beatSync: DesktopBeatSyncController,
     onShowLyrics: () -> Unit,
     onShowStems: () -> Unit,
+    onShowDevices: (() -> Unit)? = null,
     onShowQueue: () -> Unit = {},
     queueVisible: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val snapshot by services.playback.state.collectAsState()
     val partyState by playTogether.state.collectAsState()
+    val socialState = social?.state?.collectAsState()?.value
+    val selectedRemoteId = deviceRemote?.selectedDeviceId?.collectAsState()?.value
+    val otherDevices = remember(socialState?.devices, socialState?.ownDeviceId) {
+        socialState?.devices.orEmpty().filter { it.deviceId != socialState?.ownDeviceId }
+    }
+    val selectedRemoteDevice = remember(otherDevices, selectedRemoteId) {
+        otherDevices.firstOrNull { it.deviceId == selectedRemoteId }
+    }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val item = snapshot.currentItem
     var showPartyDialog by remember { mutableStateOf(false) }
@@ -2499,6 +2536,13 @@ private fun DesktopPlayerTransportButtons(
         border = dynamicGlassBorder(alpha = 0.14f),
     ) { Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
         val guestInParty = partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
+        if (selectedRemoteDevice != null && deviceRemote != null && onShowDevices != null) {
+            DesktopActiveRemoteControlBar(
+                device = selectedRemoteDevice,
+                remote = deviceRemote,
+                onOpenDevices = onShowDevices,
+            )
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             BeatSyncedArtwork(item?.metadata?.artworkUri, Modifier.size(46.dp), beatSync)
             Spacer(Modifier.width(10.dp))
@@ -2515,6 +2559,9 @@ private fun DesktopPlayerTransportButtons(
                 lyricsActive = false,
                 onShowStems = onShowStems,
                 onShowPartyDialog = { showPartyDialog = true },
+                onShowDevices = onShowDevices,
+                otherDevicesOnline = otherDevices.size,
+                remoteControlActive = selectedRemoteDevice != null,
                 onShowQueue = onShowQueue,
                 queueVisible = queueVisible,
                 scope = scope,
@@ -2529,11 +2576,14 @@ private fun DesktopPlayerTransportButtons(
 internal fun DesktopLyricsView(
     services: DesktopMusicServices,
     playTogether: PlayTogetherManager,
+    social: DesktopSocialManager? = null,
+    deviceRemote: moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController? = null,
     browse: DesktopBrowseController,
     beatSync: DesktopBeatSyncController,
     onBrowseOpened: () -> Unit = {},
     onCloseLyrics: () -> Unit = onBrowseOpened,
     onShowStems: () -> Unit = {},
+    onShowDevices: (() -> Unit)? = null,
     onShowQueue: () -> Unit = {},
     queueVisible: Boolean = false,
     modifier: Modifier = Modifier,
@@ -2542,6 +2592,12 @@ internal fun DesktopLyricsView(
     val snapshot by services.playback.state.collectAsState()
     val canvasState by services.canvas.state.collectAsState()
     val partyState by playTogether.state.collectAsState()
+    val socialState = social?.state?.collectAsState()?.value
+    val selectedRemoteId = deviceRemote?.selectedDeviceId?.collectAsState()?.value
+    val otherDevicesCount = remember(socialState?.devices, socialState?.ownDeviceId) {
+        socialState?.devices.orEmpty().count { it.deviceId != socialState?.ownDeviceId }
+    }
+    val remoteControlActive = selectedRemoteId != null && socialState?.devices.orEmpty().any { it.deviceId == selectedRemoteId }
     val guestInParty = partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val item = snapshot.currentItem
@@ -2596,6 +2652,9 @@ internal fun DesktopLyricsView(
                         lyricsActive = true,
                         onShowStems = onShowStems,
                         onShowPartyDialog = { showPartyDialog = true },
+                        onShowDevices = onShowDevices,
+                        otherDevicesOnline = otherDevicesCount,
+                        remoteControlActive = remoteControlActive,
                         onShowQueue = onShowQueue,
                         queueVisible = queueVisible,
                         scope = scope,

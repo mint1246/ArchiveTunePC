@@ -182,6 +182,9 @@ fun PlayerMenu(
             librarySong?.song?.isLocal == true || mediaMetadata.id.isLocalMediaId()
         }
     val castPlayerMenuAction = rememberCastPlayerMenuAction()
+    val openDevicesSheet = moe.rukamori.archivetune.ui.screens.social.LocalOpenDevicesSheet.current
+    val deviceRemoteController = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemoteDeviceId = deviceRemoteController?.selectedDeviceId?.collectAsState()?.value
 
     // Split artists by configured separators
     data class SplitArtist(
@@ -441,6 +444,43 @@ fun PlayerMenu(
                     actions =
                         buildList {
                             castPlayerMenuAction?.let(::add)
+                            openDevicesSheet?.let { openDevices ->
+                                val remoteActive = activeRemoteDeviceId != null
+                                add(
+                                    NewAction(
+                                        icon = {
+                                            Icon(
+                                                painter = painterResource(R.drawable.devices),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(28.dp),
+                                                tint =
+                                                    if (remoteActive) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                            )
+                                        },
+                                        text = stringResource(R.string.devices),
+                                        onClick = {
+                                            onDismiss()
+                                            openDevices()
+                                        },
+                                        backgroundColor =
+                                            if (remoteActive) {
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            } else {
+                                                Color.Unspecified
+                                            },
+                                        contentColor =
+                                            if (remoteActive) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                    ),
+                                )
+                            }
                             onSleepTimerClick?.let { onClick ->
                                 add(
                                     NewAction(

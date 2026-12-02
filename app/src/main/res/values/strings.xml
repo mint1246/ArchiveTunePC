@@ -1216,4 +1216,5 @@
     <string name="onboarding_login_playback_desc">Use your account context for a more dependable playback experience.</string>
     <string name="onboarding_login_skip">Skip for now</string>
     <string name="local_songs_metadata_unavailable">Imported %1$d songs. Online metadata is unavailable; file tags were kept.</string>
+    <string name="devices">Devices</string>
 </resources>

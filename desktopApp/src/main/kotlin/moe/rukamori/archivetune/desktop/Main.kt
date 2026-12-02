@@ -98,6 +98,15 @@ fun main() {
             sessionStore = DesktopSocialSessionStore(
                 secureSessionStore(runtime.paths.data.resolve("social-session.dpapi")),
             ),
+            deviceId = loadOrCreateDesktopSocialDeviceId(runtime.paths.data.resolve("social-device-id.txt")),
+        ),
+    )
+    val deviceRemote = runtime.own(
+        moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController(
+            scope = runtime.applicationScope,
+            social = social,
+            services = musicServices,
+            playTogether = playTogether,
         ),
     )
     val notificationCenter = DesktopNotificationCenter(runtime.applicationScope)
@@ -162,6 +171,9 @@ fun main() {
                         destination = DesktopDestination.FRIENDS,
                     )
                 }
+                is SocialRealtimeEvent.DeviceCommand,
+                is SocialRealtimeEvent.DeviceCommandResult,
+                -> Unit
             }
         }
     }
@@ -268,6 +280,7 @@ fun main() {
                 var showLyrics by remember { mutableStateOf(false) }
                 var showStems by remember { mutableStateOf(false) }
                 var showQueue by remember { mutableStateOf(false) }
+                var showDevices by remember { mutableStateOf(false) }
                 var hasEnteredLyrics by remember { mutableStateOf(false) }
                 var openChatFriendId by remember { mutableStateOf<String?>(null) }
                 val notifications by notificationCenter.notifications.collectAsState()
@@ -277,6 +290,15 @@ fun main() {
                     socialState.friends.firstOrNull { it.id == friendId }
                 }
                 val beatPulseProvider = remember(beatSync) { { beatSync.visualPulse } }
+
+                if (showDevices) {
+                    moe.rukamori.archivetune.desktop.ui.DesktopDevicesDialog(
+                        social = social,
+                        remote = deviceRemote,
+                        services = musicServices,
+                        onDismiss = { showDevices = false },
+                    )
+                }
 
                 DesktopBeatSyncHost(
                     playback = musicServices.playback,
@@ -342,6 +364,8 @@ fun main() {
                         moe.rukamori.archivetune.desktop.ui.DesktopLyricsView(
                             services = musicServices,
                             playTogether = playTogether,
+                            social = social,
+                            deviceRemote = deviceRemote,
                             browse = browse,
                             beatSync = beatSync,
                             onBrowseOpened = { showLyrics = false },
@@ -350,6 +374,7 @@ fun main() {
                                 showLyrics = false
                                 showStems = true
                             },
+                            onShowDevices = { showDevices = true },
                             onShowQueue = { showQueue = !showQueue },
                             queueVisible = showQueue,
                             modifier = modifier,
@@ -452,6 +477,7 @@ fun main() {
                                 playTogether,
                                 social,
                                 onOpenChat = { friend -> openChatFriendId = friend.id },
+                                onOpenDevices = { showDevices = true },
                                 onBeatVisualPreferencesChanged = beatSync::setVisualPreferences,
                                 modifier = modifier,
                             )
@@ -460,6 +486,8 @@ fun main() {
                             moe.rukamori.archivetune.desktop.ui.DesktopMiniPlayer(
                                 services = musicServices,
                                 playTogether = playTogether,
+                                social = social,
+                                deviceRemote = deviceRemote,
                                 browse = browse,
                                 beatSync = beatSync,
                                 onShowLyrics = {
@@ -470,6 +498,7 @@ fun main() {
                                     showLyrics = false
                                     showStems = true
                                 },
+                                onShowDevices = { showDevices = true },
                                 onShowQueue = { showQueue = !showQueue },
                                 queueVisible = showQueue,
                                 modifier = modifier,
@@ -507,6 +536,19 @@ fun main() {
  * JVM reports a very large available heap. Keep a useful hot artwork set without allowing the
  * image cache to become a major part of ArchiveTune's idle working set.
  */
+private fun loadOrCreateDesktopSocialDeviceId(file: java.nio.file.Path): String {
+    val existing = runCatching {
+        if (java.nio.file.Files.exists(file)) java.nio.file.Files.readString(file).trim() else null
+    }.getOrNull()?.takeIf { it.matches(Regex("^[A-Za-z0-9._-]{4,128}$")) }
+    if (existing != null) return existing
+    val generated = "dsk_" + java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+    runCatching {
+        file.parent?.let { java.nio.file.Files.createDirectories(it) }
+        java.nio.file.Files.writeString(file, generated)
+    }
+    return generated
+}
+
 private fun configureDesktopImageLoader() {
     SingletonImageLoader.setSafe { context ->
         ImageLoader.Builder(context)

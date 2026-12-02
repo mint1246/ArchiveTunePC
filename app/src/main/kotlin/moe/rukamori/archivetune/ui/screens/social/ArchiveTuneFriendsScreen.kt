@@ -416,7 +416,19 @@ private fun FriendsList(
                     Text(if (state.refreshing) "Refreshing…" else "Refresh")
                 }
             }
-            TextButton(onClick = { scope.launch { social.logout() } }) { Text("Sign out") }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val openDevices = LocalOpenDevicesSheet.current
+                if (openDevices != null) {
+                    val otherCount = state.devices.count { it.deviceId != state.ownDeviceId }
+                    OutlinedButton(onClick = openDevices) {
+                        Text(if (otherCount > 0) "Devices ($otherCount)" else "Devices")
+                    }
+                }
+                TextButton(onClick = { scope.launch { social.logout() } }) { Text("Sign out") }
+            }
         }
 
         state.partyInvites.firstOrNull()?.let { invite ->

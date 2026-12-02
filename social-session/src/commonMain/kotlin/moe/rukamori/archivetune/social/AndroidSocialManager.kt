@@ -31,8 +31,11 @@ class AndroidSocialManager(
     private val realtime: SocialRealtimeTransport,
     private val nowMillis: () -> Long = ::socialSessionEpochMillis,
     private val deviceId: String = randomSocialDeviceId(),
+    private val deviceName: String = "Android phone",
+    private val devicePlatform: SocialDevicePlatform = SocialDevicePlatform.ANDROID,
 ) : AutoCloseable {
-    private val _state = MutableStateFlow(AndroidSocialState())
+    val ownDeviceId: String get() = deviceId
+    private val _state = MutableStateFlow(AndroidSocialState(ownDeviceId = deviceId))
     val state: StateFlow<AndroidSocialState> = _state.asStateFlow()
     private val _events = MutableSharedFlow<SocialRealtimeEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<SocialRealtimeEvent> = _events.asSharedFlow()
@@ -41,6 +44,7 @@ class AndroidSocialManager(
     private var session: StoredSocialSession? = null
     private var realtimeJob: Job? = null
     @Volatile private var latestPresence = SocialPresence()
+    @Volatile private var latestDevicePlayback = SocialDevicePlaybackState()
 
     private fun isClosed(): Boolean = lock.withLock { closed }
 
@@ -59,7 +63,7 @@ class AndroidSocialManager(
             if (error is SocialApiException && error.statusCode == 401) {
                 session = null
                 runCatching { sessionStore.clear() }
-                _state.value = AndroidSocialState()
+                _state.value = AndroidSocialState(ownDeviceId = deviceId)
             } else {
                 _state.update { it.copy(error = error.message ?: "Could not restore ArchiveTune social session") }
             }
@@ -88,22 +92,28 @@ class AndroidSocialManager(
         stopRealtime()
         current?.let { runCatching { api.logout(it.token) } }
         runCatching { sessionStore.clear() }
-        _state.value = AndroidSocialState()
+        _state.value = AndroidSocialState(ownDeviceId = deviceId)
     }
 
     suspend fun refresh() {
         val current = session ?: return
         _state.update { it.copy(refreshing = true, error = null) }
         try {
-            val (friends, requests, presence) = coroutineScope {
+            val (friends, requests, presence, devices) = coroutineScope {
                 val friends = async { api.friends(current.token) }
                 val requests = async { api.requests(current.token) }
                 val presence = async { api.presence(current.token) }
-                Triple(friends.await(), requests.await(), presence.await())
+                val devices = async { runCatching { api.devices(current.token) }.getOrNull() }
+                RefreshBundle(friends.await(), requests.await(), presence.await(), devices.await())
             }
             if (session?.token != current.token) return
-            _state.update {
-                it.copy(
+            val stampedAt = nowMillis()
+            _state.update { existing ->
+                existing.copy(
+                    ownDeviceId = deviceId,
+                    devices = devices?.map { device ->
+                        if (device.receivedAtLocalMs > 0L) device else device.copy(receivedAtLocalMs = stampedAt)
+                    } ?: existing.devices,
                     friends = friends,
                     incomingRequests = requests.first,
                     outgoingRequests = requests.second,
@@ -233,6 +243,72 @@ class AndroidSocialManager(
         scope.launch { runCatching { realtime.publishPresence(presence) } }
     }
 
+    fun publishDeviceState(playback: SocialDevicePlaybackState) {
+        latestDevicePlayback = playback
+        if (session == null || isClosed()) return
+        scope.launch { runCatching { realtime.publishDeviceState(playback) } }
+    }
+
+    suspend fun refreshDevices(): Result<List<SocialDevice>> = withSession { stored ->
+        val stampedAt = nowMillis()
+        val fetched = api.devices(stored.token).map { device ->
+            if (device.receivedAtLocalMs > 0L) device else device.copy(receivedAtLocalMs = stampedAt)
+        }
+        if (session?.token == stored.token) {
+            _state.update { it.copy(ownDeviceId = deviceId, devices = fetched) }
+        }
+        fetched
+    }
+
+    suspend fun sendDeviceCommand(
+        targetDeviceId: String,
+        action: SocialDeviceCommandAction,
+        positionMs: Long? = null,
+        volume: Float? = null,
+        shuffleEnabled: Boolean? = null,
+        repeatMode: SocialDeviceRepeatMode? = null,
+        autoPlay: Boolean? = null,
+        song: SocialSharedSong? = null,
+        queue: SocialSharedQueue? = null,
+        destinationDeviceId: String? = null,
+    ): Result<Unit> = sendDeviceCommand(
+        SocialDeviceCommand(
+            commandId = randomSocialDeviceId(),
+            targetDeviceId = targetDeviceId,
+            fromDeviceId = deviceId,
+            action = action,
+            sentAt = nowMillis(),
+            positionMs = positionMs,
+            volume = volume,
+            shuffleEnabled = shuffleEnabled,
+            repeatMode = repeatMode,
+            autoPlay = autoPlay,
+            song = song,
+            queue = queue,
+            destinationDeviceId = destinationDeviceId,
+        ),
+    )
+
+    suspend fun sendDeviceCommand(command: SocialDeviceCommand): Result<Unit> {
+        val current = session ?: return signedOutFailure()
+        val prepared = command.copy(
+            commandId = command.commandId.ifBlank { randomSocialDeviceId() },
+            fromDeviceId = command.fromDeviceId.ifBlank { deviceId },
+            sentAt = if (command.sentAt > 0L) command.sentAt else nowMillis(),
+        )
+        val sentOverSocket = runCatching { realtime.sendDeviceCommand(prepared) }.getOrDefault(false)
+        if (sentOverSocket) return Result.success(Unit)
+        return try {
+            api.sendDeviceCommand(current.token, prepared.targetDeviceId, prepared)
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            _state.update { it.copy(error = error.message ?: "Could not reach device") }
+            Result.failure(error)
+        }
+    }
+
     fun dismissPartyInvite(invite: SocialPartyInvite) {
         _state.update { current ->
             current.copy(partyInvites = current.partyInvites.filterNot { it == invite })
@@ -269,9 +345,13 @@ class AndroidSocialManager(
                     realtime.connect(
                         token = token,
                         deviceId = deviceId,
+                        deviceName = deviceName,
+                        platform = devicePlatform,
                         onConnected = {
                             retryDelay = 1_000L
+                            realtime.publishDeviceHello(deviceName, devicePlatform)
                             realtime.publishPresence(latestPresence)
+                            realtime.publishDeviceState(latestDevicePlayback)
                         },
                         onMessage = ::handleRealtimeMessage,
                     )
@@ -327,6 +407,18 @@ class AndroidSocialManager(
                 appendChatMessage(friendId, frame.message)
                 _events.tryEmit(SocialRealtimeEvent.ChatMessage(frame.message))
             }
+            is SocialRealtimeFrame.Devices -> {
+                _state.update { it.copy(ownDeviceId = deviceId, devices = frame.devices) }
+            }
+            is SocialRealtimeFrame.DeviceCommand -> {
+                _events.tryEmit(SocialRealtimeEvent.DeviceCommand(frame.command))
+            }
+            is SocialRealtimeFrame.DeviceCommandResult -> {
+                if (!frame.result.delivered && !frame.result.error.isNullOrBlank()) {
+                    _state.update { it.copy(error = frame.result.error) }
+                }
+                _events.tryEmit(SocialRealtimeEvent.DeviceCommandResult(frame.result))
+            }
             null -> Unit
         }
     }
@@ -377,6 +469,13 @@ class AndroidSocialManager(
     private fun <T> signedOutFailure(): Result<T> =
         Result.failure(IllegalStateException("Sign in with Discord first"))
 }
+
+private data class RefreshBundle(
+    val friends: List<SocialUser>,
+    val requests: Pair<List<SocialFriendRequest>, List<SocialFriendRequest>>,
+    val presence: Map<String, SocialPresence>,
+    val devices: List<SocialDevice>?,
+)
 
 internal fun normalizeMessages(messages: List<SocialChatMessage>): List<SocialChatMessage> =
     messages.distinctBy(SocialChatMessage::id).sortedBy(SocialChatMessage::createdAt)

@@ -33,8 +33,21 @@ interface SocialApi {
     suspend fun sendChatMessage(token: String, userId: String, message: SocialOutgoingMessage): SocialChatMessage
     suspend fun uploadStatistics(token: String, snapshot: SocialStatisticsSnapshot)
     suspend fun friendStatistics(token: String, userId: String): SocialStatisticsSnapshot
+    suspend fun devices(token: String): List<SocialDevice> = emptyList()
+    suspend fun sendDeviceCommand(
+        token: String,
+        targetDeviceId: String,
+        command: SocialDeviceCommand,
+    ) {
+        throw UnsupportedOperationException("Device commands are not supported by this SocialApi implementation")
+    }
     suspend fun logout(token: String)
 
     fun discordLoginUrl(port: Int, nonce: String): String
     fun liveUrl(deviceId: String): String
+    fun liveUrl(
+        deviceId: String,
+        deviceName: String?,
+        platform: SocialDevicePlatform,
+    ): String = liveUrl(deviceId)
 }

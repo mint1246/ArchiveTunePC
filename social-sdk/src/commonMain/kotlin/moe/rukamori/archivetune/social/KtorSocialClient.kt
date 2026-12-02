@@ -154,6 +154,25 @@ class KtorSocialClient(
         return SocialWireJson.parseStatisticsSnapshot(response.requiredObject("statistics"))
     }
 
+    override suspend fun devices(token: String): List<SocialDevice> {
+        val response = requestJson(HttpMethod.Get, "/v1/devices", token)
+        return (response["devices"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.let { obj -> runCatching { SocialWireJson.parseDevice(obj) }.getOrNull() } }
+    }
+
+    override suspend fun sendDeviceCommand(
+        token: String,
+        targetDeviceId: String,
+        command: SocialDeviceCommand,
+    ) {
+        requestText(
+            method = HttpMethod.Post,
+            path = "/v1/devices/${targetDeviceId.encodeURLPathPart()}/command",
+            token = token,
+            body = SocialWireJson.encodeDeviceCommandPayload(command, includeType = false),
+        )
+    }
+
     override suspend fun logout(token: String) {
         requestText(HttpMethod.Post, "/v1/auth/logout", token)
     }
@@ -164,7 +183,13 @@ class KtorSocialClient(
             parameters.append("nonce", nonce)
         }.buildString()
 
-    override fun liveUrl(deviceId: String): String {
+    override fun liveUrl(deviceId: String): String = liveUrl(deviceId, null, SocialDevicePlatform.UNKNOWN)
+
+    override fun liveUrl(
+        deviceId: String,
+        deviceName: String?,
+        platform: SocialDevicePlatform,
+    ): String {
         val wsBase = when {
             normalizedBaseUrl.startsWith("https://") -> "wss://" + normalizedBaseUrl.removePrefix("https://")
             normalizedBaseUrl.startsWith("http://") -> "ws://" + normalizedBaseUrl.removePrefix("http://")
@@ -172,6 +197,10 @@ class KtorSocialClient(
         }
         return URLBuilder("$wsBase/v1/live").apply {
             parameters.append("device", deviceId)
+            deviceName?.trim()?.takeIf(String::isNotEmpty)?.let { parameters.append("name", it.take(80)) }
+            if (platform != SocialDevicePlatform.UNKNOWN) {
+                parameters.append("platform", platform.wireValue)
+            }
         }.buildString()
     }
 

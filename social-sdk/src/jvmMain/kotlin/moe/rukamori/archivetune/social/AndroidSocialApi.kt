@@ -126,6 +126,32 @@ class AndroidSocialApi(
                 .getJSONObject("statistics"),
         )
 
+    override suspend fun devices(token: String): List<SocialDevice> {
+        val raw = request("GET", "/v1/devices", token)
+        val obj = SocialWireJson.parseObject(raw)
+        val arr = obj["devices"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+        val now = System.currentTimeMillis()
+        return arr.mapNotNull { entry ->
+            (entry as? kotlinx.serialization.json.JsonObject)?.let {
+                runCatching { SocialWireJson.parseDevice(it, now) }.getOrNull()
+            }
+        }
+    }
+
+    override suspend fun sendDeviceCommand(
+        token: String,
+        targetDeviceId: String,
+        command: SocialDeviceCommand,
+    ) {
+        val body = JSONObject(SocialWireJson.encodeDeviceCommandPayload(command, includeType = false).toString())
+        request(
+            method = "POST",
+            path = "/v1/devices/${encodePath(targetDeviceId)}/command",
+            token = token,
+            body = body,
+        )
+    }
+
     override suspend fun logout(token: String) {
         request("POST", "/v1/auth/logout", token)
     }
@@ -133,9 +159,25 @@ class AndroidSocialApi(
     override fun discordLoginUrl(port: Int, nonce: String): String =
         "$baseUrl/auth/discord/start?port=$port&nonce=${URLEncoder.encode(nonce, Charsets.UTF_8.name())}"
 
-    override fun liveUrl(deviceId: String): String =
-        baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") +
-            "/v1/live?device=${URLEncoder.encode(deviceId, Charsets.UTF_8.name())}"
+    override fun liveUrl(deviceId: String): String = liveUrl(deviceId, null, SocialDevicePlatform.UNKNOWN)
+
+    override fun liveUrl(
+        deviceId: String,
+        deviceName: String?,
+        platform: SocialDevicePlatform,
+    ): String {
+        val wsBase = baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
+        val params = buildList {
+            add("device=${URLEncoder.encode(deviceId, Charsets.UTF_8.name())}")
+            deviceName?.trim()?.takeIf(String::isNotEmpty)?.let {
+                add("name=${URLEncoder.encode(it.take(80), Charsets.UTF_8.name())}")
+            }
+            if (platform != SocialDevicePlatform.UNKNOWN) {
+                add("platform=${URLEncoder.encode(platform.wireValue, Charsets.UTF_8.name())}")
+            }
+        }
+        return "$wsBase/v1/live?${params.joinToString("&")}"
+    }
 
     private suspend fun requestJson(
         method: String,

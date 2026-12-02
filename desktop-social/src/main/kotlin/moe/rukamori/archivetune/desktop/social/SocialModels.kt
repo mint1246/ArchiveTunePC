@@ -30,11 +30,123 @@ data class SocialPartyInvite(
     val sentAt: Long,
 )
 
+enum class SocialDevicePlatform(val wireValue: String) {
+    ANDROID("android"),
+    WINDOWS("windows"),
+    LINUX("linux"),
+    MACOS("macos"),
+    IOS("ios"),
+    UNKNOWN("unknown");
+
+    companion object {
+        fun fromWire(value: String?): SocialDevicePlatform =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) } ?: UNKNOWN
+
+        fun detectDesktop(): SocialDevicePlatform {
+            val os = System.getProperty("os.name").orEmpty().lowercase()
+            return when {
+                os.contains("win") -> WINDOWS
+                os.contains("mac") || os.contains("darwin") -> MACOS
+                os.contains("nux") || os.contains("nix") -> LINUX
+                else -> UNKNOWN
+            }
+        }
+    }
+}
+
+enum class SocialDeviceRepeatMode(val wireValue: String) {
+    OFF("off"),
+    ALL("all"),
+    ONE("one");
+
+    companion object {
+        fun fromWire(value: String?): SocialDeviceRepeatMode =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) } ?: OFF
+    }
+}
+
+enum class SocialDeviceCommandAction(val wireValue: String) {
+    PLAY("play"),
+    PAUSE("pause"),
+    TOGGLE_PLAY_PAUSE("toggle_play_pause"),
+    NEXT("next"),
+    PREVIOUS("previous"),
+    SEEK("seek"),
+    SET_VOLUME("set_volume"),
+    SET_SHUFFLE("set_shuffle"),
+    SET_REPEAT("set_repeat"),
+    PLAY_SONG("play_song"),
+    PLAY_QUEUE("play_queue"),
+    TRANSFER_TO("transfer_to");
+
+    companion object {
+        fun fromWire(value: String?): SocialDeviceCommandAction? =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) }
+    }
+}
+
+data class SocialDevicePlaybackState(
+    val isPlaying: Boolean = false,
+    val songId: String? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val artworkUrl: String? = null,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val volume: Float? = null,
+    val shuffleEnabled: Boolean? = null,
+    val repeatMode: SocialDeviceRepeatMode? = null,
+    val canSkipNext: Boolean = true,
+    val canSkipPrevious: Boolean = true,
+    val updatedAt: Long = 0L,
+) {
+    fun estimatedPositionMs(receivedAtLocalMs: Long, nowLocalMs: Long): Long {
+        if (!isPlaying || receivedAtLocalMs <= 0L) return positionMs.coerceAtLeast(0L)
+        val elapsed = (nowLocalMs - receivedAtLocalMs).coerceAtLeast(0L)
+        val estimated = positionMs.coerceAtLeast(0L) + elapsed
+        return if (durationMs > 0L) estimated.coerceIn(0L, durationMs) else estimated
+    }
+}
+
+data class SocialDevice(
+    val deviceId: String,
+    val name: String,
+    val platform: SocialDevicePlatform = SocialDevicePlatform.UNKNOWN,
+    val connectedAt: Long = 0L,
+    val playback: SocialDevicePlaybackState = SocialDevicePlaybackState(),
+    val receivedAtLocalMs: Long = 0L,
+)
+
+data class SocialDeviceCommand(
+    val commandId: String = "",
+    val targetDeviceId: String,
+    val fromDeviceId: String = "",
+    val action: SocialDeviceCommandAction,
+    val sentAt: Long = 0L,
+    val positionMs: Long? = null,
+    val volume: Float? = null,
+    val shuffleEnabled: Boolean? = null,
+    val repeatMode: SocialDeviceRepeatMode? = null,
+    val autoPlay: Boolean? = null,
+    val song: SocialSharedSong? = null,
+    val queue: SocialSharedQueue? = null,
+    val destinationDeviceId: String? = null,
+)
+
+data class SocialDeviceCommandResult(
+    val commandId: String,
+    val targetDeviceId: String,
+    val delivered: Boolean,
+    val error: String? = null,
+)
+
 sealed interface SocialRealtimeEvent {
     data class FriendRequest(val user: SocialUser) : SocialRealtimeEvent
     data class FriendAccepted(val user: SocialUser) : SocialRealtimeEvent
     data class PartyInvite(val invite: SocialPartyInvite) : SocialRealtimeEvent
     data class ChatMessage(val message: SocialChatMessage) : SocialRealtimeEvent
+    data class DeviceCommand(val command: SocialDeviceCommand) : SocialRealtimeEvent
+    data class DeviceCommandResult(val result: SocialDeviceCommandResult) : SocialRealtimeEvent
 }
 
 enum class SocialChatMessageKind {
@@ -123,6 +235,8 @@ sealed interface SocialAccountState {
 
 data class DesktopSocialState(
     val account: SocialAccountState = SocialAccountState.SignedOut,
+    val ownDeviceId: String = "",
+    val devices: List<SocialDevice> = emptyList(),
     val friends: List<SocialUser> = emptyList(),
     val incomingRequests: List<SocialFriendRequest> = emptyList(),
     val outgoingRequests: List<SocialFriendRequest> = emptyList(),

@@ -131,6 +131,27 @@ class DesktopSocialApi(
             ).getJSONObject("message"),
         )
 
+    suspend fun devices(token: String): List<SocialDevice> {
+        val now = System.currentTimeMillis()
+        return requestJson("GET", "/v1/devices", token)
+            .optJSONArray("devices")
+            ?.mapObjects { parseDevice(it, now) }
+            .orEmpty()
+    }
+
+    suspend fun sendDeviceCommand(
+        token: String,
+        targetDeviceId: String,
+        command: SocialDeviceCommand,
+    ) {
+        request(
+            method = "POST",
+            path = "/v1/devices/${encodePath(targetDeviceId)}/command",
+            token = token,
+            body = command.toJson(includeType = false),
+        )
+    }
+
     suspend fun logout(token: String) {
         request("POST", "/v1/auth/logout", token = token)
     }
@@ -141,11 +162,23 @@ class DesktopSocialApi(
                 URLEncoder.encode(nonce, StandardCharsets.UTF_8),
         )
 
-    internal fun liveUri(deviceId: String): URI =
-        URI.create(
-            baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") +
-                "/v1/live?device=" + URLEncoder.encode(deviceId, StandardCharsets.UTF_8),
-        )
+    internal fun liveUri(
+        deviceId: String,
+        deviceName: String? = null,
+        platform: SocialDevicePlatform = SocialDevicePlatform.UNKNOWN,
+    ): URI {
+        val wsBase = baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
+        val params = buildList {
+            add("device=" + URLEncoder.encode(deviceId, StandardCharsets.UTF_8))
+            deviceName?.trim()?.takeIf(String::isNotEmpty)?.let {
+                add("name=" + URLEncoder.encode(it.take(80), StandardCharsets.UTF_8))
+            }
+            if (platform != SocialDevicePlatform.UNKNOWN) {
+                add("platform=" + URLEncoder.encode(platform.wireValue, StandardCharsets.UTF_8))
+            }
+        }
+        return URI.create("$wsBase/v1/live?${params.joinToString("&")}")
+    }
 
     private suspend fun requestJson(
         method: String,
@@ -408,6 +441,103 @@ internal fun parsePresence(value: JSONObject): SocialPresence =
         artworkUrl = value.optNullableString("artworkUrl"),
         partyJoinable = value.optBoolean("partyJoinable", false),
     )
+
+internal fun parseDevice(value: JSONObject, receivedAtLocalMs: Long = System.currentTimeMillis()): SocialDevice {
+    val deviceId = value.getString("deviceId")
+    val playback = value.optJSONObject("playback")?.let(::parseDevicePlaybackState) ?: SocialDevicePlaybackState()
+    return SocialDevice(
+        deviceId = deviceId,
+        name = value.optNullableString("name") ?: deviceId,
+        platform = SocialDevicePlatform.fromWire(value.optNullableString("platform")),
+        connectedAt = value.optLong("connectedAt", 0L),
+        playback = playback,
+        receivedAtLocalMs = receivedAtLocalMs,
+    )
+}
+
+internal fun parseDevicePlaybackState(value: JSONObject): SocialDevicePlaybackState =
+    SocialDevicePlaybackState(
+        isPlaying = value.optBoolean("isPlaying", false),
+        songId = value.optNullableString("songId"),
+        title = value.optNullableString("title"),
+        artist = value.optNullableString("artist"),
+        artworkUrl = value.optNullableString("artworkUrl"),
+        positionMs = value.optLong("positionMs", 0L).coerceAtLeast(0L),
+        durationMs = value.optLong("durationMs", 0L).coerceAtLeast(0L),
+        volume = if (value.has("volume") && !value.isNull("volume")) {
+            value.optDouble("volume", Double.NaN).takeIf(Double::isFinite)?.toFloat()?.coerceIn(0f, 1f)
+        } else {
+            null
+        },
+        shuffleEnabled = if (value.has("shuffleEnabled") && !value.isNull("shuffleEnabled")) {
+            value.optBoolean("shuffleEnabled")
+        } else {
+            null
+        },
+        repeatMode = value.optNullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
+        canSkipNext = value.optBoolean("canSkipNext", true),
+        canSkipPrevious = value.optBoolean("canSkipPrevious", true),
+        updatedAt = value.optLong("updatedAt", 0L),
+    )
+
+internal fun parseDeviceCommand(value: JSONObject): SocialDeviceCommand? {
+    val action = SocialDeviceCommandAction.fromWire(value.optNullableString("action")) ?: return null
+    return SocialDeviceCommand(
+        commandId = value.optString("commandId"),
+        targetDeviceId = value.optString("targetDeviceId"),
+        fromDeviceId = value.optString("fromDeviceId"),
+        action = action,
+        sentAt = value.optLong("sentAt", 0L),
+        positionMs = if (value.has("positionMs") && !value.isNull("positionMs")) value.optLong("positionMs") else null,
+        volume = if (value.has("volume") && !value.isNull("volume")) {
+            value.optDouble("volume", Double.NaN).takeIf(Double::isFinite)?.toFloat()?.coerceIn(0f, 1f)
+        } else {
+            null
+        },
+        shuffleEnabled = if (value.has("shuffleEnabled") && !value.isNull("shuffleEnabled")) {
+            value.optBoolean("shuffleEnabled")
+        } else {
+            null
+        },
+        repeatMode = value.optNullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
+        autoPlay = if (value.has("autoPlay") && !value.isNull("autoPlay")) value.optBoolean("autoPlay") else null,
+        song = value.optJSONObject("song")?.let { runCatching { parseSharedSong(it) }.getOrNull() },
+        queue = value.optJSONObject("queue")?.let { runCatching { parseSharedQueue(it) }.getOrNull() },
+        destinationDeviceId = value.optNullableString("destinationDeviceId"),
+    )
+}
+
+internal fun SocialDevicePlaybackState.toWireJson(): JSONObject =
+    JSONObject()
+        .put("isPlaying", isPlaying)
+        .putOpt("songId", songId?.takeIf(String::isNotBlank))
+        .putOpt("title", title?.takeIf(String::isNotBlank))
+        .putOpt("artist", artist?.takeIf(String::isNotBlank))
+        .putOpt("artworkUrl", artworkUrl?.takeIf { it.startsWith("https://") })
+        .put("positionMs", positionMs.coerceAtLeast(0L))
+        .put("durationMs", durationMs.coerceAtLeast(0L))
+        .putOpt("volume", volume?.coerceIn(0f, 1f)?.toDouble())
+        .putOpt("shuffleEnabled", shuffleEnabled)
+        .putOpt("repeatMode", repeatMode?.wireValue)
+        .put("canSkipNext", canSkipNext)
+        .put("canSkipPrevious", canSkipPrevious)
+
+internal fun SocialDeviceCommand.toJson(includeType: Boolean = false): JSONObject =
+    JSONObject().apply {
+        if (includeType) put("type", "device.command")
+        if (commandId.isNotBlank()) put("commandId", commandId)
+        put("targetDeviceId", targetDeviceId)
+        if (fromDeviceId.isNotBlank()) put("fromDeviceId", fromDeviceId)
+        put("action", action.wireValue)
+        positionMs?.let { put("positionMs", it.coerceAtLeast(0L)) }
+        volume?.let { put("volume", it.coerceIn(0f, 1f).toDouble()) }
+        shuffleEnabled?.let { put("shuffleEnabled", it) }
+        repeatMode?.let { put("repeatMode", it.wireValue) }
+        autoPlay?.let { put("autoPlay", it) }
+        song?.let { put("song", it.toJson()) }
+        queue?.let { put("queue", it.toJson()) }
+        destinationDeviceId?.takeIf(String::isNotBlank)?.let { put("destinationDeviceId", it) }
+    }
 
 private fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T): List<T> =
     List(length()) { index -> transform(getJSONObject(index)) }

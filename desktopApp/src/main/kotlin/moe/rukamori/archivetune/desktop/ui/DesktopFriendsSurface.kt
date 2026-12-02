@@ -82,6 +82,7 @@ internal fun DesktopFriendsSurface(
     social: DesktopSocialManager,
     playTogether: PlayTogetherManager,
     onOpenChat: (SocialUser) -> Unit,
+    onOpenDevices: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by social.state.collectAsState()
@@ -168,6 +169,13 @@ internal fun DesktopFriendsSurface(
                                 "@${account.user.username}",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        onOpenDevices?.let { openDevices ->
+                            val otherCount = state.devices.count { it.deviceId != state.ownDeviceId }
+                            OutlinedButton(onClick = openDevices) {
+                                Text(if (otherCount > 0) "Devices ($otherCount)" else "Devices")
+                            }
+                            Spacer(Modifier.width(8.dp))
                         }
                         TextButton(onClick = { scope.launch { social.refresh() } }, enabled = !state.refreshing) {
                             Text(if (state.refreshing) "Refreshing…" else "Refresh")

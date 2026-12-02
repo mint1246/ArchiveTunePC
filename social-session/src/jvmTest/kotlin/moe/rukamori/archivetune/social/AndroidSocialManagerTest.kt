@@ -83,6 +83,44 @@ class AndroidSocialManagerTest {
         manager.close()
     }
 
+    @Test
+    fun tracksConnectedDevicesAndRoutesCommandsOverWebSocketOrRestFallback() = runBlocking {
+        val own = SocialUser("self", "d-self", "self", "Me", null)
+        val friend = SocialUser("friend", "d-friend", "friend", "Friend", null)
+        val api = FakeSocialApi(own, friend)
+        val store = FakeSessionStore(StoredSocialSession("ats_test", 10_000L))
+        val realtime = FakeRealtime()
+        val manager = newManager(api, store, realtime)
+        manager.restore()
+
+        realtime.emit(
+            """
+            {
+              "type": "devices.update",
+              "devices": [
+                {"deviceId":"test-device","name":"Phone","platform":"android","connectedAt":1,"playback":{"isPlaying":false,"positionMs":0,"durationMs":0}},
+                {"deviceId":"pc-home","name":"Home PC","platform":"windows","connectedAt":2,"playback":{"isPlaying":true,"songId":"v99","title":"Track","positionMs":5000,"durationMs":60000}}
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(2, manager.state.value.devices.size)
+        assertEquals("Home PC", manager.state.value.devices.first { it.deviceId == "pc-home" }.name)
+
+        // When WebSocket is connected, commands go over the socket first.
+        realtime.acceptSocketCommands = true
+        assertTrue(manager.sendDeviceCommand("pc-home", SocialDeviceCommandAction.PAUSE).isSuccess)
+        assertEquals(SocialDeviceCommandAction.PAUSE, realtime.lastSocketCommand?.action)
+        assertEquals(null, api.lastRestDeviceCommand)
+
+        // When WebSocket send fails/disconnected, commands fall back to REST.
+        realtime.acceptSocketCommands = false
+        assertTrue(manager.sendDeviceCommand("pc-home", SocialDeviceCommandAction.NEXT).isSuccess)
+        assertEquals(SocialDeviceCommandAction.NEXT, api.lastRestDeviceCommand?.action)
+
+        manager.close()
+    }
+
     private fun newManager(
         api: FakeSocialApi,
         store: FakeSessionStore,
@@ -111,6 +149,8 @@ class AndroidSocialManagerTest {
 
     private class FakeRealtime : SocialRealtimeTransport {
         var connected = false
+        var acceptSocketCommands = false
+        var lastSocketCommand: SocialDeviceCommand? = null
         private var onMessage: ((String) -> Unit)? = null
 
         override suspend fun connect(
@@ -126,6 +166,12 @@ class AndroidSocialManagerTest {
         }
 
         override suspend fun publishPresence(presence: SocialPresence) = Unit
+
+        override suspend fun sendDeviceCommand(command: SocialDeviceCommand): Boolean {
+            if (!acceptSocketCommands) return false
+            lastSocketCommand = command
+            return true
+        }
 
         fun emit(value: String) {
             onMessage?.invoke(value)
@@ -147,6 +193,7 @@ class AndroidSocialManagerTest {
         override val baseUrl: String = "https://example.invalid"
         var lastSentJson: JSONObject? = null
         var lastPartyInviteUrl: String? = null
+        var lastRestDeviceCommand: SocialDeviceCommand? = null
         private var nextMessageId = 1
 
         override suspend fun exchangeAuthCode(code: String, nonce: String) = StoredSocialSession("ats_test", 10_000L)
@@ -166,6 +213,13 @@ class AndroidSocialManagerTest {
         override suspend fun chatMessages(token: String, userId: String) = emptyList<SocialChatMessage>()
         override suspend fun uploadStatistics(token: String, snapshot: SocialStatisticsSnapshot) = Unit
         override suspend fun friendStatistics(token: String, userId: String) = SocialStatisticsSnapshot(emptyMap())
+        override suspend fun sendDeviceCommand(
+            token: String,
+            targetDeviceId: String,
+            command: SocialDeviceCommand,
+        ) {
+            lastRestDeviceCommand = command
+        }
 
         override suspend fun sendChatMessage(
             token: String,

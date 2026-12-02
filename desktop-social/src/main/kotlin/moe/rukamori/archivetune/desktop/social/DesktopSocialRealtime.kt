@@ -15,10 +15,14 @@ internal class DesktopSocialRealtime(
     private val api: DesktopSocialApi,
     private val token: String,
     private val deviceId: String,
+    private val deviceName: String,
+    private val devicePlatform: SocialDevicePlatform,
     private val onMessage: (String) -> Unit,
 ) : AutoCloseable {
     private val closed = CompletableDeferred<Unit>()
     private val isClosed = AtomicBoolean(false)
+    private val sendLock = Any()
+    private var lastSendFuture: CompletableFuture<*> = CompletableFuture.completedFuture(null)
     @Volatile private var socket: WebSocket? = null
 
     suspend fun connect() {
@@ -26,7 +30,7 @@ internal class DesktopSocialRealtime(
         val future = api.httpClient.newWebSocketBuilder()
             .connectTimeout(Duration.ofSeconds(20))
             .header("authorization", "Bearer $token")
-            .buildAsync(api.liveUri(deviceId), listener)
+            .buildAsync(api.liveUri(deviceId, deviceName, devicePlatform), listener)
         socket = withContext(Dispatchers.IO) { future.get(25, TimeUnit.SECONDS) }
     }
 
@@ -44,7 +48,43 @@ internal class DesktopSocialRealtime(
                     .putOpt("artworkUrl", presence.artworkUrl)
                     .put("partyJoinable", presence.partyJoinable),
             )
-        socket?.sendText(value.toString(), true)
+        sendFrame(value.toString())
+    }
+
+    fun publishDeviceHello(name: String, platform: SocialDevicePlatform) {
+        val value = JSONObject()
+            .put("type", "device.hello")
+            .put("name", name.trim().take(80))
+            .put("platform", platform.wireValue)
+        sendFrame(value.toString())
+    }
+
+    fun publishDeviceState(playback: SocialDevicePlaybackState) {
+        val value = JSONObject()
+            .put("type", "device.state")
+            .put("playback", playback.toWireJson())
+        sendFrame(value.toString())
+    }
+
+    fun sendDeviceCommand(command: SocialDeviceCommand): Boolean =
+        sendFrame(command.toJson(includeType = true).toString())
+
+    private fun sendFrame(payload: String): Boolean {
+        val active = socket ?: return false
+        synchronized(sendLock) {
+            if (isClosed.get() || socket !== active) return false
+            lastSendFuture = lastSendFuture
+                .exceptionally { null }
+                .thenCompose {
+                    if (isClosed.get() || socket !== active) {
+                        CompletableFuture.completedFuture(null)
+                    } else {
+                        runCatching { active.sendText(payload, true) }
+                            .getOrElse { CompletableFuture.completedFuture(null) }
+                    }
+                }
+            return true
+        }
     }
 
     override fun close() {

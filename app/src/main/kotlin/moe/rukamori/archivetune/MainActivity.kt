@@ -368,6 +368,8 @@ class MainActivity : ComponentActivity() {
 
     private var playerConnection by mutableStateOf<PlayerConnection?>(null)
     private lateinit var socialManager: AndroidSocialManager
+    private lateinit var deviceRemoteController: moe.rukamori.archivetune.social.AndroidDeviceRemoteController
+    private var showDevicesSheet by mutableStateOf(false)
     private var isMusicServiceBound = false
     private var immersiveStatusBarsHidden = false
 
@@ -550,6 +552,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::deviceRemoteController.isInitialized) deviceRemoteController.close()
         if (::socialManager.isInitialized) socialManager.close()
         aodPreferenceReadJob?.cancel()
         aodPreferenceReadJob = null
@@ -592,6 +595,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         socialManager = createAndroidSocialManager(this, lifecycleScope)
+        deviceRemoteController = moe.rukamori.archivetune.social.AndroidDeviceRemoteController(this, lifecycleScope, socialManager)
         val socialNotifications = moe.rukamori.archivetune.social.AndroidSocialNotificationManager(this)
         lifecycleScope.launch {
             socialManager.events.collect { event ->
@@ -657,6 +661,7 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(playerConnection) {
                 val connection = playerConnection
+                deviceRemoteController.attachPlayerConnection(connection)
                 if (connection == null) {
                     socialManager.publishPresence(moe.rukamori.archivetune.social.SocialPresence())
                     return@LaunchedEffect
@@ -1798,6 +1803,8 @@ class MainActivity : ComponentActivity() {
                         LocalSyncUtils provides syncUtils,
                         moe.rukamori.archivetune.ui.component.LocalBottomSheetPageState provides bottomSheetPageState,
                         moe.rukamori.archivetune.ui.component.LocalMenuState provides menuState,
+                        moe.rukamori.archivetune.ui.screens.social.LocalOpenDevicesSheet provides { showDevicesSheet = true },
+                        moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController provides deviceRemoteController,
                     ) {
                         Row {
                             AnimatedVisibility(
@@ -2097,6 +2104,32 @@ class MainActivity : ComponentActivity() {
                                                             }
                                                         }
                                                     }
+                                                    val socialState by socialManager.state.collectAsState()
+                                                    val activeRemoteDeviceId by deviceRemoteController.selectedDeviceId.collectAsState()
+                                                    val otherOnlineDevices = remember(socialState.devices, socialState.ownDeviceId) {
+                                                        socialState.devices.filter { it.deviceId != socialState.ownDeviceId }
+                                                    }
+                                                    val controllingRemote = activeRemoteDeviceId != null &&
+                                                        otherOnlineDevices.any { it.deviceId == activeRemoteDeviceId }
+                                                    TranslucentTopAppBarIconButton(
+                                                        onClick = { showDevicesSheet = true },
+                                                    ) {
+                                                        BadgedBox(badge = {
+                                                            if (otherOnlineDevices.isNotEmpty() && !controllingRemote) {
+                                                                Badge()
+                                                            }
+                                                        }) {
+                                                            Icon(
+                                                                painter = painterResource(R.drawable.devices),
+                                                                contentDescription = stringResource(R.string.devices),
+                                                                tint = if (controllingRemote) {
+                                                                    MaterialTheme.colorScheme.primary
+                                                                } else {
+                                                                    LocalContentColor.current
+                                                                },
+                                                            )
+                                                        }
+                                                    }
                                                     TranslucentTopAppBarIconButton(
                                                         onClick = { navController.navigate("new_release") },
                                                     ) {
@@ -2385,6 +2418,47 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                 }
                                             }
+
+                                        val remoteSocialState by socialManager.state.collectAsState()
+                                        val selectedRemoteId by deviceRemoteController.selectedDeviceId.collectAsState()
+                                        val activeRemoteDevice = remember(remoteSocialState.devices, remoteSocialState.ownDeviceId, selectedRemoteId) {
+                                            remoteSocialState.devices.firstOrNull {
+                                                it.deviceId == selectedRemoteId && it.deviceId != remoteSocialState.ownDeviceId
+                                            }
+                                        }
+                                        if (activeRemoteDevice != null && !playerBottomSheetState.isExpandedOrExpanding) {
+                                            val navOffset = if (shouldShowNavigationBar && !useRail) {
+                                                bottomNavigationBarHeight + floatingBarsBottomPadding
+                                            } else {
+                                                0.dp
+                                            }
+                                            val miniPlayerOffset = if (!playerBottomSheetState.isDismissed) {
+                                                MiniPlayerHeight + MiniPlayerBottomSpacing
+                                            } else {
+                                                0.dp
+                                            }
+                                            moe.rukamori.archivetune.ui.screens.social.AndroidActiveRemoteControlBanner(
+                                                device = activeRemoteDevice,
+                                                remote = deviceRemoteController,
+                                                onOpenDevices = { showDevicesSheet = true },
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomCenter)
+                                                    .padding(
+                                                        start = 12.dp,
+                                                        end = 12.dp,
+                                                        bottom = bottomInset + navOffset + miniPlayerOffset + 8.dp,
+                                                    ),
+                                            )
+                                        }
+
+                                        if (showDevicesSheet) {
+                                            moe.rukamori.archivetune.ui.screens.social.AndroidDevicesBottomSheet(
+                                                social = socialManager,
+                                                remote = deviceRemoteController,
+                                                playerConnection = playerConnection,
+                                                onDismiss = { showDevicesSheet = false },
+                                            )
+                                        }
 
                                         BottomSheetPlayer(
                                             state = playerBottomSheetState,

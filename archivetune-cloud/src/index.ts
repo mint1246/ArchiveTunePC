@@ -1,5 +1,5 @@
 import { authenticate, discordCallback, discordStart, exchangeAuthCode, revokeSession } from "./auth";
-import { error, HttpError, json, requireMethod } from "./http";
+import { error, HttpError, json, readJson, requireMethod } from "./http";
 import {
   acceptFriendRequest,
   blockUser,
@@ -71,6 +71,13 @@ export default {
         requireMethod(request, "PUT");
         return await putStatistics(request, env, user);
       }
+      if (url.pathname === "/v1/devices") {
+        requireMethod(request, "GET");
+        const stub = env.USER_HUB.get(env.USER_HUB.idFromName(user.id));
+        const response = await stub.fetch("https://user-hub.internal/devices");
+        if (!response.ok) throw new HttpError(502, "could not load devices");
+        return json(await response.json());
+      }
       if (url.pathname === "/v1/live") {
         requireMethod(request, "GET");
         if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
@@ -82,8 +89,39 @@ export default {
         const headers = new Headers(request.headers);
         headers.set("x-archivetune-user-id", user.id);
         headers.set("x-archivetune-device-id", deviceId);
+        const deviceName = url.searchParams.get("name")?.trim();
+        if (deviceName) headers.set("x-archivetune-device-name", deviceName.slice(0, 80));
+        const devicePlatform = url.searchParams.get("platform")?.trim();
+        if (devicePlatform) headers.set("x-archivetune-device-platform", devicePlatform.slice(0, 32));
         headers.delete("authorization");
         return await stub.fetch(new Request("https://user-hub.internal/connect", { method: "GET", headers }));
+      }
+
+      const deviceCommandMatch = url.pathname.match(/^\/v1\/devices\/([^/]+)\/command$/);
+      if (deviceCommandMatch) {
+        requireMethod(request, "POST");
+        const targetDeviceId = decodeURIComponent(deviceCommandMatch[1]);
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(targetDeviceId)) {
+          throw new HttpError(400, "invalid device id");
+        }
+        const body = await readJson<Record<string, unknown>>(request);
+        const fromDeviceId = typeof body.fromDeviceId === "string" ? body.fromDeviceId : "rest";
+        const stub = env.USER_HUB.get(env.USER_HUB.idFromName(user.id));
+        const response = await stub.fetch("https://user-hub.internal/device-command", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ fromDeviceId, targetDeviceId, command: body }),
+        });
+        const payload = await response
+          .json<Record<string, unknown>>()
+          .catch((): Record<string, unknown> => ({}));
+        if (!response.ok) {
+          throw new HttpError(
+            response.status,
+            typeof payload.error === "string" ? payload.error : "could not send device command",
+          );
+        }
+        return json(payload);
       }
 
       const friendRequestMatch = url.pathname.match(/^\/v1\/friend-requests\/([^/]+)$/);

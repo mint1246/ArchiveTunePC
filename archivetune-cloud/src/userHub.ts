@@ -1,5 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Env, Presence, SocketAttachment } from "./types";
+import type { ConnectedDevice, DeviceCommand, Env, Presence, SocketAttachment } from "./types";
+import {
+  deduplicateConnectedDevices,
+  sanitizeDeviceCommand,
+  sanitizeDeviceName,
+  sanitizeDevicePlatform,
+  sanitizeDevicePlaybackState,
+} from "./devices";
 import { friendIds } from "./social";
 
 export class UserHub extends DurableObject<Env> {
@@ -9,6 +16,8 @@ export class UserHub extends DurableObject<Env> {
     const url = new URL(request.url);
     if (url.pathname === "/connect") return this.connectWebSocket(request);
     if (url.pathname === "/snapshot") return this.snapshotResponse();
+    if (url.pathname === "/devices") return this.devicesResponse();
+    if (url.pathname === "/device-command") return this.httpDeviceCommand(request);
     if (url.pathname === "/friend-presence") return this.receiveFriendPresence(request);
     if (url.pathname === "/notification") return this.broadcastJson(await request.json());
     if (url.pathname === "/party-invite") return this.partyInvite(request);
@@ -29,14 +38,76 @@ export class UserHub extends DurableObject<Env> {
       webSocket.send(JSON.stringify({ type: "pong", at: Date.now() }));
       return;
     }
-    if (type !== "presence.update") return;
 
     const attachment = webSocket.deserializeAttachment() as SocketAttachment | null;
     if (!attachment) return;
-    const presence = sanitizePresence(value.presence);
-    attachment.presence = { ...presence, online: true, updatedAt: Date.now() };
-    webSocket.serializeAttachment(attachment);
-    await this.publishPresence();
+
+    if (type === "presence.update") {
+      const presence = sanitizePresence(value.presence);
+      attachment.presence = { ...presence, online: true, updatedAt: Date.now() };
+      webSocket.serializeAttachment(attachment);
+      await this.publishPresence();
+      if (!attachment.playback) {
+        this.broadcastDevices();
+      }
+      return;
+    }
+
+    if (type === "device.hello") {
+      const platform = sanitizeDevicePlatform(value.platform ?? attachment.platform);
+      const name = sanitizeDeviceName(value.name ?? attachment.deviceName, platform);
+      attachment.platform = platform;
+      attachment.deviceName = name;
+      webSocket.serializeAttachment(attachment);
+      this.broadcastDevices();
+      return;
+    }
+
+    if (type === "device.state") {
+      attachment.playback = sanitizeDevicePlaybackState(value.playback);
+      webSocket.serializeAttachment(attachment);
+      this.broadcastDevices();
+      return;
+    }
+
+    if (type === "device.command") {
+      const command = sanitizeDeviceCommand(value, attachment.deviceId);
+      if (!command) {
+        webSocket.send(
+          JSON.stringify({
+            type: "device.command_result",
+            commandId: typeof value.commandId === "string" ? value.commandId.slice(0, 64) : "",
+            targetDeviceId: typeof value.targetDeviceId === "string" ? value.targetDeviceId.slice(0, 128) : "",
+            delivered: false,
+            error: "invalid device command",
+          }),
+        );
+        return;
+      }
+      if (command.targetDeviceId === attachment.deviceId) {
+        webSocket.send(
+          JSON.stringify({
+            type: "device.command_result",
+            commandId: command.commandId,
+            targetDeviceId: command.targetDeviceId,
+            delivered: false,
+            error: "cannot target the same device",
+          }),
+        );
+        return;
+      }
+      const delivered = this.deliverDeviceCommand(command, webSocket);
+      webSocket.send(
+        JSON.stringify({
+          type: "device.command_result",
+          commandId: command.commandId,
+          targetDeviceId: command.targetDeviceId,
+          delivered,
+          ...(delivered ? {} : { error: "device is offline" }),
+        }),
+      );
+      return;
+    }
   }
 
   async webSocketClose(
@@ -45,36 +116,67 @@ export class UserHub extends DurableObject<Env> {
     _reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    webSocket.close();
-    await this.publishPresence();
+    try {
+      webSocket.close();
+    } catch {
+      // Already closed.
+    }
+    this.broadcastDevices(webSocket);
+    await this.publishPresence(webSocket);
   }
 
   async webSocketError(webSocket: WebSocket): Promise<void> {
-    webSocket.close(1011, "websocket error");
-    await this.publishPresence();
+    try {
+      webSocket.close(1011, "websocket error");
+    } catch {
+      // Already closed.
+    }
+    this.broadcastDevices(webSocket);
+    await this.publishPresence(webSocket);
   }
 
   private async connectWebSocket(request: Request): Promise<Response> {
     const userId = request.headers.get("x-archivetune-user-id") ?? "";
-    const deviceId = request.headers.get("x-archivetune-device-id") ?? "";
+    const deviceId = (request.headers.get("x-archivetune-device-id") ?? "").slice(0, 128);
     if (!userId || !deviceId) return new Response("bad request", { status: 400 });
     if (this.userId && this.userId !== userId) return new Response("user mismatch", { status: 409 });
     this.userId = userId;
+
+    const platform = sanitizeDevicePlatform(request.headers.get("x-archivetune-device-platform"));
+    const deviceName = sanitizeDeviceName(request.headers.get("x-archivetune-device-name"), platform);
+
+    // Replace any stale socket from the same deviceId so reconnects do not leave duplicates.
+    for (const existing of this.ctx.getWebSockets()) {
+      const existingAttachment = existing.deserializeAttachment() as SocketAttachment | null;
+      if (existingAttachment?.deviceId === deviceId) {
+        try {
+          existing.close(1000, "replaced by new connection");
+        } catch {
+          // Ignore close failures on stale sockets.
+        }
+      }
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
+    const now = Date.now();
     const attachment: SocketAttachment = {
       userId,
-      deviceId: deviceId.slice(0, 128),
-      connectedAt: Date.now(),
-      presence: { online: true, updatedAt: Date.now() },
+      deviceId,
+      deviceName,
+      platform,
+      connectedAt: now,
+      presence: { online: true, updatedAt: now },
+      playback: { isPlaying: false, positionMs: 0, durationMs: 0, updatedAt: now },
     };
     server.serializeAttachment(attachment);
-    server.send(JSON.stringify({ type: "ready", userId }));
+    server.send(JSON.stringify({ type: "ready", userId, deviceId }));
 
     await this.sendInitialFriendPresence(server, userId);
+    server.send(JSON.stringify({ type: "devices.initial", devices: this.listDevices(), serverAt: Date.now() }));
+    this.broadcastDevices(undefined, server);
     await this.publishPresence();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -96,6 +198,28 @@ export class UserHub extends DurableObject<Env> {
     return Response.json(this.aggregatePresence());
   }
 
+  private devicesResponse(): Response {
+    return Response.json({ devices: this.listDevices(), serverAt: Date.now() });
+  }
+
+  private async httpDeviceCommand(request: Request): Promise<Response> {
+    const body = await request.json<{
+      fromDeviceId?: string;
+      targetDeviceId?: string;
+      command?: unknown;
+    }>().catch(() => null);
+    if (!body || !isRecord(body)) return Response.json({ error: "invalid device command" }, { status: 400 });
+    const fromDeviceId = typeof body.fromDeviceId === "string" && body.fromDeviceId.trim().length > 0
+      ? body.fromDeviceId.trim().slice(0, 128)
+      : "rest";
+    const targetDeviceId = typeof body.targetDeviceId === "string" ? body.targetDeviceId : undefined;
+    const command = sanitizeDeviceCommand(body.command ?? body, fromDeviceId, targetDeviceId);
+    if (!command) return Response.json({ error: "invalid device command" }, { status: 400 });
+    const delivered = this.deliverDeviceCommand(command);
+    if (!delivered) return Response.json({ error: "device is offline" }, { status: 409 });
+    return Response.json({ delivered: true, commandId: command.commandId });
+  }
+
   private async receiveFriendPresence(request: Request): Promise<Response> {
     const value = await request.json<{ userId?: string; presence?: Presence }>();
     if (!value.userId || !value.presence) return new Response("bad request", { status: 400 });
@@ -112,10 +236,10 @@ export class UserHub extends DurableObject<Env> {
     return this.broadcastJson({ type: "party_invite", ...asObject(value) });
   }
 
-  private async publishPresence(): Promise<void> {
+  private async publishPresence(excludeSocket?: WebSocket): Promise<void> {
     const userId = this.resolveUserId();
     if (!userId) return;
-    const presence = this.aggregatePresence();
+    const presence = this.aggregatePresence(excludeSocket);
     const ids = await friendIds(this.env, userId);
     await Promise.all(
       ids.map(async (friendId) => {
@@ -141,8 +265,9 @@ export class UserHub extends DurableObject<Env> {
     return null;
   }
 
-  private aggregatePresence(): Presence {
+  private aggregatePresence(excludeSocket?: WebSocket): Presence {
     const attachments = this.ctx.getWebSockets()
+      .filter((socket) => socket !== excludeSocket)
       .map((socket) => socket.deserializeAttachment() as SocketAttachment | null)
       .filter((value): value is SocketAttachment => !!value);
     if (attachments.length === 0) return { online: false, updatedAt: Date.now() };
@@ -152,6 +277,47 @@ export class UserHub extends DurableObject<Env> {
         : best,
     );
     return { ...latest.presence, online: true };
+  }
+
+  private listDevices(excludeSocket?: WebSocket): ConnectedDevice[] {
+    const attachments = this.ctx.getWebSockets()
+      .filter((socket) => socket !== excludeSocket)
+      .map((socket) => socket.deserializeAttachment() as SocketAttachment | null)
+      .filter((value): value is SocketAttachment => !!value);
+    return deduplicateConnectedDevices(attachments);
+  }
+
+  private broadcastDevices(excludeFromList?: WebSocket, skipSendTo?: WebSocket): void {
+    const payload = JSON.stringify({
+      type: "devices.update",
+      devices: this.listDevices(excludeFromList),
+      serverAt: Date.now(),
+    });
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === excludeFromList || socket === skipSendTo) continue;
+      try {
+        socket.send(payload);
+      } catch {
+        // A close/error callback will eventually prune this socket.
+      }
+    }
+  }
+
+  private deliverDeviceCommand(command: DeviceCommand, excludeSocket?: WebSocket): boolean {
+    const encoded = JSON.stringify({ type: "device.command", command });
+    let delivered = false;
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === excludeSocket) continue;
+      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+      if (attachment?.deviceId !== command.targetDeviceId) continue;
+      try {
+        socket.send(encoded);
+        delivered = true;
+      } catch {
+        // Ignore dead sockets; close/error callbacks will prune them.
+      }
+    }
+    return delivered;
   }
 
   private broadcastJson(payload: unknown): Response {
