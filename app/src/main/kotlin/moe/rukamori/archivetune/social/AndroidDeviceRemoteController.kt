@@ -35,6 +35,7 @@ import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.playback.PlayerConnection
 import moe.rukamori.archivetune.playback.queues.ListQueue
+import moe.rukamori.archivetune.playback.queues.Queue
 
 internal data class AndroidDeviceAutoSelectionState(
     val connectedDeviceId: String? = null,
@@ -124,6 +125,7 @@ class AndroidDeviceRemoteController(
     @Volatile
     private var playerConnection: PlayerConnection? = null
     private var publishJob: Job? = null
+    private var pendingRemotePlayJob: Job? = null
     private val jobs = mutableListOf<Job>()
 
     init {
@@ -132,7 +134,9 @@ class AndroidDeviceRemoteController(
     }
 
     fun attachPlayerConnection(connection: PlayerConnection?) {
+        playerConnection?.remoteQueueInterceptor = null
         playerConnection = connection
+        connection?.remoteQueueInterceptor = ::tryPlayQueueOnActiveRemote
         playerConnectionFlow.value = connection
         publishJob?.cancel()
         if (connection == null) {
@@ -217,6 +221,65 @@ class AndroidDeviceRemoteController(
         return sendCommand(device.deviceId, SocialDeviceCommandAction.SET_REPEAT, repeatMode = next)
     }
 
+    suspend fun jumpToQueueIndex(
+        deviceId: String,
+        queueIndex: Int,
+        song: SocialSharedSong? = null,
+    ): Result<Unit> = sendCommand(
+        targetDeviceId = deviceId,
+        action = SocialDeviceCommandAction.JUMP_TO_INDEX,
+        queueIndex = queueIndex.coerceAtLeast(0),
+        song = song,
+    )
+
+    fun launchJumpToQueueIndex(
+        deviceId: String,
+        queueIndex: Int,
+        song: SocialSharedSong? = null,
+    ) {
+        scope.launch { jumpToQueueIndex(deviceId, queueIndex, song) }
+    }
+
+    /**
+     * Spotify Connect style: when controlling another device, picking a song/album/playlist
+     * sends the queue straight to that remote device instead of hijacking local playback.
+     */
+    private fun tryPlayQueueOnActiveRemote(queue: Queue): Boolean {
+        val remote = _activeRemoteDevice.value ?: return false
+        pendingRemotePlayJob?.cancel()
+        pendingRemotePlayJob = scope.launch {
+            val resolved = runCatching {
+                withContext(Dispatchers.IO) { queue.getInitialStatus() }
+            }.getOrNull()
+            val sharedQueue = resolved?.let { status ->
+                buildSocialSharedQueue(
+                    title = status.title,
+                    metadata = status.items.map { it.metadata },
+                    currentIndex = status.mediaItemIndex,
+                    maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS,
+                )
+            } ?: queue.preloadItem?.toSocialSharedSongOrNull()?.let { preload ->
+                SocialSharedQueue(title = preload.title, songs = listOf(preload), currentIndex = 0)
+            }
+            if (sharedQueue == null) {
+                // Purely local audio files cannot play on another device; switch cleanly to local.
+                selectLocalDevice()
+                withContext(Dispatchers.Main.immediate) {
+                    playerConnection?.service?.playQueue(queue)
+                }
+                return@launch
+            }
+            sendCommand(
+                targetDeviceId = remote.deviceId,
+                action = SocialDeviceCommandAction.PLAY_QUEUE,
+                positionMs = (resolved?.position ?: 0L).coerceAtLeast(0L),
+                autoPlay = true,
+                queue = sharedQueue,
+            )
+        }
+        return true
+    }
+
     fun launchTogglePlayPause(device: SocialDevice) {
         scope.launch { togglePlayPause(device) }
     }
@@ -253,6 +316,7 @@ class AndroidDeviceRemoteController(
                 title = connection.queueTitle.value,
                 metadata = connection.queueWindows.value.map { it.mediaItem.metadata },
                 currentIndex = connection.currentWindowIndex.value,
+                maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS,
             )
             val fallbackSong = connection.mediaMetadata.value?.toSocialSharedSongOrNull()
             val effectiveQueue = queue ?: fallbackSong?.let {
@@ -312,6 +376,7 @@ class AndroidDeviceRemoteController(
         shuffleEnabled: Boolean? = null,
         repeatMode: SocialDeviceRepeatMode? = null,
         autoPlay: Boolean? = null,
+        queueIndex: Int? = null,
         song: SocialSharedSong? = null,
         queue: SocialSharedQueue? = null,
         destinationDeviceId: String? = null,
@@ -325,6 +390,7 @@ class AndroidDeviceRemoteController(
             shuffleEnabled = shuffleEnabled,
             repeatMode = repeatMode,
             autoPlay = autoPlay,
+            queueIndex = queueIndex,
             song = song,
             queue = queue,
             destinationDeviceId = destinationDeviceId,
@@ -376,9 +442,14 @@ class AndroidDeviceRemoteController(
             connection.repeatMode,
             connection.playbackState,
         ) { _, _, _, _, _ -> Unit }
+        val queueTrigger = combine(
+            connection.queueWindows,
+            connection.currentWindowIndex,
+            connection.queueTitle,
+        ) { _, _, _ -> Unit }
 
         val collectJob = scope.launch {
-            stateTrigger.collect { maybePublish() }
+            combine(stateTrigger, queueTrigger) { _, _ -> Unit }.collect { maybePublish() }
         }
         try {
             maybePublish()
@@ -403,6 +474,12 @@ class AndroidDeviceRemoteController(
             metadata != null && metadata.duration > 0 -> metadata.duration * 1_000L
             else -> 0L
         }
+        val syncedQueue = buildSocialSharedQueue(
+            title = connection.queueTitle.value,
+            metadata = connection.queueWindows.value.map { it.mediaItem.metadata },
+            currentIndex = connection.currentWindowIndex.value,
+            maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS,
+        )
         SocialDevicePlaybackState(
             isPlaying = connection.isPlaying.value,
             songId = shareable?.id ?: metadata?.id,
@@ -416,6 +493,7 @@ class AndroidDeviceRemoteController(
             repeatMode = connection.repeatMode.value.toSocialRepeatMode(),
             canSkipNext = connection.canSkipNext.value,
             canSkipPrevious = connection.canSkipPrevious.value,
+            queue = syncedQueue,
             updatedAt = nowMs,
         )
     }
@@ -504,6 +582,24 @@ class AndroidDeviceRemoteController(
                     )
                 }
             }
+            SocialDeviceCommandAction.JUMP_TO_INDEX -> {
+                val requestedIndex = command.queueIndex ?: return
+                withContext(Dispatchers.Main.immediate) {
+                    val windows = connection.queueWindows.value
+                    val queueIds = windows.map { it.mediaItem.metadata?.id ?: it.mediaItem.mediaId }
+                    val targetWindowIndex = resolveAndroidJumpQueueIndex(
+                        queueIds = queueIds,
+                        currentIndex = connection.currentWindowIndex.value,
+                        requestedIndex = requestedIndex,
+                        requestedSongId = command.song?.id,
+                    ) ?: return@withContext
+                    val targetWindow = windows.getOrNull(targetWindowIndex) ?: return@withContext
+                    connection.player.seekToDefaultPosition(targetWindow.firstPeriodIndex)
+                    if (!connection.player.isPlaying) {
+                        connection.player.play()
+                    }
+                }
+            }
             SocialDeviceCommandAction.TRANSFER_TO -> {
                 val destination = command.destinationDeviceId?.takeIf(String::isNotBlank)
                     ?: command.fromDeviceId.takeIf(String::isNotBlank)
@@ -539,6 +635,9 @@ class AndroidDeviceRemoteController(
     }
 
     override fun close() {
+        playerConnection?.remoteQueueInterceptor = null
+        pendingRemotePlayJob?.cancel()
+        pendingRemotePlayJob = null
         publishJob?.cancel()
         publishJob = null
         jobs.forEach(Job::cancel)
@@ -546,16 +645,38 @@ class AndroidDeviceRemoteController(
     }
 }
 
+internal fun resolveAndroidJumpQueueIndex(
+    queueIds: List<String>,
+    currentIndex: Int,
+    requestedIndex: Int,
+    requestedSongId: String?,
+): Int? {
+    if (queueIds.isEmpty()) return null
+    val songId = requestedSongId?.takeIf(String::isNotBlank)
+    if (songId != null) {
+        if (requestedIndex in queueIds.indices && queueIds[requestedIndex] == songId) {
+            return requestedIndex
+        }
+        val windowStart = computeAndroidQueueWindowStart(queueIds.size, currentIndex, MAX_DEVICE_SYNC_QUEUE_SONGS)
+        val windowedIndex = windowStart + requestedIndex
+        if (windowedIndex in queueIds.indices && queueIds[windowedIndex] == songId) {
+            return windowedIndex
+        }
+        val closestMatch = queueIds.indices
+            .filter { queueIds[it] == songId }
+            .minByOrNull { abs(it - currentIndex.coerceAtLeast(0)) }
+        if (closestMatch != null) return closestMatch
+    }
+    return requestedIndex.takeIf { it in queueIds.indices }
+}
+
 fun SocialDevice.toRemoteMediaMetadata(): MediaMetadata =
     MediaMetadata(
         id = playback.songId?.takeIf(String::isNotBlank) ?: "remote:$deviceId",
         title = playback.title?.takeIf(String::isNotBlank) ?: name,
-        artists = buildList {
-            playback.artist?.takeIf(String::isNotBlank)?.let {
-                add(MediaMetadata.Artist(id = null, name = it))
-            }
-            add(MediaMetadata.Artist(id = null, name = name))
-        },
+        artists = playback.artist?.takeIf(String::isNotBlank)?.let {
+            listOf(MediaMetadata.Artist(id = null, name = it))
+        }.orEmpty(),
         duration = if (playback.durationMs > 0L) (playback.durationMs / 1_000L).toInt() else -1,
         thumbnailUrl = playback.artworkUrl,
     )
@@ -582,6 +703,7 @@ internal fun shouldPublishAndroidDeviceState(
     if (previous.repeatMode != current.repeatMode) return true
     if (previous.canSkipNext != current.canSkipNext) return true
     if (previous.canSkipPrevious != current.canSkipPrevious) return true
+    if (previous.queue != current.queue) return true
     if (abs(previous.durationMs - current.durationMs) >= 1_000L) return true
     val prevVol = previous.volume
     val currVol = current.volume

@@ -77,6 +77,7 @@ enum class SocialDeviceCommandAction(val wireValue: String) {
     SET_REPEAT("set_repeat"),
     PLAY_SONG("play_song"),
     PLAY_QUEUE("play_queue"),
+    JUMP_TO_INDEX("jump_to_index"),
     TRANSFER_TO("transfer_to");
 
     companion object {
@@ -98,6 +99,7 @@ data class SocialDevicePlaybackState(
     val repeatMode: SocialDeviceRepeatMode? = null,
     val canSkipNext: Boolean = true,
     val canSkipPrevious: Boolean = true,
+    val queue: SocialSharedQueue? = null,
     val updatedAt: Long = 0L,
 ) {
     fun estimatedPositionMs(receivedAtLocalMs: Long, nowLocalMs: Long): Long {
@@ -128,6 +130,7 @@ data class SocialDeviceCommand(
     val shuffleEnabled: Boolean? = null,
     val repeatMode: SocialDeviceRepeatMode? = null,
     val autoPlay: Boolean? = null,
+    val queueIndex: Int? = null,
     val song: SocialSharedSong? = null,
     val queue: SocialSharedQueue? = null,
     val destinationDeviceId: String? = null,
@@ -161,6 +164,7 @@ data class SocialSharedSong(
     val title: String,
     val artist: String? = null,
     val artworkUrl: String? = null,
+    val durationMs: Long? = null,
 )
 
 data class SocialSharedQueue(

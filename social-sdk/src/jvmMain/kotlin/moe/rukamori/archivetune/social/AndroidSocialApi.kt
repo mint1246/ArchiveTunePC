@@ -409,6 +409,7 @@ private fun SocialSharedSong.toJson(): JSONObject =
             },
         )
         .putOpt("artworkUri", artworkUrl)
+        .apply { durationMs?.takeIf { it > 0L }?.let { put("durationMs", it) } }
 
 private fun SocialSharedQueue.toJson(): JSONObject {
     val sharedSongs = songs.take(50)
@@ -436,6 +437,7 @@ private fun parseSharedSong(value: JSONObject): SocialSharedSong =
             }.joinToString().takeIf(String::isNotBlank)
         },
         artworkUrl = value.optNullableString("artworkUri"),
+        durationMs = value.optLong("durationMs", 0L).takeIf { it > 0L },
     )
 
 private fun parseSharedQueue(value: JSONObject): SocialSharedQueue =

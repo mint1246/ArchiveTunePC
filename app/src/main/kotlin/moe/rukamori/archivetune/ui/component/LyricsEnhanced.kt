@@ -109,6 +109,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import moe.rukamori.archivetune.LocalAnimationsDisabled
 import moe.rukamori.archivetune.LocalPlayerConnection
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
+import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.LyricsClickKey
 import moe.rukamori.archivetune.constants.LyricsLineBlurKey
@@ -183,7 +185,13 @@ fun LyricsEnhanced(
     val context = LocalContext.current
     val animationsDisabled = LocalAnimationsDisabled.current
 
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val deviceRemote = LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
+    val latestRemoteDevice = rememberUpdatedState(activeRemoteDevice)
     val playbackParameters by playerConnection.playbackParameters.collectAsState()
 
     val (lyricsClick) = rememberPreference(LyricsClickKey, defaultValue = true)
@@ -231,7 +239,9 @@ fun LyricsEnhanced(
     var shareDialogData by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     var showShareImageDialog by remember { mutableStateOf(false) }
 
-    val currentLyrics by playerConnection.currentLyrics.collectAsState(initial = null)
+    val currentLyrics by remember(playerConnection, mediaMetadata?.id) {
+        playerConnection.database.lyrics(mediaMetadata?.id)
+    }.collectAsState(initial = null)
     val lyrics =
         remember(currentLyrics, mediaMetadata?.id) {
             currentLyrics
@@ -349,8 +359,13 @@ fun LyricsEnhanced(
     val latestLeadMs = rememberUpdatedState(leadMs)
     val latestPlaybackSpeed = rememberUpdatedState(playbackParameters.speed)
     val playbackPositionMs =
-        remember(player) {
-            mutableLongStateOf(player.currentPosition.coerceAtLeast(0L))
+        remember(player, activeRemoteDevice?.deviceId) {
+            val initialPos =
+                activeRemoteDevice?.playback?.estimatedPositionMs(
+                    activeRemoteDevice.receivedAtLocalMs,
+                    System.currentTimeMillis(),
+                ) ?: player.currentPosition
+            mutableLongStateOf(initialPos.coerceAtLeast(0L))
         }
     val instrumentalEntries = remember(lyricsEntries) { lyricsEntries.filter(LyricsEntry::isInstrumental) }
     var isManualScrolling by remember { mutableStateOf(false) }
@@ -358,16 +373,23 @@ fun LyricsEnhanced(
     val listState = key(lyricsSessionKey) { rememberLazyListState() }
 
     LaunchedEffect(lyricsSessionKey) {
-        playbackPositionMs.longValue = player.currentPosition.coerceAtLeast(0L)
+        val remote = latestRemoteDevice.value
+        val initialPos =
+            remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                ?: player.currentPosition
+        playbackPositionMs.longValue = initialPos.coerceAtLeast(0L)
         isManualScrolling = false
         lastManualScrollTime = 0L
         isSelectionModeActive = false
         selectedLineKeys.clear()
     }
 
-    LaunchedEffect(player, lyricsSessionKey, animationsDisabled, playbackParameters.speed) {
+    LaunchedEffect(player, lyricsSessionKey, animationsDisabled, playbackParameters.speed, activeRemoteDevice?.deviceId) {
         var wasSliderActive = false
-        var anchorPlayerPositionMs = player.currentPosition.coerceAtLeast(0L)
+        val startRemote = latestRemoteDevice.value
+        var anchorPlayerPositionMs =
+            (startRemote?.playback?.estimatedPositionMs(startRemote.receivedAtLocalMs, System.currentTimeMillis())
+                ?: player.currentPosition).coerceAtLeast(0L)
         var anchorFrameNanos = 0L
         while (isActive) {
             val sliderPosition = latestSliderPositionProvider.value()
@@ -377,8 +399,13 @@ fun LyricsEnhanced(
             }
             wasSliderActive = isSliderActive
 
-            val rawPosition = (sliderPosition ?: player.currentPosition).coerceAtLeast(0L)
-            if (sliderPosition != null || !player.isPlaying || animationsDisabled) {
+            val remote = latestRemoteDevice.value
+            val currentLivePosition =
+                remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                    ?: player.currentPosition
+            val isPlaybackRunning = remote?.playback?.isPlaying ?: player.isPlaying
+            val rawPosition = (sliderPosition ?: currentLivePosition).coerceAtLeast(0L)
+            if (sliderPosition != null || !isPlaybackRunning || animationsDisabled) {
                 anchorPlayerPositionMs = rawPosition
                 anchorFrameNanos = 0L
                 if (playbackPositionMs.longValue != rawPosition) {
@@ -732,7 +759,12 @@ fun LyricsEnhanced(
                                 if (isSelectionModeActive) {
                                     toggleSelectedLine(line.selectionKey())
                                 } else if (lyricsClick && isSynced && line.start > 0) {
-                                    player.seekTo(line.start.toLong())
+                                    val remote = activeRemoteDevice
+                                    if (remote != null && deviceRemote != null) {
+                                        deviceRemote.launchSeekTo(remote.deviceId, line.start.toLong())
+                                    } else {
+                                        player.seekTo(line.start.toLong())
+                                    }
                                 }
                             },
                             onLinePressed = { line ->

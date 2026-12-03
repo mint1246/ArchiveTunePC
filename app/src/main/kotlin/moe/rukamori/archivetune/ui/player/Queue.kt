@@ -117,7 +117,11 @@ import moe.rukamori.archivetune.playback.android.toQueueReorderWindow
 import moe.rukamori.archivetune.playback.api.QueueDragDestination
 import moe.rukamori.archivetune.playback.api.QueueReorderAction
 import moe.rukamori.archivetune.playback.api.QueueReorderPlanner
+import moe.rukamori.archivetune.social.toAndroidPlayerRepeatMode
+import moe.rukamori.archivetune.social.toPlaybackMediaMetadata
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.together.permissionsFor
+import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
 import moe.rukamori.archivetune.ui.component.BottomSheet
 import moe.rukamori.archivetune.ui.component.BottomSheetState
 import moe.rukamori.archivetune.ui.component.LocalBottomSheetPageState
@@ -158,16 +162,29 @@ fun Queue(
     val bottomSheetPageState = LocalBottomSheetPageState.current
 
     val playerConnection = LocalPlayerConnection.current ?: return
-    val isPlaying by playerConnection.isPlaying.collectAsState()
-    val repeatMode by playerConnection.repeatMode.collectAsState()
+    val localIsPlaying by playerConnection.isPlaying.collectAsState()
+    val localRepeatMode by playerConnection.repeatMode.collectAsState()
+    val deviceRemote = LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    val isRemoteControlActive = activeRemoteDevice != null && deviceRemote != null
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
+    val repeatMode = activeRemoteDevice?.playback?.repeatMode?.toAndroidPlayerRepeatMode() ?: localRepeatMode
 
     val currentWindowIndex by playerConnection.currentWindowIndex.collectAsState()
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
     val currentSong by playerConnection.currentSong.collectAsState(initial = null)
-    val currentSongLiked = currentSong?.song?.liked == true
+    val currentSongLiked = !isRemoteControlActive && currentSong?.song?.liked == true
 
     val currentFormat by playerConnection.currentFormat.collectAsState(initial = null)
-    val queueTitle by playerConnection.queueTitle.collectAsState()
+    val localQueueTitle by playerConnection.queueTitle.collectAsState()
+    val queueTitle = if (isRemoteControlActive) {
+        activeRemoteDevice.playback.queue?.title?.takeIf(String::isNotBlank) ?: activeRemoteDevice.name
+    } else {
+        localQueueTitle
+    }
 
     val selectedSongs = remember { mutableStateListOf<MediaMetadata>() }
     val selectedItems = remember { mutableStateListOf<Timeline.Window>() }
@@ -192,7 +209,7 @@ fun Queue(
     val togetherForcesLock =
         togetherSessionState is moe.rukamori.archivetune.together.TogetherSessionState.Joined &&
             (togetherSessionState as moe.rukamori.archivetune.together.TogetherSessionState.Joined).role is moe.rukamori.archivetune.together.TogetherRole.Guest
-    val effectiveLocked = locked || togetherForcesLock
+    val effectiveLocked = locked || togetherForcesLock || isRemoteControlActive
 
     val playerDesignStyle by rememberEnumPreference(
         key = PlayerDesignStyleKey,
@@ -442,7 +459,13 @@ fun Queue(
                             }
                         },
                         onShowLyrics = onShowLyrics,
-                        onRepeatModeClick = { playerConnection.player.toggleRepeatMode() },
+                        onRepeatModeClick = {
+                            if (isRemoteControlActive) {
+                                deviceRemote.launchCycleRepeat(activeRemoteDevice)
+                            } else {
+                                playerConnection.player.toggleRepeatMode()
+                            }
+                        },
                         onMenuClick = {
                             menuState.show {
                                 PlayerMenu(
@@ -599,7 +622,8 @@ fun Queue(
                 }
 
                 PlayerDesignStyle.V9, PlayerDesignStyle.V10 -> {
-                    val shuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+                    val localShuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+                    val shuffleModeEnabled = activeRemoteDevice?.playback?.shuffleEnabled ?: localShuffleModeEnabled
                     QueueCollapsedContentV9(
                         showCodecOnPlayer = showCodecOnPlayer,
                         currentFormat = currentFormat,
@@ -609,9 +633,19 @@ fun Queue(
                         shuffleModeEnabled = shuffleModeEnabled,
                         repeatMode = repeatMode,
                         onShuffleClick = {
-                            playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+                            if (isRemoteControlActive) {
+                                deviceRemote.launchSetShuffle(activeRemoteDevice.deviceId, !shuffleModeEnabled)
+                            } else {
+                                playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+                            }
                         },
-                        onRepeatModeClick = { playerConnection.player.toggleRepeatMode() },
+                        onRepeatModeClick = {
+                            if (isRemoteControlActive) {
+                                deviceRemote.launchCycleRepeat(activeRemoteDevice)
+                            } else {
+                                playerConnection.player.toggleRepeatMode()
+                            }
+                        },
                         onMenuClick = {
                             menuState.show {
                                 PlayerMenu(
@@ -865,6 +899,41 @@ fun Queue(
             }
         }
 
+        val remoteQueueSongs = activeRemoteDevice?.playback?.queue?.songs.orEmpty()
+        val remoteQueueItems =
+            remember(activeRemoteDevice, remoteQueueSongs) {
+                if (!isRemoteControlActive) {
+                    emptyList()
+                } else if (remoteQueueSongs.isNotEmpty()) {
+                    remoteQueueSongs.map { it.toPlaybackMediaMetadata() }
+                } else {
+                    listOfNotNull(activeRemoteDevice?.toRemoteMediaMetadata())
+                }
+            }
+        val remoteCurrentIndex =
+            remember(activeRemoteDevice, remoteQueueItems) {
+                val syncedQueue = activeRemoteDevice?.playback?.queue
+                when {
+                    remoteQueueItems.isEmpty() -> -1
+                    syncedQueue != null && syncedQueue.currentIndex in remoteQueueItems.indices -> syncedQueue.currentIndex
+                    else -> 0
+                }
+            }
+        val localShuffleEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+        val effectiveShuffleEnabled = activeRemoteDevice?.playback?.shuffleEnabled ?: localShuffleEnabled
+
+        LaunchedEffect(
+            state.isCollapsed,
+            scrollToCurrentRequested,
+            isRemoteControlActive,
+            remoteCurrentIndex,
+        ) {
+            if (!state.isCollapsed && scrollToCurrentRequested && isRemoteControlActive && remoteCurrentIndex >= 0) {
+                lazyListState.scrollToItem(remoteCurrentIndex + headerItems)
+                scrollToCurrentRequested = false
+            }
+        }
+
         Box(
             modifier =
                 Modifier
@@ -878,16 +947,18 @@ fun Queue(
                     liked = currentSongLiked,
                     isPlaying = isPlaying,
                     repeatMode = repeatMode,
-                    shuffleModeEnabled = playerConnection.player.shuffleModeEnabled,
+                    shuffleModeEnabled = effectiveShuffleEnabled,
                     locked = effectiveLocked,
-                    songCount = queueWindows.size,
-                    queueDuration = queueLength,
-                    infiniteQueueEnabled = infiniteQueueEnabled,
-                    infiniteQueueLoading = infiniteQueueLoading,
+                    songCount = if (isRemoteControlActive) remoteQueueItems.size else queueWindows.size,
+                    queueDuration = if (isRemoteControlActive) remoteQueueItems.sumOf { it.duration.coerceAtLeast(0) } else queueLength,
+                    infiniteQueueEnabled = if (isRemoteControlActive) false else infiniteQueueEnabled,
+                    infiniteQueueLoading = if (isRemoteControlActive) false else infiniteQueueLoading,
                     backgroundColor = backgroundColor,
                     onBackgroundColor = onBackgroundColor,
                     onToggleLike = {
-                        playerConnection.service.toggleLike()
+                        if (!isRemoteControlActive) {
+                            playerConnection.service.toggleLike()
+                        }
                     },
                     onMenuClick = {
                         menuState.show {
@@ -897,7 +968,9 @@ fun Queue(
                                 playerBottomSheetState = playerBottomSheetState,
                                 isQueueTrigger = true,
                                 onRemoveFromQueue = {
-                                    currentWindow?.let { onRemoveWithUndo(it) }
+                                    if (!isRemoteControlActive) {
+                                        currentWindow?.let { onRemoveWithUndo(it) }
+                                    }
                                 },
                                 onShowDetailsDialog = {
                                     mediaMetadata?.id?.let {
@@ -911,6 +984,7 @@ fun Queue(
                         }
                     },
                     onClearQueueClick = {
+                        if (isRemoteControlActive) return@CurrentSongHeader
                         val windowsToRemove =
                             if (currentWindowIndex in queueWindows.indices) {
                                 queueWindows.filterIndexed { index, _ -> index != currentWindowIndex }
@@ -930,20 +1004,31 @@ fun Queue(
                             playerConnection.service.onInfiniteQueueDisabled()
                         }
                     },
-                    onRepeatClick = { playerConnection.player.toggleRepeatMode() },
+                    onRepeatClick = {
+                        if (isRemoteControlActive) {
+                            deviceRemote.launchCycleRepeat(activeRemoteDevice)
+                        } else {
+                            playerConnection.player.toggleRepeatMode()
+                        }
+                    },
                     onShuffleClick = {
-                        coroutineScope.launch(Dispatchers.Main) {
-                            playerConnection.player.shuffleModeEnabled = !playerConnection.player.shuffleModeEnabled
+                        if (isRemoteControlActive) {
+                            deviceRemote.launchSetShuffle(activeRemoteDevice.deviceId, !effectiveShuffleEnabled)
+                        } else {
+                            coroutineScope.launch(Dispatchers.Main) {
+                                playerConnection.player.shuffleModeEnabled = !playerConnection.player.shuffleModeEnabled
+                            }
                         }
                     },
                     onLockClick = {
-                        if (togetherForcesLock) {
+                        if (togetherForcesLock || isRemoteControlActive) {
                             Toast.makeText(context, R.string.not_allowed, Toast.LENGTH_SHORT).show()
                         } else {
                             locked = !locked
                         }
                     },
                     onInfiniteQueueClick = {
+                        if (isRemoteControlActive) return@CurrentSongHeader
                         val nextInfiniteQueueEnabled = !infiniteQueueEnabled
                         infiniteQueueEnabled = nextInfiniteQueueEnabled
                         if (nextInfiniteQueueEnabled) {
@@ -981,6 +1066,44 @@ fun Queue(
                         )
                     }
 
+                    if (isRemoteControlActive) {
+                        itemsIndexed(
+                            items = remoteQueueItems,
+                            key = { index, item -> "remote:$index:${item.id}" },
+                            contentType = { _, _ -> "remote_queue_item" },
+                        ) { index, trackMetadata ->
+                            val isActive = index == remoteCurrentIndex
+                            val shouldLoadImages by remember {
+                                derivedStateOf {
+                                    state.value > state.collapsedBound + 80.dp
+                                }
+                            }
+                            MediaMetadataListItem(
+                                mediaMetadata = trackMetadata,
+                                isSelected = false,
+                                isActive = isActive,
+                                isPlaying = isPlaying && isActive,
+                                shouldLoadImage = shouldLoadImages,
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(backgroundColor)
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (index == remoteCurrentIndex) {
+                                                    deviceRemote.launchTogglePlayPause(activeRemoteDevice)
+                                                } else {
+                                                    deviceRemote.launchJumpToQueueIndex(
+                                                        deviceId = activeRemoteDevice.deviceId,
+                                                        queueIndex = index,
+                                                        song = remoteQueueSongs.getOrNull(index),
+                                                    )
+                                                }
+                                            },
+                                        ),
+                            )
+                        }
+                    } else {
                     itemsIndexed(
                         items = mutableQueueWindows,
                         key = { _, item -> item.queueItemKey },
@@ -1177,6 +1300,7 @@ fun Queue(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

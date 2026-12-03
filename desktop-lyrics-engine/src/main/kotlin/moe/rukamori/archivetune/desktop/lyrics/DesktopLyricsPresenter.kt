@@ -3,6 +3,7 @@ package moe.rukamori.archivetune.desktop.lyrics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.supervisorScope
 import java.util.concurrent.atomic.AtomicLong
@@ -77,6 +78,7 @@ class DesktopLyricsPresenter(
     private val localChordAnalyzer: (suspend (PlaybackItem, ChordRequest) -> Result<ChordTrack>)? = null,
     private val lyricsTranslator: DesktopLyricsTranslator? = null,
     private val translationTargetLanguage: () -> String = { "en" },
+    private val externalPlaybackState: StateFlow<PlaybackSnapshot?> = MutableStateFlow(null),
 ) : AutoCloseable {
     val canTranslate: Boolean get() = lyricsTranslator != null
     @Volatile private var lyricsClient: JvmLyricsClient = lyricsClient
@@ -95,9 +97,10 @@ class DesktopLyricsPresenter(
     }
     private val _chordState = MutableStateFlow<DesktopChordState>(DesktopChordState.Idle)
     val chordState: StateFlow<DesktopChordState> = _chordState.asStateFlow()
+    private val _effectivePlaybackState = MutableStateFlow(externalPlaybackState.value ?: playback.state.value)
     /** Exposed for the desktop surface to render artwork and playback-aware chrome. */
-    val playbackState: StateFlow<PlaybackSnapshot> = playback.state
-    private val _positionMs = MutableStateFlow(0L)
+    val playbackState: StateFlow<PlaybackSnapshot> = _effectivePlaybackState.asStateFlow()
+    private val _positionMs = MutableStateFlow(_effectivePlaybackState.value.positionMs)
     /** Hot position stream for the SpicyLyrics-style animator (per-frame consumer). */
     val positionMsFlow: StateFlow<Long> = _positionMs.asStateFlow()
     private var searchJob: Job? = null
@@ -108,10 +111,12 @@ class DesktopLyricsPresenter(
     private val chordGeneration = AtomicLong()
     private val translationGeneration = AtomicLong()
     private val active = MutableStateFlow(initiallyActive)
+    private fun currentPlaybackSnapshot(): PlaybackSnapshot = externalPlaybackState.value ?: playback.state.value
     private val itemJob: Job = scope.launch {
-        active.combine(
-            playback.state.map { it.currentItem }.distinctUntilChanged(),
-        ) { isActive, item -> isActive to item }
+        val effectiveItems = combine(playback.state, externalPlaybackState) { local, remote ->
+            (remote ?: local).currentItem
+        }.distinctUntilChanged()
+        active.combine(effectiveItems) { isActive, item -> isActive to item }
             .collectLatest { (isActive, item) ->
                 if (!isActive) {
                     loadGeneration.incrementAndGet()
@@ -156,12 +161,30 @@ class DesktopLyricsPresenter(
                 cancelTranslation()
                 selectedDocument = null
                 _searchState.value = DesktopLyricsSearchState(item.metadata.id, item.toLyricsRequestOrNull())
-                load(item, playback.state.value.positionMs, loadGeneration.incrementAndGet())
+                load(item, _positionMs.value, loadGeneration.incrementAndGet())
             }
     }
     private val positionJob: Job = scope.launch {
-        playback.state.collectLatest { snapshot ->
-            _positionMs.value = snapshot.positionMs
+        combine(
+            playback.state,
+            externalPlaybackState,
+            active,
+        ) { local, remote, isActive ->
+            Triple(remote ?: local, remote != null, isActive)
+        }.collectLatest { (snapshot, isRemote, isActive) ->
+            _effectivePlaybackState.value = snapshot
+            val basePositionMs = snapshot.positionMs.coerceAtLeast(0L)
+            _positionMs.value = basePositionMs
+            if (isRemote && isActive && snapshot.isPlaying) {
+                val baseWallMs = System.currentTimeMillis()
+                val durationMs = snapshot.durationMs.coerceAtLeast(0L)
+                while (true) {
+                    delay(250L)
+                    val elapsed = (System.currentTimeMillis() - baseWallMs).coerceAtLeast(0L)
+                    val estimated = basePositionMs + elapsed
+                    _positionMs.value = if (durationMs > 0L) estimated.coerceIn(0L, durationMs) else estimated
+                }
+            }
         }
     }
 
@@ -229,9 +252,9 @@ class DesktopLyricsPresenter(
     /** Re-runs provider lookup for the current item after an Empty/Error state. */
     fun retry() {
         if (!active.value) return
-        val item = playback.state.value.currentItem ?: return
+        val item = currentPlaybackSnapshot().currentItem ?: return
         val generation = loadGeneration.incrementAndGet()
-        scope.launch { load(item, playback.state.value.positionMs, generation) }
+        scope.launch { load(item, _positionMs.value, generation) }
     }
 
     /** Replaces the provider set after settings or secure credentials change, then reloads lyrics. */
@@ -251,7 +274,7 @@ class DesktopLyricsPresenter(
      */
     fun loadChords() {
         if (!active.value) return
-        val snapshot = playback.state.value
+        val snapshot = currentPlaybackSnapshot()
         val item = snapshot.currentItem ?: return
         if (item.metadata.isPodcast) return
         val itemId = item.metadata.id
@@ -272,14 +295,14 @@ class DesktopLyricsPresenter(
             // Human-authored Songsterr labels remain the best source. If they are absent, prefer
             // the local whole-mix neural recognizer before the older per-tab-note heuristic.
             val authored = chordClient.getChords(request, allowDerived = false)
-            if (generation != chordGeneration.get() || playback.state.value.currentItem?.metadata?.id != itemId) return@launch
+            if (generation != chordGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != itemId) return@launch
             val result =
                 authored.getOrNull()?.let(Result.Companion::success)
                     ?: localChordAnalyzer
                         ?.invoke(item, request)
                         ?.takeIf { it.isSuccess }
                     ?: chordClient.getChords(request, allowDerived = true)
-            if (generation != chordGeneration.get() || playback.state.value.currentItem?.metadata?.id != itemId) return@launch
+            if (generation != chordGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != itemId) return@launch
             result.fold(
                 onSuccess = { track ->
                     synchronized(chordCache) { chordCache[itemId] = track }
@@ -301,7 +324,7 @@ class DesktopLyricsPresenter(
     fun loadChordsFromLocalModel() {
         if (!active.value) return
         val analyzer = localChordAnalyzer ?: return
-        val snapshot = playback.state.value
+        val snapshot = currentPlaybackSnapshot()
         val item = snapshot.currentItem ?: return
         if (item.metadata.isPodcast) return
         val itemId = item.metadata.id
@@ -316,7 +339,7 @@ class DesktopLyricsPresenter(
         _chordState.value = DesktopChordState.Loading(itemId)
         chordJob = scope.launch {
             val result = analyzer(item, request)
-            if (generation != chordGeneration.get() || playback.state.value.currentItem?.metadata?.id != itemId) return@launch
+            if (generation != chordGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != itemId) return@launch
             result.fold(
                 onSuccess = { track ->
                     synchronized(chordCache) { chordCache[itemId] = track }
@@ -334,7 +357,7 @@ class DesktopLyricsPresenter(
 
     fun search(request: LyricsRequest) {
         if (!active.value) return
-        val item = playback.state.value.currentItem ?: return
+        val item = currentPlaybackSnapshot().currentItem ?: return
         val itemId = item.metadata.id
         searchJob?.cancel()
         val pending = lyricsClient.providers.map {
@@ -355,7 +378,7 @@ class DesktopLyricsPresenter(
                         } catch (_: Exception) {
                             LyricsProviderSearchResult(provider.id, provider.name, LyricsProviderSearchStatus.FAILED)
                         }
-                        if (playback.state.value.currentItem?.metadata?.id == itemId) {
+                        if (currentPlaybackSnapshot().currentItem?.metadata?.id == itemId) {
                             val current = _searchState.value
                             val updated = current.results.toMutableList().also { if (index in it.indices) it[index] = result }
                             _searchState.value = current.copy(results = updated)
@@ -363,7 +386,7 @@ class DesktopLyricsPresenter(
                     }
                 }.joinAll()
             }
-            if (playback.state.value.currentItem?.metadata?.id == itemId) {
+            if (currentPlaybackSnapshot().currentItem?.metadata?.id == itemId) {
                 val current = _searchState.value
                 _searchState.value = current.copy(
                     searching = false,
@@ -375,11 +398,11 @@ class DesktopLyricsPresenter(
 
     fun select(result: LyricsProviderSearchResult): Boolean {
         if (!active.value) return false
-        val item = playback.state.value.currentItem ?: return false
+        val item = currentPlaybackSnapshot().currentItem ?: return false
         val document = result.document ?: return false
         loadGeneration.incrementAndGet()
         cancelTranslation()
-        val rendered = showDocument(item.metadata.id, document, playback.state.value.positionMs)
+        val rendered = showDocument(item.metadata.id, document, _positionMs.value)
         if (rendered) synchronized(cache) { cache[item.metadata.id] = document }
         return rendered
     }
@@ -407,7 +430,7 @@ class DesktopLyricsPresenter(
                     sourceLines = current.timeline.lines.map(TimedLyricLine::text),
                     targetLanguage = language,
                 )
-                if (generation != translationGeneration.get() || playback.state.value.currentItem?.metadata?.id != current.itemId) return@launch
+                if (generation != translationGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != current.itemId) return@launch
                 if (translated.size != current.timeline.lines.size || translated.any(String::isBlank)) {
                     error("Translation service returned an incomplete translation")
                 }
@@ -415,7 +438,7 @@ class DesktopLyricsPresenter(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Exception) {
-                if (generation == translationGeneration.get() && playback.state.value.currentItem?.metadata?.id == current.itemId) {
+                if (generation == translationGeneration.get() && currentPlaybackSnapshot().currentItem?.metadata?.id == current.itemId) {
                     _translationState.value = DesktopLyricsTranslationState.Error(
                         current.itemId,
                         failure.message?.takeIf(String::isNotBlank) ?: "Lyrics could not be translated",

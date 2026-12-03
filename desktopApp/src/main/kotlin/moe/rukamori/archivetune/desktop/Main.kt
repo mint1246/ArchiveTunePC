@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import moe.rukamori.archivetune.desktop.platform.toRemotePlaybackSnapshot
 import moe.rukamori.archivetune.desktop.platform.DesktopPartyPlaybackPolicy
 import moe.rukamori.archivetune.desktop.platform.DesktopAudioAnalysisRepository
 import moe.rukamori.archivetune.desktop.platform.DesktopRuntime
@@ -109,6 +110,17 @@ fun main() {
             playTogether = playTogether,
         ),
     )
+    playTogether.attachRemoteQueueInterceptor(deviceRemote::playQueueOnActiveRemote)
+    runtime.applicationScope.launch {
+        deviceRemote.activeRemoteDevice.collect { remote ->
+            musicServices.setRemotePlaybackOverride(
+                remote?.toRemotePlaybackSnapshot(
+                    nowMs = System.currentTimeMillis(),
+                    fallbackVolume = musicServices.playback.state.value.volume,
+                ),
+            )
+        }
+    }
     val notificationCenter = DesktopNotificationCenter(runtime.applicationScope)
     musicServices.attachPartyPlaybackPolicyProvider {
         val party = playTogether.state.value
@@ -355,10 +367,14 @@ fun main() {
                         initialDestination = latestDestination,
                     )
                 }
-                val dynamicArtworkUri by remember(musicServices) {
-                    musicServices.playback.state
-                        .map { it.currentItem?.metadata?.artworkUri }
-                        .distinctUntilChanged()
+                val dynamicArtworkUri by remember(musicServices, deviceRemote) {
+                    combine(
+                        musicServices.playback.state,
+                        deviceRemote.activeRemoteDevice,
+                    ) { local, remote ->
+                        if (remote != null) remote.playback.artworkUrl
+                        else local.currentItem?.metadata?.artworkUri
+                    }.distinctUntilChanged()
                 }.collectAsState(musicServices.playback.state.value.currentItem?.metadata?.artworkUri)
                 val lyricsContent: @Composable (Modifier, Boolean) -> Unit = remember {
                     { modifier, useShellDynamicBackdrop ->
@@ -543,6 +559,7 @@ fun main() {
                                 moe.rukamori.archivetune.desktop.ui.DesktopQueuePanel(
                                     services = musicServices,
                                     playTogether = playTogether,
+                                    deviceRemote = deviceRemote,
                                     onClose = { showQueue = false },
                                     modifier = Modifier.fillMaxHeight().width(queueWidth),
                                 )

@@ -177,6 +177,7 @@ import moe.rukamori.archivetune.extensions.metadata
 import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.social.toAndroidPlayerRepeatMode
+import moe.rukamori.archivetune.social.toPlaybackMediaMetadata
 import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.ui.component.BottomSheet
 import moe.rukamori.archivetune.ui.component.BottomSheetState
@@ -426,7 +427,12 @@ fun BottomSheetPlayer(
     }
     val currentSong by playerConnection.currentSong.collectAsState(initial = null)
     val currentSongLiked = !isRemoteControlActive && currentSong?.song?.liked == true
-    val queueTitle by playerConnection.queueTitle.collectAsState()
+    val localQueueTitle by playerConnection.queueTitle.collectAsState()
+    val queueTitle = if (isRemoteControlActive) {
+        activeRemoteDevice.playback.queue?.title?.takeIf(String::isNotBlank) ?: activeRemoteDevice.name
+    } else {
+        localQueueTitle
+    }
     val currentFormat by playerConnection.currentFormat.collectAsState(initial = null)
     val queueWindows by playerConnection.queueWindows.collectAsState()
     val currentWindowIndex by playerConnection.currentWindowIndex.collectAsState()
@@ -456,7 +462,9 @@ fun BottomSheetPlayer(
         dynamicBackdropActive &&
             !aodModeEnabled &&
             (playerUsesFixedBackground || playerBackground == PlayerBackgroundStyle.DEFAULT)
-    val currentLyricsEntity by playerConnection.currentLyrics.collectAsStateWithLifecycle(initialValue = null)
+    val currentLyricsEntity by remember(playerConnection, mediaMetadata?.id) {
+        playerConnection.database.lyrics(mediaMetadata?.id)
+    }.collectAsStateWithLifecycle(initialValue = null)
     val (thumbnailCornerRadius) = rememberPreference(ThumbnailCornerRadiusKey, defaultValue = 8f)
     val lowDataModeActive = rememberLowDataModeActive()
     val playerSwapState =
@@ -1297,8 +1305,15 @@ fun BottomSheetPlayer(
         val updatedOnSliderValueChangeFinished by rememberUpdatedState(onSliderValueChangeFinished)
 
         val nextUpMetadata =
-            remember(queueWindows, currentWindowIndex) {
-                queueWindows.getOrNull(currentWindowIndex + 1)?.mediaItem?.metadata
+            remember(queueWindows, currentWindowIndex, activeRemoteDevice) {
+                val remoteQueue = activeRemoteDevice?.playback?.queue
+                if (activeRemoteDevice != null) {
+                    remoteQueue?.let { q ->
+                        q.songs.getOrNull(q.currentIndex + 1)?.toPlaybackMediaMetadata()
+                    }
+                } else {
+                    queueWindows.getOrNull(currentWindowIndex + 1)?.mediaItem?.metadata
+                }
             }
 
         val enrichedMetadata =

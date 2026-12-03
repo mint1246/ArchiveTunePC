@@ -83,4 +83,68 @@ class AndroidDeviceRemotePolicyTest {
         )
         assertNull(active4)
     }
+
+    @Test
+    fun remoteMediaMetadataKeepsArtistCleanWithoutDeviceName() {
+        val pc = SocialDevice(
+            deviceId = "pc-1",
+            name = "mint-pc",
+            platform = SocialDevicePlatform.LINUX,
+            playback = SocialDevicePlaybackState(
+                isPlaying = true,
+                songId = "abc12345678",
+                title = "Nightcall",
+                artist = "Kavinsky",
+                artworkUrl = "https://example.com/art.jpg",
+                durationMs = 258_000L,
+            ),
+        )
+        val metadata = pc.toRemoteMediaMetadata()
+        assertEquals("abc12345678", metadata.id)
+        assertEquals("Nightcall", metadata.title)
+        assertEquals(listOf("Kavinsky"), metadata.artists.map { it.name })
+        assertEquals(258, metadata.duration)
+        assertEquals("https://example.com/art.jpg", metadata.thumbnailUrl)
+    }
+
+    @Test
+    fun resolvesAndroidJumpQueueIndexAndPublishesQueueUpdates() {
+        val ids = (0..649).map { "vid-$it" }
+        assertEquals(153, resolveAndroidJumpQueueIndex(ids, currentIndex = 649, requestedIndex = 3, requestedSongId = "vid-153"))
+        val metadata69 = (0 until 69).map { i ->
+            moe.rukamori.archivetune.models.MediaMetadata(
+                id = "vid${i.toString().padStart(8, '0')}",
+                title = "Track $i",
+                artists = emptyList(),
+                duration = 180,
+            )
+        }
+        val synced69 = buildSocialSharedQueue("69 Mix", metadata69, currentIndex = 68, maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS)
+        assertEquals(69, synced69?.songs?.size)
+        assertEquals(68, synced69?.currentIndex)
+
+        val metadata650 = (0 until 650).map { i ->
+            moe.rukamori.archivetune.models.MediaMetadata(
+                id = "big${i.toString().padStart(8, '0')}",
+                title = "Big $i",
+                artists = emptyList(),
+                duration = 180,
+            )
+        }
+        val synced650 = buildSocialSharedQueue("Huge", metadata650, currentIndex = 649, maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS)
+        assertEquals(500, synced650?.songs?.size)
+        assertEquals(499, synced650?.currentIndex)
+        assertEquals("big00000150", synced650?.songs?.first()?.id)
+        assertEquals("big00000649", synced650?.songs?.last()?.id)
+
+        val base = SocialDevicePlaybackState(isPlaying = true, songId = "vid-1", title = "One", positionMs = 1_000L)
+        val withQueue = base.copy(
+            queue = SocialSharedQueue(
+                title = "PC Queue",
+                songs = listOf(SocialSharedSong(id = "vid-1", title = "One", artist = "A")),
+                currentIndex = 0,
+            ),
+        )
+        assertTrue(shouldPublishAndroidDeviceState(base, 1_000L, withQueue, 1_100L))
+    }
 }

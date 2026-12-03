@@ -178,16 +178,28 @@ fun LyricsScreen(
     val database = LocalDatabase.current
     val view = LocalView.current
 
-    val playbackState by playerConnection.playbackState.collectAsStateWithLifecycle()
-    val isPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
+    val localPlaybackState by playerConnection.playbackState.collectAsStateWithLifecycle()
+    val localIsPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsStateWithLifecycle()?.value
+    val isRemoteControlActive = activeRemoteDevice != null && deviceRemote != null
+    val playbackState = if (isRemoteControlActive) STATE_READY else localPlaybackState
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
     val deviceMusicVolumeController = rememberDeviceMusicVolumeController()
+    val effectiveVolume = activeRemoteDevice?.playback?.volume ?: deviceMusicVolumeController.volumeFraction
     val onVolumeChange =
-        remember(deviceMusicVolumeController) {
+        remember(deviceMusicVolumeController, activeRemoteDevice, deviceRemote) {
             { volume: Float ->
-                deviceMusicVolumeController.setVolumeFraction(volume)
+                if (activeRemoteDevice != null && deviceRemote != null) {
+                    deviceRemote.launchSetVolume(activeRemoteDevice.deviceId, volume)
+                } else {
+                    deviceMusicVolumeController.setVolumeFraction(volume)
+                }
             }
         }
-    val currentLyrics by playerConnection.currentLyrics.collectAsStateWithLifecycle(initialValue = null)
+    val currentLyrics by remember(database, mediaMetadata.id) {
+        database.lyrics(mediaMetadata.id)
+    }.collectAsStateWithLifecycle(initialValue = null)
     val lyricsRenderViewModel: LyricsRenderViewModel = hiltViewModel()
     val lyricsRenderState by lyricsRenderViewModel.state.collectAsStateWithLifecycle()
     val preparedLyrics = (lyricsRenderState as? LyricsRenderScreenState.Success)?.lyrics
@@ -403,7 +415,30 @@ fun LyricsScreen(
         }
     }
 
-    LaunchedEffect(player, playbackState, mediaMetadata.id) {
+    LaunchedEffect(
+        player,
+        playbackState,
+        mediaMetadata.id,
+        activeRemoteDevice?.deviceId,
+        activeRemoteDevice?.receivedAtLocalMs,
+        activeRemoteDevice?.playback?.isPlaying,
+        activeRemoteDevice?.playback?.positionMs,
+        activeRemoteDevice?.playback?.durationMs,
+    ) {
+        val remote = activeRemoteDevice
+        if (remote != null) {
+            durationState.longValue =
+                remote.playback.durationMs.takeIf { it > 0L }
+                    ?: mediaMetadata.duration.takeIf { it > 0 }?.toLong()?.times(1_000L)
+                    ?: C.TIME_UNSET
+            positionState.longValue = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+            pitchState.floatValue = 1f
+            while (isActive && remote.playback.isPlaying) {
+                delay(200L)
+                positionState.longValue = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+            }
+            return@LaunchedEffect
+        }
         if (playbackState != STATE_READY && playbackState != STATE_BUFFERING) return@LaunchedEffect
         while (isActive) {
             positionState.longValue = player.currentPosition.coerceAtLeast(0L)
@@ -569,7 +604,11 @@ fun LyricsScreen(
                                 chordReloadKey++
                             },
                             onSeek = {
-                                player.seekTo(it)
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchSeekTo(activeRemoteDevice.deviceId, it)
+                                } else {
+                                    player.seekTo(it)
+                                }
                                 positionState.longValue = it
                             },
                             modifier =
@@ -608,11 +647,15 @@ fun LyricsScreen(
                             sliderPosition = sliderPosition,
                             isPlaying = isPlaying,
                             isLoading = isLoading,
-                            volume = deviceMusicVolumeController.volumeFraction,
+                            volume = effectiveVolume,
                             onPositionChange = { sliderPosition = it },
                             onPositionChangeFinished = {
                                 sliderPosition?.let {
-                                    player.seekTo(it)
+                                    if (activeRemoteDevice != null && deviceRemote != null) {
+                                        deviceRemote.launchSeekTo(activeRemoteDevice.deviceId, it)
+                                    } else {
+                                        player.seekTo(it)
+                                    }
                                     positionState.longValue = it
                                 }
                                 sliderPosition = null
@@ -620,15 +663,27 @@ fun LyricsScreen(
                             onVolumeChange = onVolumeChange,
                             onPreviousClick = {
                                 hapticClick()
-                                playerConnection.seekToPrevious()
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+                                } else {
+                                    playerConnection.seekToPrevious()
+                                }
                             },
                             onPlayPauseClick = {
                                 hapticClick()
-                                player.togglePlayPause()
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchTogglePlayPause(activeRemoteDevice)
+                                } else {
+                                    player.togglePlayPause()
+                                }
                             },
                             onNextClick = {
                                 hapticClick()
-                                playerConnection.seekToNext()
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+                                } else {
+                                    playerConnection.seekToNext()
+                                }
                             },
                             foregroundColor = foregroundColor,
                             modifier = Modifier.fillMaxWidth(),
@@ -685,7 +740,11 @@ fun LyricsScreen(
                                 chordReloadKey++
                             },
                             onSeek = {
-                                player.seekTo(it)
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchSeekTo(activeRemoteDevice.deviceId, it)
+                                } else {
+                                    player.seekTo(it)
+                                }
                                 positionState.longValue = it
                             },
                             modifier =
@@ -715,11 +774,15 @@ fun LyricsScreen(
                         sliderPosition = sliderPosition,
                         isPlaying = isPlaying,
                         isLoading = isLoading,
-                        volume = deviceMusicVolumeController.volumeFraction,
+                        volume = effectiveVolume,
                         onPositionChange = { sliderPosition = it },
                         onPositionChangeFinished = {
                             sliderPosition?.let {
-                                player.seekTo(it)
+                                if (activeRemoteDevice != null && deviceRemote != null) {
+                                    deviceRemote.launchSeekTo(activeRemoteDevice.deviceId, it)
+                                } else {
+                                    player.seekTo(it)
+                                }
                                 positionState.longValue = it
                             }
                             sliderPosition = null
@@ -727,15 +790,27 @@ fun LyricsScreen(
                         onVolumeChange = onVolumeChange,
                         onPreviousClick = {
                             hapticClick()
-                            playerConnection.seekToPrevious()
+                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+                            } else {
+                                playerConnection.seekToPrevious()
+                            }
                         },
                         onPlayPauseClick = {
                             hapticClick()
-                            player.togglePlayPause()
+                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                deviceRemote.launchTogglePlayPause(activeRemoteDevice)
+                            } else {
+                                player.togglePlayPause()
+                            }
                         },
                         onNextClick = {
                             hapticClick()
-                            playerConnection.seekToNext()
+                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+                            } else {
+                                playerConnection.seekToNext()
+                            }
                         },
                         foregroundColor = foregroundColor,
                         modifier =

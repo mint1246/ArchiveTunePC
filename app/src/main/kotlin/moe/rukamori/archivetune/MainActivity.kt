@@ -949,24 +949,32 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(playerConnection, enableDynamicTheme, isSystemInDarkTheme, customThemeColor) {
-                val playerConnection = playerConnection
-                if (!enableDynamicTheme || playerConnection == null) {
+                if (!enableDynamicTheme) {
                     dynamicArtworkUrl = null
                     dynamicBackdropArtwork = null
                     dynamicThemeSeedPalette = null
-                    themeColor = if (!enableDynamicTheme) customThemeColor else DefaultThemeColor
+                    themeColor = customThemeColor
                     return@LaunchedEffect
                 }
-                playerConnection.service.currentMediaMetadata.collectLatest { song ->
-                    dynamicArtworkUrl = song?.thumbnailUrl
-                    if (song != null) {
+                val localMetadataFlow =
+                    playerConnection?.service?.currentMediaMetadata
+                        ?: MutableStateFlow<moe.rukamori.archivetune.models.MediaMetadata?>(null)
+                combine(
+                    localMetadataFlow,
+                    deviceRemoteController.activeRemoteDevice,
+                ) { localSong, activeRemote ->
+                    if (activeRemote != null) activeRemote.playback.artworkUrl
+                    else localSong?.thumbnailUrl
+                }.distinctUntilChanged().collectLatest { thumbnailUrl ->
+                    dynamicArtworkUrl = thumbnailUrl
+                    if (!thumbnailUrl.isNullOrBlank()) {
                         withContext(Dispatchers.Default) {
                             try {
                                 val result =
                                     imageLoader.execute(
                                         ImageRequest
                                             .Builder(this@MainActivity)
-                                            .data(song.thumbnailUrl)
+                                            .data(thumbnailUrl)
                                             .allowHardware(false)
                                             .build(),
                                     )
@@ -1002,10 +1010,15 @@ class MainActivity : ComponentActivity() {
             }
 
             val dynamicBackdropPlayingFlow =
-                remember(playerConnection) {
-                    playerConnection?.isPlaying ?: MutableStateFlow(false)
+                remember(playerConnection, deviceRemoteController) {
+                    combine(
+                        playerConnection?.isPlaying ?: MutableStateFlow(false),
+                        deviceRemoteController.activeRemoteDevice,
+                    ) { localPlaying, activeRemote ->
+                        activeRemote?.playback?.isPlaying ?: localPlaying
+                    }.distinctUntilChanged()
                 }
-            val dynamicBackdropIsPlaying by dynamicBackdropPlayingFlow.collectAsStateWithLifecycle()
+            val dynamicBackdropIsPlaying by dynamicBackdropPlayingFlow.collectAsStateWithLifecycle(initialValue = false)
             val dynamicBackdropBeatPulse =
                 if (playerConnection != null) {
                     rememberPlayerBeatPulse(

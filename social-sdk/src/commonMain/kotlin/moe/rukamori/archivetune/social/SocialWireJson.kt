@@ -36,6 +36,8 @@ sealed interface SocialRealtimeFrame {
 
 /** Portable kotlinx.serialization.json codecs for ArchiveTune's social wire format. */
 object SocialWireJson {
+    private const val MAX_CHAT_QUEUE_WIRE_ITEMS = 50
+    private const val MAX_DEVICE_QUEUE_WIRE_ITEMS = 500
     fun parseObject(raw: String): JsonObject =
         Json.parseToJsonElement(raw) as? JsonObject
             ?: throw IllegalStateException("Expected JSON object")
@@ -212,6 +214,7 @@ object SocialWireJson {
         repeatMode = obj.nullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
         canSkipNext = obj.boolean("canSkipNext") ?: true,
         canSkipPrevious = obj.boolean("canSkipPrevious") ?: true,
+        queue = (obj["queue"] as? JsonObject)?.let { runCatching { parseSharedQueue(it) }.getOrNull() },
         updatedAt = obj.long("updatedAt") ?: 0L,
     )
 
@@ -229,6 +232,7 @@ object SocialWireJson {
             shuffleEnabled = obj.boolean("shuffleEnabled"),
             repeatMode = obj.nullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
             autoPlay = obj.boolean("autoPlay"),
+            queueIndex = obj.int("queueIndex"),
             song = (obj["song"] as? JsonObject)?.let(::parseSharedSong),
             queue = (obj["queue"] as? JsonObject)?.let(::parseSharedQueue),
             destinationDeviceId = obj.nullableString("destinationDeviceId"),
@@ -256,6 +260,9 @@ object SocialWireJson {
             playback.repeatMode?.let { put("repeatMode", it.wireValue) }
             put("canSkipNext", playback.canSkipNext)
             put("canSkipPrevious", playback.canSkipPrevious)
+            playback.queue?.takeIf { it.songs.isNotEmpty() }?.let {
+                put("queue", encodeSharedQueue(it, maxItems = MAX_DEVICE_QUEUE_WIRE_ITEMS))
+            }
         })
     }
 
@@ -271,8 +278,9 @@ object SocialWireJson {
             command.shuffleEnabled?.let { put("shuffleEnabled", it) }
             command.repeatMode?.let { put("repeatMode", it.wireValue) }
             command.autoPlay?.let { put("autoPlay", it) }
+            command.queueIndex?.let { put("queueIndex", it.coerceAtLeast(0)) }
             command.song?.let { put("song", encodeSharedSong(it)) }
-            command.queue?.let { put("queue", encodeSharedQueue(it)) }
+            command.queue?.let { put("queue", encodeSharedQueue(it, maxItems = MAX_DEVICE_QUEUE_WIRE_ITEMS)) }
             command.destinationDeviceId?.takeIf(String::isNotBlank)?.let { put("destinationDeviceId", it) }
         }
 
@@ -365,10 +373,11 @@ object SocialWireJson {
             song.artist?.takeIf(String::isNotBlank)?.let { add(buildJsonObject { put("name", it) }) }
         })
         song.artworkUrl?.let { put("artworkUri", it) }
+        song.durationMs?.takeIf { it > 0L }?.let { put("durationMs", it) }
     }
 
-    private fun encodeSharedQueue(queue: SocialSharedQueue): JsonObject {
-        val sharedSongs = queue.songs.take(50)
+    private fun encodeSharedQueue(queue: SocialSharedQueue, maxItems: Int = MAX_CHAT_QUEUE_WIRE_ITEMS): JsonObject {
+        val sharedSongs = queue.songs.take(maxItems.coerceAtLeast(1))
         return buildJsonObject {
             queue.title?.let { put("title", it) }
             put("currentIndex", queue.currentIndex.coerceIn(0, (sharedSongs.size - 1).coerceAtLeast(0)))
@@ -389,6 +398,7 @@ object SocialWireJson {
             (entry as? JsonObject)?.nullableString("name")
         }?.joinToString()?.takeIf(String::isNotBlank),
         artworkUrl = obj.nullableString("artworkUri"),
+        durationMs = obj.long("durationMs")?.takeIf { it > 0L },
     )
 
     private fun parseSharedQueue(obj: JsonObject): SocialSharedQueue = SocialSharedQueue(

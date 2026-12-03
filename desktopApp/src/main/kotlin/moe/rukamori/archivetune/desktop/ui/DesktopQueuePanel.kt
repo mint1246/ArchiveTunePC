@@ -77,7 +77,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.party.PartyMode
 import moe.rukamori.archivetune.desktop.party.PlayTogetherManager
+import moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController
 import moe.rukamori.archivetune.desktop.platform.DesktopMusicServices
+import moe.rukamori.archivetune.desktop.platform.toRemotePlaybackSnapshot
+import moe.rukamori.archivetune.desktop.social.SocialDevice
 import moe.rukamori.archivetune.playback.api.PlaybackQueueEntry
 import moe.rukamori.archivetune.playback.api.PlaybackSnapshot
 import moe.rukamori.archivetune.playback.api.RepeatMode
@@ -94,15 +97,21 @@ private val QueueDragHandleSize = 28.dp
 fun DesktopQueuePanel(
     services: DesktopMusicServices,
     playTogether: PlayTogetherManager,
+    deviceRemote: DesktopDeviceRemoteController? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val snapshot by services.playback.state.collectAsState()
+    val localSnapshot by services.playback.state.collectAsState()
     val partyState by playTogether.state.collectAsState()
+    val activeRemote = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    val remoteActive = activeRemote != null && deviceRemote != null
+    val snapshot = remember(localSnapshot, activeRemote) {
+        activeRemote?.toRemotePlaybackSnapshot(fallbackVolume = localSnapshot.volume) ?: localSnapshot
+    }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val playback = services.playback
     val entries = snapshot.queueEntries
-    val guestInParty = partyState.isConnectedGuest
+    val guestInParty = !remoteActive && partyState.isConnectedGuest
     var reorderLocked by remember { mutableStateOf(false) }
 
     Surface(
@@ -112,12 +121,14 @@ fun DesktopQueuePanel(
     ) {
         Column(Modifier.fillMaxSize()) {
             QueueHeader(
-                snapshot,
-                entries,
-                onClose,
-                playback,
+                snapshot = snapshot,
+                entries = entries,
+                onClose = onClose,
+                playback = playback,
+                activeRemote = activeRemote,
+                deviceRemote = deviceRemote,
                 controlsEnabled = !guestInParty,
-                shuffleEnabled = partyState.mode == PartyMode.NONE,
+                shuffleEnabled = remoteActive || partyState.mode == PartyMode.NONE,
                 reorderLocked = reorderLocked,
                 onToggleReorderLock = { reorderLocked = !reorderLocked },
             )
@@ -130,6 +141,8 @@ fun DesktopQueuePanel(
                     snapshot = snapshot,
                     playback = playback,
                     playTogether = playTogether,
+                    activeRemote = activeRemote,
+                    deviceRemote = deviceRemote,
                     guestInParty = guestInParty,
                     guestCanEditQueue = partyState.canEditQueue,
                     guestCanChangeSong = partyState.canChangeSong,
@@ -147,12 +160,15 @@ private fun QueueHeader(
     entries: List<PlaybackQueueEntry>,
     onClose: () -> Unit,
     playback: moe.rukamori.archivetune.playback.api.PlaybackController,
+    activeRemote: SocialDevice?,
+    deviceRemote: DesktopDeviceRemoteController?,
     controlsEnabled: Boolean,
     shuffleEnabled: Boolean,
     reorderLocked: Boolean,
     onToggleReorderLock: () -> Unit,
 ) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val remoteActive = activeRemote != null && deviceRemote != null
     val totalDuration = remember(entries) { entries.sumOf { it.item.metadata.durationHintMs ?: 0L } }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -163,35 +179,66 @@ private fun QueueHeader(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val subtitle = when {
+                    entries.isEmpty() && remoteActive -> "${activeRemote.name} • Queue is empty"
+                    entries.isEmpty() -> "Queue is empty"
+                    remoteActive && totalDuration > 0L -> "${activeRemote.name} • ${entries.size} songs • ${formatDuration(totalDuration)}"
+                    remoteActive -> "${activeRemote.name} • ${entries.size} songs"
+                    else -> "${entries.size} songs • ${formatDuration(totalDuration)}"
+                }
                 Text(
-                    if (entries.isEmpty()) "Queue is empty" else "${entries.size} songs • ${formatDuration(totalDuration)}",
+                    subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            ShuffleButton(active = snapshot.shuffleEnabled, enabled = controlsEnabled && shuffleEnabled, onClick = { scope.launch { playback.setShuffleEnabled(!snapshot.shuffleEnabled) } })
-            RepeatButton(mode = snapshot.repeatMode, enabled = controlsEnabled, onClick = {
-                scope.launch {
-                    playback.setRepeatMode(
-                        when (snapshot.repeatMode) {
-                            RepeatMode.OFF -> RepeatMode.ALL
-                            RepeatMode.ALL -> RepeatMode.ONE
-                            RepeatMode.ONE -> RepeatMode.OFF
-                        },
-                    )
+            ShuffleButton(
+                active = snapshot.shuffleEnabled,
+                enabled = controlsEnabled && shuffleEnabled,
+                onClick = {
+                    scope.launch {
+                        if (remoteActive) {
+                            deviceRemote.setShuffle(activeRemote.deviceId, !snapshot.shuffleEnabled)
+                        } else {
+                            playback.setShuffleEnabled(!snapshot.shuffleEnabled)
+                        }
+                    }
+                },
+            )
+            RepeatButton(
+                mode = snapshot.repeatMode,
+                enabled = controlsEnabled,
+                onClick = {
+                    scope.launch {
+                        if (remoteActive) {
+                            deviceRemote.cycleRepeat(activeRemote)
+                        } else {
+                            playback.setRepeatMode(
+                                when (snapshot.repeatMode) {
+                                    RepeatMode.OFF -> RepeatMode.ALL
+                                    RepeatMode.ALL -> RepeatMode.ONE
+                                    RepeatMode.ONE -> RepeatMode.OFF
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+            if (!remoteActive) {
+                DesktopTooltip(if (reorderLocked) "Unlock queue reordering" else "Lock queue reordering") {
+                    IconButton(onClick = onToggleReorderLock, enabled = controlsEnabled) {
+                        Icon(
+                            if (reorderLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = if (reorderLocked) "Unlock queue reordering" else "Lock queue reordering",
+                            tint = if (reorderLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-            })
-            DesktopTooltip(if (reorderLocked) "Unlock queue reordering" else "Lock queue reordering") {
-                IconButton(onClick = onToggleReorderLock, enabled = controlsEnabled) {
-                    Icon(
-                        if (reorderLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        contentDescription = if (reorderLocked) "Unlock queue reordering" else "Lock queue reordering",
-                        tint = if (reorderLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                IconButton(onClick = { scope.launch { playback.clearQueue() } }, enabled = controlsEnabled && entries.isNotEmpty()) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear queue")
                 }
-            }
-            IconButton(onClick = { scope.launch { playback.clearQueue() } }, enabled = controlsEnabled && entries.isNotEmpty()) {
-                Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear queue")
             }
             IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, contentDescription = "Close queue") }
         }
@@ -242,12 +289,15 @@ private fun QueueList(
     snapshot: PlaybackSnapshot,
     playback: moe.rukamori.archivetune.playback.api.PlaybackController,
     playTogether: PlayTogetherManager,
+    activeRemote: SocialDevice?,
+    deviceRemote: DesktopDeviceRemoteController?,
     guestInParty: Boolean,
     guestCanEditQueue: Boolean,
     guestCanChangeSong: Boolean,
     reorderLocked: Boolean,
     scope: CoroutineScope,
 ) {
+    val remoteActive = activeRemote != null && deviceRemote != null
     val order = remember { mutableStateListOf<PlaybackQueueEntry>() }
     var draggedId by remember { mutableStateOf<Long?>(null) }
     var dragPointerY by remember { mutableFloatStateOf(Float.NaN) }
@@ -273,14 +323,20 @@ private fun QueueList(
                 entry = entry,
                 snapshot = snapshot,
                 isDragging = draggedId == entry.id,
-                playNowEnabled = !guestInParty || guestCanChangeSong,
-                playNextEnabled = !guestInParty,
-                removeEnabled = !guestInParty || (guestCanEditQueue && !entry.isCurrent),
-                dragHandleEnabled = !reorderLocked && !guestInParty && !entry.isCurrent,
+                playNowEnabled = remoteActive || !guestInParty || guestCanChangeSong,
+                playNextEnabled = !remoteActive && !guestInParty,
+                removeEnabled = !remoteActive && (!guestInParty || (guestCanEditQueue && !entry.isCurrent)),
+                dragHandleEnabled = !remoteActive && !reorderLocked && !guestInParty && !entry.isCurrent,
                 onRowClick = {
                     scope.launch {
-                        if (guestInParty) playTogether.selectQueueItem(entry.logicalIndex)
-                        else playback.seekToItem(entry.logicalIndex)
+                        if (remoteActive) {
+                            val song = activeRemote.playback.queue?.songs?.getOrNull(entry.logicalIndex)
+                            deviceRemote.jumpToQueueIndex(activeRemote.deviceId, entry.logicalIndex, song)
+                        } else if (guestInParty) {
+                            playTogether.selectQueueItem(entry.logicalIndex)
+                        } else {
+                            playback.seekToItem(entry.logicalIndex)
+                        }
                     }
                 },
                 onPlayNext = { scope.launch { playback.moveQueueItemToNext(entry.logicalIndex) } },

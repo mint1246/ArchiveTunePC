@@ -26,8 +26,10 @@ import moe.rukamori.archivetune.desktop.social.SocialSharedSong
 import moe.rukamori.archivetune.playback.api.PlaybackArtist
 import moe.rukamori.archivetune.playback.api.PlaybackItem
 import moe.rukamori.archivetune.playback.api.PlaybackMetadata
+import moe.rukamori.archivetune.playback.api.PlaybackQueueEntry
 import moe.rukamori.archivetune.playback.api.PlaybackSnapshot
 import moe.rukamori.archivetune.playback.api.PlaybackSource
+import moe.rukamori.archivetune.playback.api.PlaybackStatus
 import moe.rukamori.archivetune.playback.api.RepeatMode
 
 internal data class DeviceAutoSelectionState(
@@ -196,6 +198,38 @@ class DesktopDeviceRemoteController(
         return sendCommand(device.deviceId, SocialDeviceCommandAction.SET_REPEAT, repeatMode = next)
     }
 
+    suspend fun jumpToQueueIndex(
+        deviceId: String,
+        queueIndex: Int,
+        song: SocialSharedSong? = null,
+    ): Result<Unit> = sendCommand(
+        targetDeviceId = deviceId,
+        action = SocialDeviceCommandAction.JUMP_TO_INDEX,
+        queueIndex = queueIndex.coerceAtLeast(0),
+        song = song,
+    )
+
+    /**
+     * Spotify Connect style: when controlling a remote device, selecting any song/album/playlist
+     * sends the queue to the active remote device instead of hijacking local playback.
+     */
+    suspend fun playQueueOnActiveRemote(
+        items: List<PlaybackItem>,
+        startIndex: Int = 0,
+        title: String? = null,
+    ): Boolean {
+        val remote = _activeRemoteDevice.value ?: return false
+        val queue = buildTransferQueue(items, startIndex, title) ?: return false
+        sendCommand(
+            targetDeviceId = remote.deviceId,
+            action = SocialDeviceCommandAction.PLAY_QUEUE,
+            positionMs = 0L,
+            autoPlay = true,
+            queue = queue,
+        )
+        return true
+    }
+
     suspend fun transferLocalPlaybackTo(targetDeviceId: String): Result<Unit> {
         val snapshot = services.playback.state.value
         val queue = buildTransferQueue(snapshot)
@@ -243,6 +277,7 @@ class DesktopDeviceRemoteController(
         shuffleEnabled: Boolean? = null,
         repeatMode: SocialDeviceRepeatMode? = null,
         autoPlay: Boolean? = null,
+        queueIndex: Int? = null,
         song: SocialSharedSong? = null,
         queue: SocialSharedQueue? = null,
         destinationDeviceId: String? = null,
@@ -256,6 +291,7 @@ class DesktopDeviceRemoteController(
             shuffleEnabled = shuffleEnabled,
             repeatMode = repeatMode,
             autoPlay = autoPlay,
+            queueIndex = queueIndex,
             song = song,
             queue = queue,
             destinationDeviceId = destinationDeviceId,
@@ -376,6 +412,17 @@ class DesktopDeviceRemoteController(
                     playWhenReady = autoPlay,
                 )
             }
+            SocialDeviceCommandAction.JUMP_TO_INDEX -> {
+                val requestedIndex = command.queueIndex ?: return
+                val snapshot = services.playback.state.value
+                val targetIndex = resolveJumpQueueIndex(
+                    queueIds = snapshot.queue.map { it.metadata.id },
+                    currentIndex = snapshot.currentIndex,
+                    requestedIndex = requestedIndex,
+                    requestedSongId = command.song?.id,
+                ) ?: return
+                playTogether.selectQueueItem(targetIndex)
+            }
             SocialDeviceCommandAction.TRANSFER_TO -> {
                 val destination = command.destinationDeviceId?.takeIf(String::isNotBlank)
                     ?: command.fromDeviceId.takeIf(String::isNotBlank)
@@ -420,6 +467,7 @@ internal fun shouldPublishDevicePlaybackState(
     if (previous.repeatMode != current.repeatMode) return true
     if (previous.canSkipNext != current.canSkipNext) return true
     if (previous.canSkipPrevious != current.canSkipPrevious) return true
+    if (previous.queue != current.queue) return true
     if (abs(previous.durationMs - current.durationMs) >= 1_000L) return true
     val prevVol = previous.volume
     val currVol = current.volume
@@ -447,35 +495,167 @@ internal fun PlaybackSnapshot.toDevicePlaybackState(nowMs: Long = System.current
         artist = item?.artistText?.takeIf(String::isNotBlank),
         artworkUrl = item?.artworkUri?.takeIf { it.startsWith("https://") },
         positionMs = positionMs.coerceAtLeast(0L),
-        durationMs = durationMs.coerceAtLeast(0L),
+        durationMs = durationMs.takeIf { it > 0L } ?: item?.durationHintMs?.coerceAtLeast(0L) ?: 0L,
         volume = volume.coerceIn(0f, 1f),
         shuffleEnabled = shuffleEnabled,
         repeatMode = repeatMode.toSocialRepeatMode(),
         canSkipNext = canSkipNext,
         canSkipPrevious = canSkipPrevious,
+        queue = buildTransferQueue(this),
         updatedAt = nowMs,
     )
 }
 
-internal fun buildTransferQueue(snapshot: PlaybackSnapshot): SocialSharedQueue? {
-    val shareablePairs = snapshot.queue.mapIndexedNotNull { index, item ->
+internal fun SocialDevice.toRemotePlaybackSnapshot(
+    nowMs: Long = System.currentTimeMillis(),
+    fallbackVolume: Float = 1f,
+): PlaybackSnapshot {
+    val livePos = playback.estimatedPositionMs(receivedAtLocalMs, nowMs)
+    val syncedQueue = playback.queue
+    val fallbackItem = if (!playback.songId.isNullOrBlank() || !playback.title.isNullOrBlank()) {
+        PlaybackItem(
+            PlaybackMetadata(
+                id = playback.songId ?: "remote:$deviceId",
+                title = playback.title ?: "Connected to $name",
+                artists = playback.artist?.takeIf(String::isNotBlank)?.let { listOf(PlaybackArtist(name = it)) }.orEmpty(),
+                artworkUri = playback.artworkUrl,
+                durationHintMs = playback.durationMs.takeIf { it > 0L },
+            ),
+        )
+    } else {
+        null
+    }
+    val items: List<PlaybackItem>
+    val currentIndex: Int
+    if (syncedQueue != null && syncedQueue.songs.isNotEmpty()) {
+        val rawIndex = syncedQueue.currentIndex.coerceIn(0, syncedQueue.songs.lastIndex)
+        items = syncedQueue.songs.mapIndexed { idx, song ->
+            val base = song.toRemotePlaybackItem()
+            if (idx == rawIndex && fallbackItem != null && (playback.songId == null || playback.songId == song.id)) {
+                base.copy(
+                    metadata = base.metadata.copy(
+                        title = playback.title?.takeIf(String::isNotBlank) ?: base.metadata.title,
+                        artists = playback.artist?.takeIf(String::isNotBlank)
+                            ?.let { listOf(PlaybackArtist(name = it)) }
+                            ?: base.metadata.artists,
+                        artworkUri = playback.artworkUrl ?: base.metadata.artworkUri,
+                        durationHintMs = playback.durationMs.takeIf { it > 0L } ?: base.metadata.durationHintMs,
+                    ),
+                )
+            } else {
+                base
+            }
+        }
+        currentIndex = rawIndex
+    } else {
+        items = listOfNotNull(fallbackItem)
+        currentIndex = if (items.isNotEmpty()) 0 else -1
+    }
+    val queueEntries = items.mapIndexed { idx, item ->
+        PlaybackQueueEntry(
+            id = idx.toLong(),
+            item = item,
+            logicalIndex = idx,
+            isCurrent = idx == currentIndex,
+        )
+    }
+    val repeat = when (playback.repeatMode) {
+        SocialDeviceRepeatMode.ALL -> RepeatMode.ALL
+        SocialDeviceRepeatMode.ONE -> RepeatMode.ONE
+        else -> RepeatMode.OFF
+    }
+    return PlaybackSnapshot(
+        status = PlaybackStatus.READY,
+        playWhenReady = playback.isPlaying,
+        queue = items,
+        queueEntries = queueEntries,
+        currentIndex = currentIndex,
+        queueTitle = syncedQueue?.title?.takeIf(String::isNotBlank) ?: "Playing on $name",
+        positionMs = livePos,
+        bufferedPositionMs = livePos,
+        durationMs = playback.durationMs.coerceAtLeast(0L),
+        volume = playback.volume ?: fallbackVolume,
+        repeatMode = repeat,
+        shuffleEnabled = playback.shuffleEnabled ?: false,
+        hasNextItem = playback.canSkipNext,
+        hasPreviousItem = playback.canSkipPrevious,
+    )
+}
+
+internal const val MAX_DEVICE_SYNC_QUEUE_SONGS = 500
+
+internal fun computeDesktopQueueWindowStart(
+    totalSize: Int,
+    currentIndex: Int,
+    maxSongs: Int = MAX_DEVICE_SYNC_QUEUE_SONGS,
+): Int {
+    if (totalSize <= maxSongs || maxSongs <= 0) return 0
+    val clampedCurrent = currentIndex.coerceIn(0, totalSize - 1)
+    val leadBehind = maxSongs / 4
+    return (clampedCurrent - leadBehind).coerceIn(0, totalSize - maxSongs)
+}
+
+internal fun resolveJumpQueueIndex(
+    queueIds: List<String>,
+    currentIndex: Int,
+    requestedIndex: Int,
+    requestedSongId: String?,
+): Int? {
+    if (queueIds.isEmpty()) return null
+    val songId = requestedSongId?.takeIf(String::isNotBlank)
+    if (songId != null) {
+        if (requestedIndex in queueIds.indices && queueIds[requestedIndex] == songId) {
+            return requestedIndex
+        }
+        val windowStart = computeDesktopQueueWindowStart(queueIds.size, currentIndex, MAX_DEVICE_SYNC_QUEUE_SONGS)
+        val windowedIndex = windowStart + requestedIndex
+        if (windowedIndex in queueIds.indices && queueIds[windowedIndex] == songId) {
+            return windowedIndex
+        }
+        val closestMatch = queueIds.indices
+            .filter { queueIds[it] == songId }
+            .minByOrNull { abs(it - currentIndex.coerceAtLeast(0)) }
+        if (closestMatch != null) return closestMatch
+    }
+    return requestedIndex.takeIf { it in queueIds.indices }
+}
+
+internal fun buildTransferQueue(snapshot: PlaybackSnapshot): SocialSharedQueue? =
+    buildTransferQueue(
+        items = snapshot.queue,
+        currentIndex = snapshot.currentIndex,
+        title = snapshot.queueTitle,
+        currentDurationMs = snapshot.durationMs.takeIf { it > 0L },
+    )
+
+internal fun buildTransferQueue(
+    items: List<PlaybackItem>,
+    currentIndex: Int,
+    title: String?,
+    maxSongs: Int = MAX_DEVICE_SYNC_QUEUE_SONGS,
+    currentDurationMs: Long? = null,
+): SocialSharedQueue? {
+    val shareablePairs = items.mapIndexedNotNull { index, item ->
         if (!item.isTransferableRemotely()) return@mapIndexedNotNull null
+        val songDurationMs = item.metadata.durationHintMs?.takeIf { it > 0L }
+            ?: if (index == currentIndex) currentDurationMs?.takeIf { it > 0L } else null
         index to SocialSharedSong(
             id = item.metadata.id,
             title = item.metadata.title,
             artist = item.metadata.artistText.takeIf(String::isNotBlank),
             artworkUrl = item.metadata.artworkUri?.takeIf { it.startsWith("https://") },
+            durationMs = songDurationMs,
         )
     }
     if (shareablePairs.isEmpty()) return null
-    val currentPosInShareable = shareablePairs.indexOfFirst { it.first == snapshot.currentIndex }
+    val currentPosInShareable = shareablePairs.indexOfFirst { it.first == currentIndex }
         .takeIf { it >= 0 }
         ?: 0
-    val windowStart = (currentPosInShareable - 10).coerceAtLeast(0)
-    val window = shareablePairs.drop(windowStart).take(50)
+    val windowStart = computeDesktopQueueWindowStart(shareablePairs.size, currentPosInShareable, maxSongs)
+    val window = shareablePairs.drop(windowStart).take(maxSongs)
     val adjustedIndex = (currentPosInShareable - windowStart).coerceIn(0, window.lastIndex)
     return SocialSharedQueue(
-        title = snapshot.queueTitle,
+        title = title,
         songs = window.map { it.second },
         currentIndex = adjustedIndex,
     )
@@ -496,6 +676,7 @@ private fun SocialSharedSong.toRemotePlaybackItem(): PlaybackItem =
             title = title,
             artists = artist?.takeIf(String::isNotBlank)?.let { listOf(PlaybackArtist(name = it)) }.orEmpty(),
             artworkUri = artworkUrl,
+            durationHintMs = durationMs?.takeIf { it > 0L },
         ),
     )
 

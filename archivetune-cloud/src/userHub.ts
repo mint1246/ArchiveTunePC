@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { ConnectedDevice, DeviceCommand, Env, Presence, SocketAttachment } from "./types";
+import type { ConnectedDevice, DeviceCommand, Env, Presence, SharedQueueWire, SocketAttachment } from "./types";
 import {
   deduplicateConnectedDevices,
   sanitizeDeviceCommand,
@@ -11,6 +11,7 @@ import { friendIds } from "./social";
 
 export class UserHub extends DurableObject<Env> {
   private userId: string | null = null;
+  private deviceQueues = new Map<string, SharedQueueWire>();
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -64,7 +65,14 @@ export class UserHub extends DurableObject<Env> {
     }
 
     if (type === "device.state") {
-      attachment.playback = sanitizeDevicePlaybackState(value.playback);
+      const sanitized = sanitizeDevicePlaybackState(value.playback);
+      const { queue, ...compactPlayback } = sanitized;
+      if (queue) {
+        this.deviceQueues.set(attachment.deviceId, queue);
+      } else {
+        this.deviceQueues.delete(attachment.deviceId);
+      }
+      attachment.playback = compactPlayback;
       webSocket.serializeAttachment(attachment);
       this.broadcastDevices();
       return;
@@ -284,7 +292,18 @@ export class UserHub extends DurableObject<Env> {
       .filter((socket) => socket !== excludeSocket)
       .map((socket) => socket.deserializeAttachment() as SocketAttachment | null)
       .filter((value): value is SocketAttachment => !!value);
-    return deduplicateConnectedDevices(attachments);
+    const activeIds = new Set(attachments.map((attachment) => attachment.deviceId));
+    for (const deviceId of Array.from(this.deviceQueues.keys())) {
+      if (!activeIds.has(deviceId)) {
+        this.deviceQueues.delete(deviceId);
+      }
+    }
+    return deduplicateConnectedDevices(attachments).map((device) => {
+      const queue = this.deviceQueues.get(device.deviceId);
+      return queue
+        ? { ...device, playback: { ...device.playback, queue } }
+        : device;
+    });
   }
 
   private broadcastDevices(excludeFromList?: WebSocket, skipSendTo?: WebSocket): void {

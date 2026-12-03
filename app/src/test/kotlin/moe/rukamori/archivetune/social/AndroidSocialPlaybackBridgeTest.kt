@@ -22,6 +22,8 @@ class AndroidSocialPlaybackBridgeTest {
 
         requireNotNull(queue)
         assertEquals(listOf("remote-a", "remote-b"), queue.songs.map { it.id })
+        assertEquals(listOf(180_000L, 180_000L), queue.songs.map { it.durationMs })
+        assertEquals(180, queue.songs.first().toPlaybackMediaMetadata().duration)
         assertEquals(1, queue.currentIndex)
     }
 

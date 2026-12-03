@@ -33,10 +33,12 @@ const VALID_COMMAND_ACTIONS = new Set<DeviceCommandAction>([
   "set_repeat",
   "play_song",
   "play_queue",
+  "jump_to_index",
   "transfer_to",
 ]);
 
 const MAX_DURATION_MS = 86_400_000;
+const MAX_DEVICE_QUEUE_ITEMS = 500;
 
 export function sanitizeDevicePlatform(value: unknown): DevicePlatform {
   if (typeof value !== "string") return "unknown";
@@ -110,6 +112,10 @@ export function sanitizeDevicePlaybackState(
   if (typeof value.canSkipPrevious === "boolean") {
     result.canSkipPrevious = value.canSkipPrevious;
   }
+  const queue = sanitizeSharedQueue(value.queue);
+  if (queue) {
+    result.queue = queue;
+  }
   return result;
 }
 
@@ -159,10 +165,18 @@ export function sanitizeDeviceCommand(
   if (typeof value.autoPlay === "boolean") {
     command.autoPlay = value.autoPlay;
   }
+  if (typeof value.queueIndex === "number" && Number.isFinite(value.queueIndex)) {
+    command.queueIndex = Math.max(0, Math.min(10_000, Math.trunc(value.queueIndex)));
+  }
   if (action === "play_song") {
     const song = sanitizeSharedSong(value.song);
     if (!song) return null;
     command.song = song;
+  }
+  if (action === "jump_to_index") {
+    if (command.queueIndex === undefined) return null;
+    const song = sanitizeSharedSong(value.song);
+    if (song) command.song = song;
   }
   if (action === "play_queue") {
     const queue = sanitizeSharedQueue(value.queue);
@@ -249,13 +263,16 @@ function sanitizeSharedSong(value: unknown): SharedSongWire | null {
   if (rawArt && rawArt.startsWith("https://")) {
     song.artworkUri = rawArt.slice(0, 2048);
   }
+  if (typeof value.durationMs === "number" && Number.isFinite(value.durationMs) && value.durationMs > 0) {
+    song.durationMs = sanitizeMillis(value.durationMs);
+  }
   return song;
 }
 
 function sanitizeSharedQueue(value: unknown): SharedQueueWire | null {
   if (!isRecord(value) || !Array.isArray(value.items)) return null;
   const items: SharedSongWire[] = [];
-  for (const entry of value.items.slice(0, 50)) {
+  for (const entry of value.items.slice(0, MAX_DEVICE_QUEUE_ITEMS)) {
     const song = sanitizeSharedSong(entry);
     if (song) items.push(song);
   }

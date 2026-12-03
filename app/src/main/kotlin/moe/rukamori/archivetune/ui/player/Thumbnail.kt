@@ -107,6 +107,9 @@ import moe.rukamori.archivetune.constants.SwipeThumbnailKey
 import moe.rukamori.archivetune.constants.ThumbnailCornerRadiusKey
 import moe.rukamori.archivetune.extensions.metadata
 import moe.rukamori.archivetune.extensions.toMediaItem
+import moe.rukamori.archivetune.social.toPlaybackMediaMetadata
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
+import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
 import moe.rukamori.archivetune.ui.utils.highRes
 import moe.rukamori.archivetune.utils.ImageBlurUtils
 import moe.rukamori.archivetune.utils.rememberEnumPreference
@@ -132,11 +135,23 @@ fun Thumbnail(
     val context = LocalContext.current
 
     // States
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
-    val isPlaying by playerConnection.isPlaying.collectAsState()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localIsPlaying by playerConnection.isPlaying.collectAsState()
+    val localQueueTitle by playerConnection.queueTitle.collectAsState()
+    val deviceRemote = LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    val isRemoteControlActive = activeRemoteDevice != null && deviceRemote != null
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
     val beatPulse = rememberPlayerBeatPulse(isPlaying)
     val beatScale = 1f + 0.030f * beatPulse
-    val queueTitle by playerConnection.queueTitle.collectAsState()
+    val queueTitle = if (isRemoteControlActive) {
+        activeRemoteDevice.playback.queue?.title?.takeIf(String::isNotBlank) ?: activeRemoteDevice.name
+    } else {
+        localQueueTitle
+    }
 
     val swipeThumbnail by rememberPreference(SwipeThumbnailKey, true)
 
@@ -158,8 +173,10 @@ fun Thumbnail(
     val (disableBlur) = rememberPreference(DisableBlurKey, false)
     val (backdropEnabled) = rememberPreference(BackdropEnabledKey, defaultValue = true)
     val (backdropBlurAmount) = rememberPreference(BackdropBlurAmountKey, defaultValue = 60)
-    val canSkipPrevious by playerConnection.canSkipPrevious.collectAsState()
-    val canSkipNext by playerConnection.canSkipNext.collectAsState()
+    val localCanSkipPrevious by playerConnection.canSkipPrevious.collectAsState()
+    val localCanSkipNext by playerConnection.canSkipNext.collectAsState()
+    val canSkipPrevious = activeRemoteDevice?.playback?.canSkipPrevious ?: localCanSkipPrevious
+    val canSkipNext = activeRemoteDevice?.playback?.canSkipNext ?: localCanSkipNext
 
     // Player background style for consistent theming
     val playerBackground by rememberEnumPreference(
@@ -182,12 +199,20 @@ fun Thumbnail(
     // Grid state
     val thumbnailLazyGridState = rememberLazyGridState()
 
-    // Create a playlist using correct shuffle-aware logic
+    // Create a playlist using correct shuffle-aware logic (or remote synced queue when controlling another device)
     val timeline = playerConnection.player.currentTimeline
-    val currentIndex = playerConnection.player.currentMediaItemIndex
+    val remoteQueue = activeRemoteDevice?.playback?.queue
+    val remoteQueueCurrentIndex = remoteQueue?.currentIndex?.takeIf { it in remoteQueue.songs.indices } ?: 0
+    val currentIndex = if (isRemoteControlActive) remoteQueueCurrentIndex else playerConnection.player.currentMediaItemIndex
     val shuffleModeEnabled = playerConnection.player.shuffleModeEnabled
     val previousWindowIndex =
-        if (swipeThumbnail && !timeline.isEmpty) {
+        if (isRemoteControlActive) {
+            if (swipeThumbnail && remoteQueue != null && remoteQueueCurrentIndex > 0) {
+                remoteQueueCurrentIndex - 1
+            } else {
+                C.INDEX_UNSET
+            }
+        } else if (swipeThumbnail && !timeline.isEmpty) {
             timeline.getPreviousWindowIndex(
                 currentIndex,
                 Player.REPEAT_MODE_OFF,
@@ -197,7 +222,9 @@ fun Thumbnail(
             C.INDEX_UNSET
         }
     val previousMediaMetadata =
-        if (previousWindowIndex != C.INDEX_UNSET) {
+        if (isRemoteControlActive) {
+            remoteQueue?.songs?.getOrNull(previousWindowIndex)?.toPlaybackMediaMetadata()?.toMediaItem()
+        } else if (previousWindowIndex != C.INDEX_UNSET) {
             try {
                 playerConnection.player.getMediaItemAt(previousWindowIndex)
             } catch (e: Exception) {
@@ -208,7 +235,13 @@ fun Thumbnail(
         }
 
     val nextWindowIndex =
-        if (swipeThumbnail && !timeline.isEmpty) {
+        if (isRemoteControlActive) {
+            if (swipeThumbnail && remoteQueue != null && remoteQueueCurrentIndex + 1 < remoteQueue.songs.size) {
+                remoteQueueCurrentIndex + 1
+            } else {
+                C.INDEX_UNSET
+            }
+        } else if (swipeThumbnail && !timeline.isEmpty) {
             timeline.getNextWindowIndex(
                 currentIndex,
                 Player.REPEAT_MODE_OFF,
@@ -218,7 +251,9 @@ fun Thumbnail(
             C.INDEX_UNSET
         }
     val nextMediaMetadata =
-        if (nextWindowIndex != C.INDEX_UNSET) {
+        if (isRemoteControlActive) {
+            remoteQueue?.songs?.getOrNull(nextWindowIndex)?.toPlaybackMediaMetadata()?.toMediaItem()
+        } else if (nextWindowIndex != C.INDEX_UNSET) {
             try {
                 playerConnection.player.getMediaItemAt(nextWindowIndex)
             } catch (e: Exception) {
@@ -229,19 +264,21 @@ fun Thumbnail(
         }
 
     val currentMediaItem =
-        remember(mediaMetadata) {
+        remember(mediaMetadata, isRemoteControlActive) {
             // Fallback to player's current item if mediaMetadata is null,
-            // but prefer mediaMetadata for immediate updates during crossfade.
+            // but prefer mediaMetadata for immediate updates during crossfade or remote control.
             val metadata = mediaMetadata
             if (metadata != null) {
                 // Use extension to convert metadata to a proper MediaItem with all fields (uri, artwork, tag)
                 metadata.toMediaItem()
-            } else {
+            } else if (!isRemoteControlActive) {
                 try {
                     playerConnection.player.currentMediaItem
                 } catch (e: Exception) {
                     null
                 }
+            } else {
+                null
             }
         }
 
@@ -285,9 +322,17 @@ fun Thumbnail(
         }
 
         if (currentItem > currentMediaIndex && canSkipNext) {
-            playerConnection.player.seekToNext()
+            if (activeRemoteDevice != null && deviceRemote != null) {
+                deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+            } else {
+                playerConnection.player.seekToNext()
+            }
         } else if (currentItem < currentMediaIndex && canSkipPrevious) {
-            playerConnection.player.seekToPreviousMediaItem()
+            if (activeRemoteDevice != null && deviceRemote != null) {
+                deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+            } else {
+                playerConnection.player.seekToPreviousMediaItem()
+            }
         }
     }
 
@@ -382,7 +427,7 @@ fun Thumbnail(
                                     .width(horizontalLazyGridItemWidth)
                                     .fillMaxSize()
                                     .padding(horizontal = PlayerHorizontalPadding)
-                                    .pointerInput(Unit) {
+                                    .pointerInput(activeRemoteDevice?.deviceId, activeRemoteDevice?.receivedAtLocalMs) {
                                         detectTapGestures(
                                             onDoubleTap = { offset ->
                                                 if (enableHapticFeedback) {
@@ -391,10 +436,21 @@ fun Thumbnail(
                                                         android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                                     )
                                                 }
-                                                val currentPosition = playerConnection.player.currentPosition
-                                                val duration = playerConnection.player.duration
-
+                                                val remote = activeRemoteDevice
                                                 val now = System.currentTimeMillis()
+                                                val currentPosition =
+                                                    if (remote != null) {
+                                                        remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, now)
+                                                    } else {
+                                                        playerConnection.player.currentPosition
+                                                    }
+                                                val duration =
+                                                    if (remote != null) {
+                                                        remote.playback.durationMs.coerceAtLeast(0L)
+                                                    } else {
+                                                        playerConnection.player.duration
+                                                    }
+
                                                 if (incrementalSeekSkipEnabled && now - lastTapTime < 1000) {
                                                     skipMultiplier++
                                                 } else {
@@ -407,19 +463,27 @@ fun Thumbnail(
                                                 if ((layoutDirection == LayoutDirection.Ltr && offset.x < size.width / 2) ||
                                                     (layoutDirection == LayoutDirection.Rtl && offset.x > size.width / 2)
                                                 ) {
-                                                    playerConnection.player.seekTo(
-                                                        (currentPosition - skipAmount).coerceAtLeast(0),
-                                                    )
+                                                    val target = (currentPosition - skipAmount).coerceAtLeast(0L)
+                                                    if (remote != null && deviceRemote != null) {
+                                                        deviceRemote.launchSeekTo(remote.deviceId, target)
+                                                    } else {
+                                                        playerConnection.player.seekTo(target)
+                                                    }
                                                     seekDirection =
                                                         context.getString(R.string.seek_backward_dynamic, skipAmount / 1000)
                                                 } else {
-                                                    playerConnection.player.seekTo(
-                                                        (currentPosition + skipAmount).coerceAtMost(duration),
-                                                    )
+                                                    val target = if (duration > 0L) (currentPosition + skipAmount).coerceAtMost(duration) else (currentPosition + skipAmount)
+                                                    if (remote != null && deviceRemote != null) {
+                                                        deviceRemote.launchSeekTo(remote.deviceId, target)
+                                                    } else {
+                                                        playerConnection.player.seekTo(target)
+                                                    }
                                                     seekDirection = context.getString(R.string.seek_forward_dynamic, skipAmount / 1000)
                                                 }
-                                                // If a user double-tap skip lands on a new media item, force a centralized Discord sync
-                                                playerConnection.service.forceDiscordSync("thumbnail_double_tap_skip")
+                                                if (remote == null) {
+                                                    // If a user double-tap skip lands on a new media item, force a centralized Discord sync
+                                                    playerConnection.service.forceDiscordSync("thumbnail_double_tap_skip")
+                                                }
 
                                                 showSeekEffect = true
                                             },

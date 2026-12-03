@@ -212,7 +212,11 @@ class PlayerConnection(
             }
         }
 
+    @Volatile
+    var remoteQueueInterceptor: ((Queue) -> Boolean)? = null
+
     fun playQueue(queue: Queue) {
+        if (remoteQueueInterceptor?.invoke(queue) == true) return
         service.playQueue(queue)
     }
 

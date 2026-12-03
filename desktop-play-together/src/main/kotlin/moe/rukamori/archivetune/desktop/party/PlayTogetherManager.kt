@@ -800,14 +800,30 @@ class PlayTogetherManager(
         }
     }
 
+    @Volatile
+    private var remoteQueueInterceptor: (suspend (List<PlaybackItem>, Int, String?) -> Boolean)? = null
+
+    fun attachRemoteQueueInterceptor(
+        interceptor: (suspend (List<PlaybackItem>, Int, String?) -> Boolean)?,
+    ) {
+        remoteQueueInterceptor = interceptor
+    }
+
     suspend fun playQueue(
         items: List<PlaybackItem>,
         startIndex: Int = 0,
         title: String? = null,
     ): Boolean {
-        if (items.isEmpty() || startIndex !in items.indices || items.size > MAX_SHARED_QUEUE_ITEMS) return false
-        if (items.any { it.source is PlaybackSource.LocalFile }) return false
+        if (items.isEmpty() || startIndex !in items.indices) return false
         val current = _state.value
+        if (current.mode == PartyMode.NONE) {
+            val interceptor = remoteQueueInterceptor
+            if (interceptor != null && interceptor(items, startIndex, title)) {
+                return true
+            }
+        }
+        if (items.size > MAX_SHARED_QUEUE_ITEMS) return false
+        if (items.any { it.source is PlaybackSource.LocalFile }) return false
         val generation = sessionGeneration
         return when (current.mode) {
             PartyMode.GUEST -> {

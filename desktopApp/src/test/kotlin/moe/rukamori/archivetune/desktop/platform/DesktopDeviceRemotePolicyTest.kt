@@ -9,6 +9,8 @@ import kotlin.test.assertTrue
 import moe.rukamori.archivetune.desktop.social.SocialDevice
 import moe.rukamori.archivetune.desktop.social.SocialDevicePlaybackState
 import moe.rukamori.archivetune.desktop.social.SocialDevicePlatform
+import moe.rukamori.archivetune.desktop.social.SocialSharedQueue
+import moe.rukamori.archivetune.desktop.social.SocialSharedSong
 import moe.rukamori.archivetune.playback.api.PlaybackArtist
 import moe.rukamori.archivetune.playback.api.PlaybackItem
 import moe.rukamori.archivetune.playback.api.PlaybackMetadata
@@ -127,5 +129,90 @@ class DesktopDeviceRemotePolicyTest {
         assertEquals(listOf("dQw4w9WgXcQ", "9bZkp7q19f0"), queue.songs.map { it.id })
         assertEquals(1, queue.currentIndex)
         assertEquals("My Mix", queue.title)
+    }
+
+    @Test
+    fun resolvesJumpQueueIndexAcrossExactAndWindowedQueues() {
+        val ids = (0..649).map { "song-$it" }
+        assertEquals(4, resolveJumpQueueIndex(ids, currentIndex = 2, requestedIndex = 4, requestedSongId = "song-4"))
+        // Current index is 649 (final song of 650) -> clamped 500-song window starts at 150; requested index 3 refers to song-153.
+        assertEquals(153, resolveJumpQueueIndex(ids, currentIndex = 649, requestedIndex = 3, requestedSongId = "song-153"))
+        assertEquals(12, resolveJumpQueueIndex(ids, currentIndex = 15, requestedIndex = 12, requestedSongId = null))
+        assertNull(resolveJumpQueueIndex(emptyList(), currentIndex = 0, requestedIndex = 0, requestedSongId = null))
+    }
+
+    @Test
+    fun transferQueueKeepsFull69SongQueueAtEndAndClampsWindowOnHugeQueues() {
+        val items69 = (0 until 69).map { i ->
+            PlaybackItem(
+                PlaybackMetadata(id = "vid${i.toString().padStart(8, '0')}", title = "Track $i"),
+            )
+        }
+        val atLast = buildTransferQueue(items69, currentIndex = 68, title = "69 Mix")
+        assertNotNull(atLast)
+        assertEquals(69, atLast.songs.size)
+        assertEquals(68, atLast.currentIndex)
+
+        val items650 = (0 until 650).map { i ->
+            PlaybackItem(
+                PlaybackMetadata(id = "big${i.toString().padStart(8, '0')}", title = "Big $i"),
+            )
+        }
+        val hugeAtLast = buildTransferQueue(items650, currentIndex = 649, title = "Huge Mix")
+        assertNotNull(hugeAtLast)
+        assertEquals(500, hugeAtLast.songs.size)
+        assertEquals(499, hugeAtLast.currentIndex)
+        assertEquals("big00000150", hugeAtLast.songs.first().id)
+        assertEquals("big00000649", hugeAtLast.songs.last().id)
+    }
+
+    @Test
+    fun remoteSnapshotIncludesFullSyncedQueueAndPublishesQueueChanges() {
+        val queue = SocialSharedQueue(
+            title = "Phone Queue",
+            songs = listOf(
+                SocialSharedSong(id = "s1", title = "First", artist = "Artist 1", artworkUrl = "https://example.com/1.jpg", durationMs = 120_000L),
+                SocialSharedSong(id = "s2", title = "Second", artist = "Artist 2", artworkUrl = "https://example.com/2.jpg", durationMs = 180_000L),
+            ),
+            currentIndex = 1,
+        )
+        val device = SocialDevice(
+            deviceId = "phone-1",
+            name = "Pixel",
+            platform = SocialDevicePlatform.ANDROID,
+            receivedAtLocalMs = 1_000L,
+            playback = SocialDevicePlaybackState(
+                isPlaying = true,
+                songId = "s2",
+                title = "Second",
+                artist = "Artist 2",
+                artworkUrl = "https://example.com/2.jpg",
+                positionMs = 10_000L,
+                durationMs = 180_000L,
+                queue = queue,
+                updatedAt = 1_000L,
+            ),
+        )
+        val snapshot = device.toRemotePlaybackSnapshot(nowMs = 1_500L)
+        assertEquals("Phone Queue", snapshot.queueTitle)
+        assertEquals(2, snapshot.queue.size)
+        assertEquals(2, snapshot.queueEntries.size)
+        assertFalse(snapshot.queueEntries[0].isCurrent)
+        assertTrue(snapshot.queueEntries[1].isCurrent)
+        assertEquals(120_000L, snapshot.queueEntries[0].item.metadata.durationHintMs)
+        assertEquals(180_000L, snapshot.queueEntries[1].item.metadata.durationHintMs)
+        assertEquals(1, snapshot.currentIndex)
+        assertEquals("s2", snapshot.currentItem?.metadata?.id)
+        assertEquals(180_000L, snapshot.currentItem?.metadata?.durationHintMs)
+        assertEquals(10_500L, snapshot.positionMs)
+
+        assertTrue(
+            shouldPublishDevicePlaybackState(
+                previous = device.playback.copy(queue = null),
+                previousPublishedAtMs = 1_000L,
+                current = device.playback,
+                nowMs = 1_100L,
+            ),
+        )
     }
 }

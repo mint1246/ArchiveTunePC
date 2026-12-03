@@ -1,5 +1,7 @@
 package moe.rukamori.archivetune.desktop.ui
 
+import moe.rukamori.archivetune.desktop.platform.toRemotePlaybackSnapshot
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -2391,38 +2393,9 @@ private fun rememberEffectiveDesktopSnapshot(
             nowMs = System.currentTimeMillis()
         }
     }
-    val livePos = playback.estimatedPositionMs(activeRemote.receivedAtLocalMs, nowMs)
-    val remoteItem = if (!playback.songId.isNullOrBlank() || !playback.title.isNullOrBlank()) {
-        PlaybackItem(
-            PlaybackMetadata(
-                id = playback.songId ?: "remote:${activeRemote.deviceId}",
-                title = playback.title ?: "Connected to ${activeRemote.name}",
-                artists = playback.artist?.takeIf(String::isNotBlank)?.let { listOf(PlaybackArtist(name = it)) }.orEmpty(),
-                artworkUri = playback.artworkUrl,
-                durationHintMs = playback.durationMs.takeIf { it > 0L },
-            ),
-        )
-    } else {
-        null
-    }
-    val repeat = when (playback.repeatMode) {
-        moe.rukamori.archivetune.desktop.social.SocialDeviceRepeatMode.ALL -> RepeatMode.ALL
-        moe.rukamori.archivetune.desktop.social.SocialDeviceRepeatMode.ONE -> RepeatMode.ONE
-        else -> RepeatMode.OFF
-    }
-    return PlaybackSnapshot(
-        status = PlaybackStatus.READY,
-        playWhenReady = playback.isPlaying,
-        queue = listOfNotNull(remoteItem),
-        currentIndex = if (remoteItem != null) 0 else -1,
-        positionMs = livePos,
-        bufferedPositionMs = livePos,
-        durationMs = playback.durationMs.coerceAtLeast(0L),
-        volume = playback.volume ?: localSnapshot.volume,
-        repeatMode = repeat,
-        shuffleEnabled = playback.shuffleEnabled ?: false,
-        hasNextItem = playback.canSkipNext,
-        hasPreviousItem = playback.canSkipPrevious,
+    return activeRemote.toRemotePlaybackSnapshot(
+        nowMs = nowMs,
+        fallbackVolume = localSnapshot.volume,
     )
 }
 
@@ -2448,7 +2421,7 @@ private fun DesktopPlayerTransportButtons(
     val remoteActive = activeRemote != null && deviceRemote != null
     val guestInParty = !remoteActive && partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
     DesktopTooltip(if (lyricsActive) "Close lyrics" else "Lyrics") {
-        TextButton(onClick = onLyricsClick, enabled = (!remoteActive && item != null) || lyricsActive) {
+        TextButton(onClick = onLyricsClick, enabled = item != null || lyricsActive) {
             Text(
                 "Lyrics",
                 color = if (lyricsActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2583,7 +2556,7 @@ private fun DesktopPlayerTransportButtons(
         }
     }
     DesktopTooltip("Queue") {
-        IconButton(onClick = onShowQueue, enabled = (!remoteActive && item != null) || queueVisible) {
+        IconButton(onClick = onShowQueue, enabled = item != null || queueVisible) {
             Icon(
                 Icons.Rounded.QueueMusic,
                 "Queue",
@@ -2847,16 +2820,32 @@ internal fun DesktopLyricsView(
                     )
                 }
                 if (item != null) {
+                    var draggingLyricsSeek by remember(activeRemote?.deviceId, item.metadata.id) { mutableStateOf(false) }
+                    var lyricsSeekDraft by remember(activeRemote?.deviceId, item.metadata.id) {
+                        androidx.compose.runtime.mutableFloatStateOf(0f)
+                    }
+                    val lyricsProgressFraction = if (draggingLyricsSeek && remoteActive) {
+                        lyricsSeekDraft
+                    } else if (snapshot.durationMs > 0) {
+                        (snapshot.positionMs.toFloat() / snapshot.durationMs).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     Slider(
-                        value = if (snapshot.durationMs > 0) (snapshot.positionMs.toFloat() / snapshot.durationMs).coerceIn(0f, 1f) else 0f,
-                        onValueChange = {
-                            val targetMs = (it * snapshot.durationMs).roundToLong()
-                            scope.launch {
-                                if (remoteActive) {
-                                    deviceRemote.seekTo(activeRemote.deviceId, targetMs)
-                                } else {
-                                    playTogether.seekTo(targetMs)
-                                }
+                        value = lyricsProgressFraction,
+                        onValueChange = { fraction ->
+                            if (remoteActive) {
+                                draggingLyricsSeek = true
+                                lyricsSeekDraft = fraction
+                            } else {
+                                scope.launch { playTogether.seekTo((fraction * snapshot.durationMs).roundToLong()) }
+                            }
+                        },
+                        onValueChangeFinished = {
+                            if (remoteActive) {
+                                val targetMs = (lyricsSeekDraft * snapshot.durationMs).roundToLong()
+                                draggingLyricsSeek = false
+                                scope.launch { deviceRemote.seekTo(activeRemote.deviceId, targetMs) }
                             }
                         },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
@@ -2867,8 +2856,16 @@ internal fun DesktopLyricsView(
                     presenter = services.lyrics,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     drawBackground = !useShellDynamicBackdrop,
-                    seekEnabled = !guestInParty || partyState.canSeek,
-                    onSeek = { positionMs -> scope.launch { playTogether.seekTo(positionMs) } },
+                    seekEnabled = remoteActive || !guestInParty || partyState.canSeek,
+                    onSeek = { positionMs ->
+                        scope.launch {
+                            if (remoteActive) {
+                                deviceRemote.seekTo(activeRemote.deviceId, positionMs)
+                            } else {
+                                playTogether.seekTo(positionMs)
+                            }
+                        }
+                    },
                 )
             }
     }

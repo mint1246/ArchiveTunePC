@@ -46,6 +46,7 @@ export interface DevicePlaybackState {
   repeatMode?: DeviceRepeatMode;
   canSkipNext?: boolean;
   canSkipPrevious?: boolean;
+  queue?: SharedQueueWire;
   updatedAt: number;
 }
 
@@ -62,6 +63,7 @@ export interface SharedSongWire {
   title: string;
   artists: Array<{ name: string }>;
   artworkUri?: string;
+  durationMs?: number;
 }
 
 export interface SharedQueueWire {
@@ -82,6 +84,7 @@ export type DeviceCommandAction =
   | "set_repeat"
   | "play_song"
   | "play_queue"
+  | "jump_to_index"
   | "transfer_to";
 
 export interface DeviceCommand {
@@ -95,6 +98,7 @@ export interface DeviceCommand {
   shuffleEnabled?: boolean;
   repeatMode?: DeviceRepeatMode;
   autoPlay?: boolean;
+  queueIndex?: number;
   song?: SharedSongWire;
   queue?: SharedQueueWire;
   destinationDeviceId?: string;

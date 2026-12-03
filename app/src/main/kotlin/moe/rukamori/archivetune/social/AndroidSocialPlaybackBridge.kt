@@ -18,6 +18,7 @@ internal fun MediaMetadata.toSocialSharedSongOrNull(): SocialSharedSong? {
         title = title,
         artist = artists.joinToString { it.name }.takeIf(String::isNotBlank),
         artworkUrl = thumbnailUrl,
+        durationMs = duration.takeIf { it > 0 }?.toLong()?.times(1_000L),
     )
 }
 
@@ -29,26 +30,44 @@ internal fun SocialSharedSong.toPlaybackMediaMetadata(): MediaMetadata =
             ?.takeIf(String::isNotBlank)
             ?.let { listOf(MediaMetadata.Artist(id = null, name = it)) }
             .orEmpty(),
-        duration = -1,
+        duration = durationMs?.takeIf { it > 0L }?.div(1_000L)?.toInt() ?: -1,
         thumbnailUrl = artworkUrl,
     )
+
+internal const val MAX_CHAT_SHARED_QUEUE_SONGS = 50
+internal const val MAX_DEVICE_SYNC_QUEUE_SONGS = 500
+
+internal fun computeAndroidQueueWindowStart(
+    totalSize: Int,
+    currentIndex: Int,
+    maxSongs: Int,
+): Int {
+    if (totalSize <= maxSongs || maxSongs <= 0) return 0
+    val clampedCurrent = currentIndex.coerceIn(0, totalSize - 1)
+    val leadBehind = maxSongs / 4
+    return (clampedCurrent - leadBehind).coerceIn(0, totalSize - maxSongs)
+}
 
 internal fun buildSocialSharedQueue(
     title: String?,
     metadata: List<MediaMetadata?>,
     currentIndex: Int,
+    maxSongs: Int = MAX_CHAT_SHARED_QUEUE_SONGS,
 ): SocialSharedQueue? {
     val shareable = metadata.mapIndexedNotNull { sourceIndex, item ->
         item?.toSocialSharedSongOrNull()?.let { sourceIndex to it }
-    }.take(50)
+    }
     if (shareable.isEmpty()) return null
 
-    val sharedCurrentIndex = shareable.indexOfFirst { it.first == currentIndex }
+    val currentPosInShareable = shareable.indexOfFirst { it.first == currentIndex }
         .takeIf { it >= 0 }
         ?: 0
+    val windowStart = computeAndroidQueueWindowStart(shareable.size, currentPosInShareable, maxSongs)
+    val window = shareable.drop(windowStart).take(maxSongs)
+    val sharedCurrentIndex = (currentPosInShareable - windowStart).coerceIn(0, window.lastIndex)
     return SocialSharedQueue(
         title = title,
-        songs = shareable.map { it.second },
+        songs = window.map { it.second },
         currentIndex = sharedCurrentIndex,
     )
 }

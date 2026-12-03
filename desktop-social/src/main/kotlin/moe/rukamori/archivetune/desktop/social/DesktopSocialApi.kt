@@ -269,9 +269,10 @@ internal fun SocialSharedSong.toJson(): JSONObject =
             },
         )
         .putOpt("artworkUri", artworkUrl)
+        .apply { durationMs?.takeIf { it > 0L }?.let { put("durationMs", it) } }
 
-internal fun SocialSharedQueue.toJson(): JSONObject {
-    val sharedSongs = songs.take(50)
+internal fun SocialSharedQueue.toJson(maxItems: Int = 50): JSONObject {
+    val sharedSongs = songs.take(maxItems.coerceAtLeast(1))
     return JSONObject()
         .putOpt("title", title)
         .put("currentIndex", currentIndex.coerceIn(0, (sharedSongs.size - 1).coerceAtLeast(0)))
@@ -296,6 +297,7 @@ private fun parseSharedSong(value: JSONObject): SocialSharedSong =
             }.joinToString().takeIf(String::isNotBlank)
         },
         artworkUrl = value.optNullableString("artworkUri"),
+        durationMs = value.optLong("durationMs", 0L).takeIf { it > 0L },
     )
 
 private fun parseSharedQueue(value: JSONObject): SocialSharedQueue =
@@ -477,6 +479,7 @@ internal fun parseDevicePlaybackState(value: JSONObject): SocialDevicePlaybackSt
         repeatMode = value.optNullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
         canSkipNext = value.optBoolean("canSkipNext", true),
         canSkipPrevious = value.optBoolean("canSkipPrevious", true),
+        queue = value.optJSONObject("queue")?.let { runCatching { parseSharedQueue(it) }.getOrNull() },
         updatedAt = value.optLong("updatedAt", 0L),
     )
 
@@ -501,6 +504,7 @@ internal fun parseDeviceCommand(value: JSONObject): SocialDeviceCommand? {
         },
         repeatMode = value.optNullableString("repeatMode")?.let(SocialDeviceRepeatMode::fromWire),
         autoPlay = if (value.has("autoPlay") && !value.isNull("autoPlay")) value.optBoolean("autoPlay") else null,
+        queueIndex = if (value.has("queueIndex") && !value.isNull("queueIndex")) value.optInt("queueIndex") else null,
         song = value.optJSONObject("song")?.let { runCatching { parseSharedSong(it) }.getOrNull() },
         queue = value.optJSONObject("queue")?.let { runCatching { parseSharedQueue(it) }.getOrNull() },
         destinationDeviceId = value.optNullableString("destinationDeviceId"),
@@ -521,6 +525,9 @@ internal fun SocialDevicePlaybackState.toWireJson(): JSONObject =
         .putOpt("repeatMode", repeatMode?.wireValue)
         .put("canSkipNext", canSkipNext)
         .put("canSkipPrevious", canSkipPrevious)
+        .apply {
+            queue?.takeIf { it.songs.isNotEmpty() }?.let { put("queue", it.toJson(maxItems = 500)) }
+        }
 
 internal fun SocialDeviceCommand.toJson(includeType: Boolean = false): JSONObject =
     JSONObject().apply {
@@ -534,8 +541,9 @@ internal fun SocialDeviceCommand.toJson(includeType: Boolean = false): JSONObjec
         shuffleEnabled?.let { put("shuffleEnabled", it) }
         repeatMode?.let { put("repeatMode", it.wireValue) }
         autoPlay?.let { put("autoPlay", it) }
+        queueIndex?.let { put("queueIndex", it.coerceAtLeast(0)) }
         song?.let { put("song", it.toJson()) }
-        queue?.let { put("queue", it.toJson()) }
+        queue?.let { put("queue", it.toJson(maxItems = 500)) }
         destinationDeviceId?.takeIf(String::isNotBlank)?.let { put("destinationDeviceId", it) }
     }
 

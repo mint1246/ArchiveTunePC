@@ -104,6 +104,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.LocalPlayerConnection
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
+import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.LyricsClickKey
 import moe.rukamori.archivetune.constants.LyricsLineBlurKey
@@ -190,7 +192,14 @@ fun LyricsV2(
     val player = playerConnection.player
     val context = LocalContext.current
 
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val deviceRemote = LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
+    val effectiveIsPlaying = activeRemoteDevice?.playback?.isPlaying ?: player.isPlaying
+    val latestRemoteDevice = rememberUpdatedState(activeRemoteDevice)
 
     // ── Preferences ──
     val (lyricsClick) = rememberPreference(LyricsClickKey, defaultValue = true)
@@ -241,7 +250,9 @@ fun LyricsV2(
     var showShareImageDialog by remember { mutableStateOf(false) }
 
     // ── Lyrics data ──
-    val currentLyrics by playerConnection.currentLyrics.collectAsState(initial = null)
+    val currentLyrics by remember(playerConnection, mediaMetadata?.id) {
+        playerConnection.database.lyrics(mediaMetadata?.id)
+    }.collectAsState(initial = null)
     val lyrics = currentLyrics?.lyrics
     val showTranslations =
         remember(currentLyrics?.source) {
@@ -259,7 +270,10 @@ fun LyricsV2(
             preparedLyrics?.syncType == moe.rukamori.archivetune.lyrics.LyricsSyncType.WORD ||
                 (preparedLyrics == null && lyrics != null && hasWordSyncedLyrics(lyrics!!))
         }
-    val lyricsDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+    val lyricsDurationMs =
+        activeRemoteDevice?.playback?.durationMs?.takeIf { it > 0L }
+            ?: player.duration.takeIf { it > 0L }
+            ?: 0L
 
     val lyricsEntries: List<LyricsEntry> =
         remember(lyrics, lyricsDurationMs, preparedLyrics) {
@@ -385,18 +399,24 @@ fun LyricsV2(
         while (isActive) {
             withFrameNanos { frameNanos ->
                 val sliderPos = latestSliderPositionProvider.value()
-                val sampledPosition = ((sliderPos ?: player.currentPosition) + lyricsSyncOffset.toLong()).coerceAtLeast(0L)
+                val remote = latestRemoteDevice.value
+                val basePos =
+                    sliderPos
+                        ?: remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                        ?: player.currentPosition
+                val sampledPosition = (basePos + lyricsSyncOffset.toLong()).coerceAtLeast(0L)
                 val sampleNow = System.nanoTime()
                 if (sampledPosition != lastSamplePosition) {
                     lastSamplePosition = sampledPosition
                     visualClock.updateSample(sampledPosition, sampleNow)
                 }
 
+                val isPlaybackRunning = remote?.playback?.isPlaying ?: player.isPlaying
                 val visualPosition =
                     visualClock.frame(
                         frameNanos = frameNanos,
                         nowNanos = System.nanoTime(),
-                        isPlaying = player.isPlaying && sliderPos == null,
+                        isPlaying = isPlaybackRunning && sliderPos == null,
                     )
                 playbackPositionMs = visualPosition
                 currentPositionMs = visualPosition
@@ -699,7 +719,14 @@ fun LyricsV2(
                                     alpha = animatedInstrAlpha
                                 }.then(
                                     if (lyricsClick && item.time > 0) {
-                                        Modifier.clickable { player.seekTo(item.time) }
+                                        Modifier.clickable {
+                                            val remote = activeRemoteDevice
+                                            if (remote != null && deviceRemote != null) {
+                                                deviceRemote.launchSeekTo(remote.deviceId, item.time)
+                                            } else {
+                                                player.seekTo(item.time)
+                                            }
+                                        }
                                     } else {
                                         Modifier
                                     },
@@ -710,7 +737,7 @@ fun LyricsV2(
                             currentPositionMs = playbackPositionMs,
                             startTimeMs = startTimeMs,
                             textColor = textColor,
-                            isPlaying = player.isPlaying,
+                            isPlaying = effectiveIsPlaying,
                         )
                     }
                     return@itemsIndexed
@@ -842,7 +869,12 @@ fun LyricsV2(
                                                 }
                                             }
                                         } else if (lyricsClick && isSynced && item.time > 0) {
-                                            player.seekTo(item.time)
+                                            val remote = activeRemoteDevice
+                                            if (remote != null && deviceRemote != null) {
+                                                deviceRemote.launchSeekTo(remote.deviceId, item.time)
+                                            } else {
+                                                player.seekTo(item.time)
+                                            }
                                         }
                                     },
                                     onLongClick = {
@@ -911,7 +943,7 @@ fun LyricsV2(
                                     baseFontSize = lyricsTextSize,
                                     textAlign = textAlign,
                                     lyricsFontFamily = lyricsFontFamily,
-                                    isPlaying = player.isPlaying,
+                                    isPlaying = effectiveIsPlaying,
                                     // Desktop SpicyPane has fixed spring/glow tuning. Do not let
                                     // old Android-only tuning preferences distort parity mode.
                                     bounceFactor = 1f,

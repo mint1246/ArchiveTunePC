@@ -192,6 +192,10 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         defaultApiKey = DesktopLastFmBuildCredentials.API_KEY,
         defaultSecret = DesktopLastFmBuildCredentials.SECRET,
     )
+    private val remotePlaybackOverride = MutableStateFlow<PlaybackSnapshot?>(null)
+    fun setRemotePlaybackOverride(snapshot: PlaybackSnapshot?) {
+        remotePlaybackOverride.value = snapshot
+    }
     private val lyricsPresenter = lazy {
         DesktopLyricsPresenter(
             playback,
@@ -201,6 +205,7 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
             localChordAnalyzer = neuralChordAnalyzer::analyze,
             lyricsTranslator = lyricsTranslationService,
             translationTargetLanguage = { settings.snapshot().lyricsTranslationTargetLanguage },
+            externalPlaybackState = remotePlaybackOverride,
         )
     }
     val lyrics: DesktopLyricsPresenter
