@@ -1,6 +1,8 @@
 package moe.rukamori.archivetune.social
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -18,24 +20,67 @@ class AndroidDeviceRemotePolicyTest {
         )
         assertTrue(shouldPublishAndroidDeviceState(null, 0L, initial, 1_000L))
 
-        // Normal 1s progression while playing does not spam updates.
         val smoothTick = initial.copy(positionMs = 11_000L, updatedAt = 2_000L)
         assertFalse(shouldPublishAndroidDeviceState(initial, 1_000L, smoothTick, 2_000L))
 
-        // Seeking jumps position beyond expected progress -> publish immediately.
         val seeked = initial.copy(positionMs = 45_000L, updatedAt = 2_000L)
         assertTrue(shouldPublishAndroidDeviceState(initial, 1_000L, seeked, 2_000L))
 
-        // Pause publishes immediately.
         val paused = initial.copy(isPlaying = false, positionMs = 11_000L, updatedAt = 2_000L)
         assertTrue(shouldPublishAndroidDeviceState(initial, 1_000L, paused, 2_000L))
 
-        // Volume change >= 2% publishes immediately.
         val louder = initial.copy(positionMs = 11_000L, volume = 0.6f, updatedAt = 2_000L)
         assertTrue(shouldPublishAndroidDeviceState(initial, 1_000L, louder, 2_000L))
 
-        // Periodic 15s drift heartbeat while playing publishes.
         val heartbeat = initial.copy(positionMs = 25_000L, updatedAt = 16_000L)
         assertTrue(shouldPublishAndroidDeviceState(initial, 1_000L, heartbeat, 16_000L))
+    }
+
+    @Test
+    fun defaultsToAndroidUnlessRemoteIsActiveOrAlreadyConnected() {
+        val phone = SocialDevice(deviceId = "phone-1", name = "Phone", platform = SocialDevicePlatform.ANDROID)
+        val idlePc = SocialDevice(
+            deviceId = "pc-1",
+            name = "Home PC",
+            platform = SocialDevicePlatform.WINDOWS,
+            playback = SocialDevicePlaybackState(isPlaying = false, songId = "v1", title = "Song", updatedAt = 100L),
+        )
+        val playingPc = idlePc.copy(playback = idlePc.playback.copy(isPlaying = true, updatedAt = 200L))
+
+        // Idle/paused PC does NOT hijack Android by default.
+        val (s1, active1) = reduceActiveAndroidRemoteDeviceSelection(
+            previous = AndroidDeviceAutoSelectionState(),
+            devices = listOf(phone, idlePc),
+            ownDeviceId = "phone-1",
+            localIsPlaying = false,
+        )
+        assertNull(active1)
+
+        // Actively playing PC auto-attaches to the main player bar on Android!
+        val (s2, active2) = reduceActiveAndroidRemoteDeviceSelection(
+            previous = s1,
+            devices = listOf(phone, playingPc),
+            ownDeviceId = "phone-1",
+            localIsPlaying = false,
+        )
+        assertEquals("pc-1", active2?.deviceId)
+
+        // Pausing the PC while already connected keeps Android attached to the PC.
+        val (s3, active3) = reduceActiveAndroidRemoteDeviceSelection(
+            previous = s2,
+            devices = listOf(phone, idlePc),
+            ownDeviceId = "phone-1",
+            localIsPlaying = false,
+        )
+        assertEquals("pc-1", active3?.deviceId)
+
+        // Starting playback on Android takes back control locally.
+        val (_, active4) = reduceActiveAndroidRemoteDeviceSelection(
+            previous = s3,
+            devices = listOf(phone, playingPc),
+            ownDeviceId = "phone-1",
+            localIsPlaying = true,
+        )
+        assertNull(active4)
     }
 }

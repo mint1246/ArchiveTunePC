@@ -81,6 +81,7 @@ import moe.rukamori.archivetune.constants.NavigationBarHorizontalPadding
 import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.playback.PlayerConnection
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.together.isConnectedToSession
 import moe.rukamori.archivetune.utils.rememberLowDataModeActive
 import moe.rukamori.archivetune.utils.rememberPreference
@@ -144,6 +145,11 @@ fun SwipeableMiniPlayerBox(
             }
         }
 
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsStateWithLifecycle()?.value
+    val activeRemoteState = androidx.compose.runtime.rememberUpdatedState(activeRemoteDevice)
+    val deviceRemoteState = androidx.compose.runtime.rememberUpdatedState(deviceRemote)
+
     Box(
         modifier =
             modifier
@@ -195,8 +201,11 @@ fun SwipeableMiniPlayerBox(
                                     onHorizontalDrag = { _, dragAmount ->
                                         val adjustedDragAmount =
                                             if (layoutDirection == LayoutDirection.Rtl) -dragAmount else dragAmount
-                                        val canSkipPrevious = playerConnection.player.previousMediaItemIndex != -1
-                                        val canSkipNext = playerConnection.player.nextMediaItemIndex != -1
+                                        val remote = activeRemoteState.value
+                                        val canSkipPrevious = remote?.playback?.canSkipPrevious
+                                            ?: (playerConnection.player.previousMediaItemIndex != -1)
+                                        val canSkipNext = remote?.playback?.canSkipNext
+                                            ?: (playerConnection.player.nextMediaItemIndex != -1)
                                         val allowLeft = adjustedDragAmount < 0 && canSkipNext
                                         val allowRight = adjustedDragAmount > 0 && canSkipPrevious
                                         if (allowLeft || allowRight) {
@@ -222,8 +231,12 @@ fun SwipeableMiniPlayerBox(
 
                                         if (shouldChangeSong) {
                                             val isRightSwipe = currentOffset > 0
-                                            val canSkipPrevious = playerConnection.player.previousMediaItemIndex != -1
-                                            val canSkipNext = playerConnection.player.nextMediaItemIndex != -1
+                                            val remote = activeRemoteState.value
+                                            val remoteCtrl = deviceRemoteState.value
+                                            val canSkipPrevious = remote?.playback?.canSkipPrevious
+                                                ?: (playerConnection.player.previousMediaItemIndex != -1)
+                                            val canSkipNext = remote?.playback?.canSkipNext
+                                                ?: (playerConnection.player.nextMediaItemIndex != -1)
 
                                             if (isRightSwipe && canSkipPrevious) {
                                                 if (enableHapticFeedback) {
@@ -232,7 +245,11 @@ fun SwipeableMiniPlayerBox(
                                                         android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                                     )
                                                 }
-                                                playerConnection.player.seekToPreviousMediaItem()
+                                                if (remote != null && remoteCtrl != null) {
+                                                    remoteCtrl.launchSkipPrevious(remote.deviceId)
+                                                } else {
+                                                    playerConnection.player.seekToPreviousMediaItem()
+                                                }
                                             } else if (!isRightSwipe && canSkipNext) {
                                                 if (enableHapticFeedback) {
                                                     view.performHapticFeedback(
@@ -240,7 +257,11 @@ fun SwipeableMiniPlayerBox(
                                                         android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                                     )
                                                 }
-                                                playerConnection.player.seekToNext()
+                                                if (remote != null && remoteCtrl != null) {
+                                                    remoteCtrl.launchSkipNext(remote.deviceId)
+                                                } else {
+                                                    playerConnection.player.seekToNext()
+                                                }
                                             }
                                         }
 
@@ -469,13 +490,33 @@ private fun MiniPlayerTransportControls(
     canSkipNext: Boolean,
     playerConnection: PlayerConnection,
     colors: MiniPlayerContentColors,
+    activeRemoteDevice: moe.rukamori.archivetune.social.SocialDevice? = null,
+    deviceRemote: moe.rukamori.archivetune.social.AndroidDeviceRemoteController? = null,
 ) {
-    val onPrevious = remember(playerConnection) { { playerConnection.seekToPrevious() } }
-    val onNext = remember(playerConnection) { { playerConnection.seekToNext() } }
+    val onPrevious = remember(playerConnection, activeRemoteDevice, deviceRemote) {
+        {
+            if (activeRemoteDevice != null && deviceRemote != null) {
+                deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+            } else {
+                playerConnection.seekToPrevious()
+            }
+        }
+    }
+    val onNext = remember(playerConnection, activeRemoteDevice, deviceRemote) {
+        {
+            if (activeRemoteDevice != null && deviceRemote != null) {
+                deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+            } else {
+                playerConnection.seekToNext()
+            }
+        }
+    }
     val onPlayPause =
-        remember(playbackState, playerConnection) {
+        remember(playbackState, playerConnection, activeRemoteDevice, deviceRemote) {
             {
-                if (playbackState == Player.STATE_ENDED) {
+                if (activeRemoteDevice != null && deviceRemote != null) {
+                    deviceRemote.launchTogglePlayPause(activeRemoteDevice)
+                } else if (playbackState == Player.STATE_ENDED) {
                     playerConnection.player.seekTo(0, 0)
                     playerConnection.player.playWhenReady = true
                 } else {
@@ -529,14 +570,25 @@ fun NewMiniPlayerContent(
     playerConnection: PlayerConnection,
     colors: MiniPlayerContentColors,
 ) {
-    val isPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
-    val playbackState by playerConnection.playbackState.collectAsStateWithLifecycle()
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsStateWithLifecycle()
+    val localIsPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
+    val localPlaybackState by playerConnection.playbackState.collectAsStateWithLifecycle()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsStateWithLifecycle()
     val togetherSessionState by playerConnection.service.togetherSessionState.collectAsStateWithLifecycle()
-    val canSkipPrevious by playerConnection.canSkipPrevious.collectAsStateWithLifecycle()
-    val canSkipNext by playerConnection.canSkipNext.collectAsStateWithLifecycle()
+    val localCanSkipPrevious by playerConnection.canSkipPrevious.collectAsStateWithLifecycle()
+    val localCanSkipNext by playerConnection.canSkipNext.collectAsStateWithLifecycle()
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val openDevicesSheet = moe.rukamori.archivetune.ui.screens.social.LocalOpenDevicesSheet.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsStateWithLifecycle()?.value
 
-    val isLoading = playbackState == Player.STATE_BUFFERING
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
+    val playbackState = if (activeRemoteDevice != null) Player.STATE_READY else localPlaybackState
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
+    val canSkipPrevious = activeRemoteDevice?.playback?.canSkipPrevious ?: localCanSkipPrevious
+    val canSkipNext = activeRemoteDevice?.playback?.canSkipNext ?: localCanSkipNext
+
+    val isLoading = activeRemoteDevice == null && playbackState == Player.STATE_BUFFERING
     val progressProvider =
         remember(position, duration) {
             { if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f }
@@ -563,7 +615,34 @@ fun NewMiniPlayerContent(
             )
         } ?: Spacer(Modifier.weight(1f))
 
-        if (togetherSessionState.isConnectedToSession) {
+        if (activeRemoteDevice != null) {
+            Surface(
+                shape = CircleShape,
+                color = colors.togetherContainer,
+                onClick = { openDevicesSheet?.invoke() },
+            ) {
+                Icon(
+                    painter = painterResource(
+                        when (activeRemoteDevice.platform) {
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.ANDROID,
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.IOS,
+                            -> R.drawable.smartphone
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.WINDOWS,
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.LINUX,
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.MACOS,
+                            -> R.drawable.computer
+                            moe.rukamori.archivetune.social.SocialDevicePlatform.UNKNOWN -> R.drawable.devices
+                        },
+                    ),
+                    contentDescription = activeRemoteDevice.name,
+                    tint = colors.togetherContent,
+                    modifier =
+                        Modifier
+                            .padding(7.dp)
+                            .size(14.dp),
+                )
+            }
+        } else if (togetherSessionState.isConnectedToSession) {
             Surface(
                 shape = CircleShape,
                 color = colors.togetherContainer,
@@ -587,6 +666,8 @@ fun NewMiniPlayerContent(
             canSkipNext = canSkipNext,
             playerConnection = playerConnection,
             colors = colors,
+            activeRemoteDevice = activeRemoteDevice,
+            deviceRemote = deviceRemote,
         )
     }
 }

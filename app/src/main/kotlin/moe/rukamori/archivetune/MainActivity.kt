@@ -1606,7 +1606,7 @@ class MainActivity : ComponentActivity() {
                         if (restoredMiniPlayerAnchor) return@LaunchedEffect
                         val connection = playerConnection ?: return@LaunchedEffect
                         connection.queueRestoreCompleted.first { it }
-                        if (!awaitRestorablePlayback(connection)) {
+                        if (!awaitRestorablePlayback(connection) && deviceRemoteController.activeRemoteDevice.value == null) {
                             if (!playerBottomSheetState.isDismissed) {
                                 playerBottomSheetState.dismiss()
                             }
@@ -2105,12 +2105,11 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     }
                                                     val socialState by socialManager.state.collectAsState()
-                                                    val activeRemoteDeviceId by deviceRemoteController.selectedDeviceId.collectAsState()
+                                                    val activeRemote by deviceRemoteController.activeRemoteDevice.collectAsState()
                                                     val otherOnlineDevices = remember(socialState.devices, socialState.ownDeviceId) {
                                                         socialState.devices.filter { it.deviceId != socialState.ownDeviceId }
                                                     }
-                                                    val controllingRemote = activeRemoteDeviceId != null &&
-                                                        otherOnlineDevices.any { it.deviceId == activeRemoteDeviceId }
+                                                    val controllingRemote = activeRemote != null
                                                     TranslucentTopAppBarIconButton(
                                                         onClick = { showDevicesSheet = true },
                                                     ) {
@@ -2419,36 +2418,18 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             }
 
-                                        val remoteSocialState by socialManager.state.collectAsState()
-                                        val selectedRemoteId by deviceRemoteController.selectedDeviceId.collectAsState()
-                                        val activeRemoteDevice = remember(remoteSocialState.devices, remoteSocialState.ownDeviceId, selectedRemoteId) {
-                                            remoteSocialState.devices.firstOrNull {
-                                                it.deviceId == selectedRemoteId && it.deviceId != remoteSocialState.ownDeviceId
-                                            }
-                                        }
-                                        if (activeRemoteDevice != null && !playerBottomSheetState.isExpandedOrExpanding) {
-                                            val navOffset = if (shouldShowNavigationBar && !useRail) {
-                                                bottomNavigationBarHeight + floatingBarsBottomPadding
+                                        val activeRemoteDevice by deviceRemoteController.activeRemoteDevice.collectAsState()
+                                        LaunchedEffect(activeRemoteDevice?.deviceId, isYearInMusicScreen, playerConnection) {
+                                            if (activeRemoteDevice != null) {
+                                                if (!isYearInMusicScreen && playerBottomSheetState.isDismissed) {
+                                                    playerBottomSheetState.collapseSoft()
+                                                }
                                             } else {
-                                                0.dp
+                                                val connection = playerConnection
+                                                if (connection != null && !hasRestorablePlayback(connection) && !playerBottomSheetState.isDismissed) {
+                                                    playerBottomSheetState.dismiss()
+                                                }
                                             }
-                                            val miniPlayerOffset = if (!playerBottomSheetState.isDismissed) {
-                                                MiniPlayerHeight + MiniPlayerBottomSpacing
-                                            } else {
-                                                0.dp
-                                            }
-                                            moe.rukamori.archivetune.ui.screens.social.AndroidActiveRemoteControlBanner(
-                                                device = activeRemoteDevice,
-                                                remote = deviceRemoteController,
-                                                onOpenDevices = { showDevicesSheet = true },
-                                                modifier = Modifier
-                                                    .align(Alignment.BottomCenter)
-                                                    .padding(
-                                                        start = 12.dp,
-                                                        end = 12.dp,
-                                                        bottom = bottomInset + navOffset + miniPlayerOffset + 8.dp,
-                                                    ),
-                                            )
                                         }
 
                                         if (showDevicesSheet) {

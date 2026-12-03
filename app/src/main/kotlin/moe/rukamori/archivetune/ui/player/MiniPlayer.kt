@@ -54,6 +54,7 @@ import moe.rukamori.archivetune.constants.FloatingBarStandaloneCornerRadius
 import moe.rukamori.archivetune.constants.MiniPlayerHeight
 import moe.rukamori.archivetune.constants.NavigationBarMaxWidth
 import moe.rukamori.archivetune.constants.SwipeSensitivityKey
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.ui.theme.PlayerColorExtractor
 import moe.rukamori.archivetune.utils.rememberEnumPreference
 import moe.rukamori.archivetune.utils.rememberPreference
@@ -96,8 +97,14 @@ private fun NewMiniPlayer(
         key = MiniPlayerBackgroundStyleKey,
         defaultValue = MiniPlayerBackgroundStyle.THEME,
     )
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsStateWithLifecycle()
-    val isPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsStateWithLifecycle()
+    val localIsPlaying by playerConnection.isPlaying.collectAsStateWithLifecycle()
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsStateWithLifecycle()?.value
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
     val beatPulse = rememberPlayerBeatPulse(isPlaying)
     var gradientColors by remember {
         mutableStateOf<List<Color>>(emptyList())

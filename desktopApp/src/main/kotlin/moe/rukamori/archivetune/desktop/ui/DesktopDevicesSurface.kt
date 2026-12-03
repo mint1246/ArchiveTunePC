@@ -19,33 +19,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Shuffle
-import androidx.compose.material.icons.rounded.SkipNext
-import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,8 +42,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,109 +51,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import coil3.compose.AsyncImage
-import kotlin.math.roundToLong
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController
 import moe.rukamori.archivetune.desktop.platform.DesktopMusicServices
 import moe.rukamori.archivetune.desktop.social.DesktopSocialManager
 import moe.rukamori.archivetune.desktop.social.SocialAccountState
-import moe.rukamori.archivetune.desktop.social.SocialDevice
 import moe.rukamori.archivetune.desktop.social.SocialDevicePlatform
-import moe.rukamori.archivetune.desktop.social.SocialDeviceRepeatMode
 
-@Composable
-internal fun DesktopActiveRemoteControlBar(
-    device: SocialDevice,
-    remote: DesktopDeviceRemoteController,
-    onOpenDevices: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scope = rememberCoroutineScope()
-    val trackLine = buildString {
-        append(device.playback.title ?: "Ready to play")
-        device.playback.artist?.takeIf(String::isNotBlank)?.let {
-            append(" • ")
-            append(it)
-        }
-    }
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(bottom = 8.dp)
-            .clickable(onClick = onOpenDevices),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = device.platform.icon(),
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Controlling ${device.name}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = trackLine,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            IconButton(
-                onClick = { scope.launch { remote.skipPrevious(device.deviceId) } },
-                enabled = device.playback.canSkipPrevious,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(Icons.Rounded.SkipPrevious, "Previous on ${device.name}", modifier = Modifier.size(18.dp))
-            }
-            IconButton(
-                onClick = { scope.launch { remote.togglePlayPause(device) } },
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    if (device.playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    if (device.playback.isPlaying) "Pause ${device.name}" else "Play ${device.name}",
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            IconButton(
-                onClick = { scope.launch { remote.skipNext(device.deviceId) } },
-                enabled = device.playback.canSkipNext,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(Icons.Rounded.SkipNext, "Next on ${device.name}", modifier = Modifier.size(18.dp))
-            }
-            TextButton(onClick = onOpenDevices) {
-                Text("Controls")
-            }
-            IconButton(
-                onClick = { remote.selectDevice(null) },
-                modifier = Modifier.size(28.dp),
-            ) {
-                Icon(Icons.Rounded.Close, "Stop controlling ${device.name}", modifier = Modifier.size(16.dp))
-            }
-        }
-    }
-}
-
+/**
+ * Clean device picker dialog — playback controls live directly in the main player bar.
+ */
 @Composable
 internal fun DesktopDevicesDialog(
     social: DesktopSocialManager,
@@ -175,7 +73,7 @@ internal fun DesktopDevicesDialog(
     onDismiss: () -> Unit,
 ) {
     val socialState by social.state.collectAsState()
-    val selectedDeviceId by remote.selectedDeviceId.collectAsState()
+    val activeRemote by remote.activeRemoteDevice.collectAsState()
     val statusMessage by remote.statusMessage.collectAsState()
     val localSnapshot by services.playback.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -190,13 +88,10 @@ internal fun DesktopDevicesDialog(
     val otherDevices = remember(socialState.devices, socialState.ownDeviceId) {
         socialState.devices.filter { it.deviceId != socialState.ownDeviceId }
     }
-    val selectedDevice = remember(otherDevices, selectedDeviceId) {
-        otherDevices.firstOrNull { it.deviceId == selectedDeviceId }
-    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            modifier = Modifier.width(560.dp).heightIn(max = 680.dp),
+            modifier = Modifier.width(460.dp).heightIn(max = 560.dp),
             shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
@@ -211,7 +106,7 @@ internal fun DesktopDevicesDialog(
                     Column(Modifier.weight(1f)) {
                         Text("Devices", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "Control ArchiveTune across your Discord-linked devices",
+                            text = "Select which device the player bar controls",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -248,7 +143,7 @@ internal fun DesktopDevicesDialog(
                             ) {
                                 Text("Sign in with Discord", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Sign in with the same Discord account on your phone and PC to remotely control playback and transfer queues between devices.",
+                                    "Sign in with the same Discord account on your phone and PC to control playback right from your player bar.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -264,7 +159,7 @@ internal fun DesktopDevicesDialog(
 
                     SocialAccountState.SigningIn -> {
                         Box(
-                            Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                            Modifier.fillMaxWidth().padding(vertical = 32.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Column(
@@ -282,7 +177,7 @@ internal fun DesktopDevicesDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             statusMessage?.let { message ->
                                 Surface(
@@ -299,31 +194,27 @@ internal fun DesktopDevicesDialog(
                                 }
                             }
 
-                            if (selectedDevice != null) {
-                                RemoteDeviceDeck(
-                                    device = selectedDevice,
-                                    remote = remote,
-                                    hasLocalPlayback = localSnapshot.currentItem != null,
-                                )
-                            }
-
                             Text(
                                 text = "This device",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            val localActive = activeRemote == null
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { remote.selectDevice(null) },
+                                    .clickable {
+                                        remote.selectLocalDevice()
+                                        onDismiss()
+                                    },
                                 colors = CardDefaults.cardColors(
-                                    containerColor = if (selectedDevice == null) {
+                                    containerColor = if (localActive) {
                                         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                                     } else {
                                         MaterialTheme.colorScheme.surfaceContainer
                                     },
                                 ),
-                                border = if (selectedDevice == null) {
+                                border = if (localActive) {
                                     BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
                                 } else {
                                     null
@@ -337,7 +228,7 @@ internal fun DesktopDevicesDialog(
                                     Icon(
                                         social.ownDevicePlatform.icon(),
                                         contentDescription = null,
-                                        tint = if (selectedDevice == null) {
+                                        tint = if (localActive) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -354,29 +245,39 @@ internal fun DesktopDevicesDialog(
                                             text = localSnapshot.currentItem?.metadata?.let { meta ->
                                                 val stateLabel = if (localSnapshot.isPlaying) "Playing" else "Paused"
                                                 "$stateLabel • ${meta.title}"
-                                            } ?: "Idle • Signed in as ${account.user.name}",
+                                            } ?: "Signed in as ${account.user.name}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    if (selectedDevice != null) {
-                                        TextButton(onClick = { remote.selectDevice(null) }) {
-                                            Text("Use this PC")
+                                    val currentRemote = activeRemote
+                                    if (currentRemote != null && currentRemote.playback.songId != null) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    remote.pullPlaybackFrom(currentRemote.deviceId)
+                                                    onDismiss()
+                                                }
+                                            },
+                                        ) {
+                                            Icon(Icons.Rounded.SwapHoriz, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Move here")
                                         }
-                                    } else {
-                                        Text(
-                                            text = "Active",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
+                                    } else if (localActive) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = "Active",
+                                            tint = MaterialTheme.colorScheme.primary,
                                         )
                                     }
                                 }
                             }
 
                             Text(
-                                text = "Your other devices (${otherDevices.size})",
+                                text = "Other devices (${otherDevices.size})",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -391,7 +292,7 @@ internal fun DesktopDevicesDialog(
                                     ) {
                                         Text("No other devices online", style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            "Open ArchiveTune on your phone or another computer signed in as @${account.user.username} to control it from here.",
+                                            "Open ArchiveTune on your phone or another computer signed in as @${account.user.username}.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -399,11 +300,14 @@ internal fun DesktopDevicesDialog(
                                 }
                             } else {
                                 otherDevices.forEach { device ->
-                                    val isSelected = device.deviceId == selectedDeviceId
+                                    val isSelected = device.deviceId == activeRemote?.deviceId
                                     Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { remote.selectDevice(device.deviceId) },
+                                            .clickable {
+                                                remote.selectDevice(device.deviceId)
+                                                onDismiss()
+                                            },
                                         colors = CardDefaults.cardColors(
                                             containerColor = if (isSelected) {
                                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
@@ -425,14 +329,18 @@ internal fun DesktopDevicesDialog(
                                             if (device.playback.artworkUrl != null) {
                                                 DeviceArtwork(
                                                     url = device.playback.artworkUrl,
-                                                    modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
+                                                    modifier = Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)),
                                                 )
                                             } else {
                                                 Icon(
                                                     device.platform.icon(),
                                                     contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(28.dp),
+                                                    tint = if (isSelected) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier.size(26.dp),
                                                 )
                                             }
                                             Column(Modifier.weight(1f)) {
@@ -444,7 +352,11 @@ internal fun DesktopDevicesDialog(
                                                         device.platform.icon(),
                                                         contentDescription = null,
                                                         modifier = Modifier.size(14.dp),
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        tint = if (isSelected) {
+                                                            MaterialTheme.colorScheme.primary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
                                                     )
                                                     Text(
                                                         text = device.name,
@@ -466,15 +378,22 @@ internal fun DesktopDevicesDialog(
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
-                                            if (!isSelected) {
-                                                FilledTonalButton(onClick = { remote.selectDevice(device.deviceId) }) {
-                                                    Text("Control")
+                                            if (localSnapshot.currentItem != null && !isSelected) {
+                                                TextButton(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            remote.transferLocalPlaybackTo(device.deviceId)
+                                                            onDismiss()
+                                                        }
+                                                    },
+                                                ) {
+                                                    Text("Send")
                                                 }
-                                            } else {
-                                                Text(
-                                                    text = "Controlling",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.primary,
+                                            } else if (isSelected) {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = "Active",
+                                                    tint = MaterialTheme.colorScheme.primary,
                                                 )
                                             }
                                         }
@@ -483,200 +402,6 @@ internal fun DesktopDevicesDialog(
                             }
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RemoteDeviceDeck(
-    device: SocialDevice,
-    remote: DesktopDeviceRemoteController,
-    hasLocalPlayback: Boolean,
-) {
-    val scope = rememberCoroutineScope()
-    val playback = device.playback
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(device.deviceId, playback.isPlaying, device.receivedAtLocalMs) {
-        nowMs = System.currentTimeMillis()
-        while (playback.isPlaying) {
-            delay(500L)
-            nowMs = System.currentTimeMillis()
-        }
-    }
-
-    val livePositionMs = playback.estimatedPositionMs(device.receivedAtLocalMs, nowMs)
-    var draggingSeek by remember(device.deviceId) { mutableStateOf(false) }
-    var seekFraction by remember(device.deviceId) { mutableFloatStateOf(0f) }
-    val displaySeekFraction = if (draggingSeek) {
-        seekFraction
-    } else if (playback.durationMs > 0L) {
-        (livePositionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-
-    var draggingVolume by remember(device.deviceId) { mutableStateOf(false) }
-    var volumeValue by remember(device.deviceId, playback.volume) {
-        mutableFloatStateOf(playback.volume ?: 0.7f)
-    }
-    val displayVolume = if (draggingVolume) volumeValue else (playback.volume ?: volumeValue)
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                DeviceArtwork(
-                    url = playback.artworkUrl,
-                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)),
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = playback.title ?: "Nothing playing",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = playback.artist ?: device.name,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "Remote • ${device.name}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-
-            if (playback.durationMs > 0L) {
-                Column {
-                    Slider(
-                        value = displaySeekFraction,
-                        onValueChange = {
-                            draggingSeek = true
-                            seekFraction = it
-                        },
-                        onValueChangeFinished = {
-                            val targetMs = (seekFraction * playback.durationMs).roundToLong()
-                            draggingSeek = false
-                            scope.launch { remote.seekTo(device.deviceId, targetMs) }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        val shownPos = if (draggingSeek) {
-                            (seekFraction * playback.durationMs).roundToLong()
-                        } else {
-                            livePositionMs
-                        }
-                        Text(formatDeviceMillis(shownPos), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(formatDeviceMillis(playback.durationMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                val shuffleOn = playback.shuffleEnabled == true
-                IconButton(onClick = { scope.launch { remote.setShuffle(device.deviceId, !shuffleOn) } }) {
-                    Icon(
-                        Icons.Rounded.Shuffle,
-                        "Shuffle",
-                        tint = if (shuffleOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(
-                    onClick = { scope.launch { remote.skipPrevious(device.deviceId) } },
-                    enabled = playback.canSkipPrevious,
-                ) {
-                    Icon(Icons.Rounded.SkipPrevious, "Previous")
-                }
-                FilledIconButton(onClick = { scope.launch { remote.togglePlayPause(device) } }) {
-                    Icon(
-                        if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        if (playback.isPlaying) "Pause" else "Play",
-                    )
-                }
-                IconButton(
-                    onClick = { scope.launch { remote.skipNext(device.deviceId) } },
-                    enabled = playback.canSkipNext,
-                ) {
-                    Icon(Icons.Rounded.SkipNext, "Next")
-                }
-                val repeatMode = playback.repeatMode ?: SocialDeviceRepeatMode.OFF
-                IconButton(onClick = { scope.launch { remote.cycleRepeat(device) } }) {
-                    Icon(
-                        if (repeatMode == SocialDeviceRepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                        "Repeat",
-                        tint = if (repeatMode != SocialDeviceRepeatMode.OFF) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(Icons.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
-                Slider(
-                    value = displayVolume,
-                    onValueChange = {
-                        draggingVolume = true
-                        volumeValue = it
-                    },
-                    onValueChangeFinished = {
-                        val target = volumeValue
-                        draggingVolume = false
-                        scope.launch { remote.setVolume(device.deviceId, target) }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            HorizontalDivider()
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { scope.launch { remote.transferLocalPlaybackTo(device.deviceId) } },
-                    enabled = hasLocalPlayback,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.SwapHoriz, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Send to device", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                FilledTonalButton(
-                    onClick = { scope.launch { remote.pullPlaybackFrom(device.deviceId) } },
-                    enabled = playback.songId != null,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.Computer, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Play on this PC", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -696,7 +421,7 @@ private fun DeviceArtwork(
             imageVector = Icons.Rounded.MusicNote,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(20.dp),
         )
         if (!url.isNullOrBlank()) {
             AsyncImage(
@@ -709,16 +434,8 @@ private fun DeviceArtwork(
     }
 }
 
-private fun SocialDevicePlatform.icon(): ImageVector = when (this) {
+internal fun SocialDevicePlatform.icon(): ImageVector = when (this) {
     SocialDevicePlatform.ANDROID, SocialDevicePlatform.IOS -> Icons.Rounded.Smartphone
     SocialDevicePlatform.WINDOWS, SocialDevicePlatform.LINUX, SocialDevicePlatform.MACOS -> Icons.Rounded.Computer
     SocialDevicePlatform.UNKNOWN -> Icons.Rounded.Devices
-}
-
-private fun formatDeviceMillis(ms: Long): String {
-    val safe = ms.coerceAtLeast(0L)
-    val totalSeconds = safe / 1000L
-    val minutes = totalSeconds / 60L
-    val seconds = totalSeconds % 60L
-    return "%d:%02d".format(minutes, seconds)
 }

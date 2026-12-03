@@ -6,7 +6,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.party.PartyMode
 import moe.rukamori.archivetune.desktop.party.PartyPhase
@@ -27,9 +30,67 @@ import moe.rukamori.archivetune.playback.api.PlaybackSnapshot
 import moe.rukamori.archivetune.playback.api.PlaybackSource
 import moe.rukamori.archivetune.playback.api.RepeatMode
 
+internal data class DeviceAutoSelectionState(
+    val connectedDeviceId: String? = null,
+    val userChoseLocalOverDeviceId: String? = null,
+    val wasLocalPlaying: Boolean = false,
+)
+
+internal fun reduceActiveRemoteDeviceSelection(
+    previous: DeviceAutoSelectionState,
+    devices: List<SocialDevice>,
+    ownDeviceId: String,
+    localIsPlaying: Boolean,
+): Pair<DeviceAutoSelectionState, SocialDevice?> {
+    val otherDevices = devices.filter { it.deviceId != ownDeviceId }
+    val localJustStartedPlaying = localIsPlaying && !previous.wasLocalPlaying
+
+    var connectedId = previous.connectedDeviceId?.takeIf { id ->
+        otherDevices.any { it.deviceId == id }
+    }
+    val suppressedId = previous.userChoseLocalOverDeviceId?.takeIf { id ->
+        otherDevices.any { it.deviceId == id && it.playback.isPlaying && !it.playback.songId.isNullOrBlank() }
+    }
+
+    if (localJustStartedPlaying && connectedId != null) {
+        connectedId = null
+    }
+
+    if (connectedId != null) {
+        val active = otherDevices.firstOrNull { it.deviceId == connectedId }
+        if (active != null) {
+            return DeviceAutoSelectionState(
+                connectedDeviceId = connectedId,
+                userChoseLocalOverDeviceId = null,
+                wasLocalPlaying = localIsPlaying,
+            ) to active
+        }
+    }
+
+    if (!localIsPlaying) {
+        val activeCandidate = otherDevices
+            .filter { it.playback.isPlaying && !it.playback.songId.isNullOrBlank() }
+            .maxByOrNull { maxOf(it.playback.updatedAt, it.receivedAtLocalMs) }
+        if (activeCandidate != null && activeCandidate.deviceId != suppressedId) {
+            return DeviceAutoSelectionState(
+                connectedDeviceId = activeCandidate.deviceId,
+                userChoseLocalOverDeviceId = null,
+                wasLocalPlaying = false,
+            ) to activeCandidate
+        }
+    }
+
+    return DeviceAutoSelectionState(
+        connectedDeviceId = null,
+        userChoseLocalOverDeviceId = suppressedId,
+        wasLocalPlaying = localIsPlaying,
+    ) to null
+}
+
 /**
- * Bridges Desktop playback with Discord-authenticated ArchiveTune devices so this PC can
- * both publish its live state / accept remote commands and control other connected devices.
+ * Bridges Desktop playback with Discord-authenticated ArchiveTune devices so the main player bar
+ * seamlessly reflects and controls whichever device is active (auto-attaching when another device
+ * is actively playing, or staying attached once connected).
  */
 class DesktopDeviceRemoteController(
     private val scope: CoroutineScope,
@@ -37,8 +98,14 @@ class DesktopDeviceRemoteController(
     private val services: DesktopMusicServices,
     private val playTogether: PlayTogetherManager,
 ) : AutoCloseable {
+    private val selectionLock = Any()
+    private var selectionState = DeviceAutoSelectionState()
+
     private val _selectedDeviceId = MutableStateFlow<String?>(null)
     val selectedDeviceId: StateFlow<String?> = _selectedDeviceId.asStateFlow()
+
+    private val _activeRemoteDevice = MutableStateFlow<SocialDevice?>(null)
+    val activeRemoteDevice: StateFlow<SocialDevice?> = _activeRemoteDevice.asStateFlow()
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -48,13 +115,48 @@ class DesktopDeviceRemoteController(
     init {
         jobs += scope.launch { observeAndPublishLocalPlayback() }
         jobs += scope.launch { observeIncomingCommands() }
-        jobs += scope.launch { observeSelectedDeviceAvailability() }
+        jobs += scope.launch { observeActiveDeviceSelection() }
     }
 
     fun selectDevice(deviceId: String?) {
         val target = deviceId?.takeIf { it.isNotBlank() && it != social.ownDeviceId }
+        if (target == null) {
+            selectLocalDevice()
+            return
+        }
+        val state = social.state.value
+        val device = state.devices.firstOrNull { it.deviceId == target && it.deviceId != state.ownDeviceId }
+        synchronized(selectionLock) {
+            selectionState = selectionState.copy(
+                connectedDeviceId = target,
+                userChoseLocalOverDeviceId = null,
+            )
+        }
         _selectedDeviceId.value = target
+        _activeRemoteDevice.value = device
         _statusMessage.value = null
+    }
+
+    fun selectLocalDevice() {
+        val currentDevices = social.state.value.devices
+        val ownId = social.ownDeviceId
+        val currentlyPlayingRemoteId = synchronized(selectionLock) {
+            val activeId = selectionState.connectedDeviceId
+                ?: currentDevices
+                    .filter { it.deviceId != ownId && it.playback.isPlaying && !it.playback.songId.isNullOrBlank() }
+                    .maxByOrNull { maxOf(it.playback.updatedAt, it.receivedAtLocalMs) }
+                    ?.deviceId
+            selectionState = selectionState.copy(
+                connectedDeviceId = null,
+                userChoseLocalOverDeviceId = activeId,
+            )
+            activeId
+        }
+        _selectedDeviceId.value = null
+        _activeRemoteDevice.value = null
+        if (currentlyPlayingRemoteId != null) {
+            _statusMessage.value = null
+        }
     }
 
     fun clearStatusMessage() {
@@ -114,7 +216,7 @@ class DesktopDeviceRemoteController(
             runCatching { services.playback.pause() }
         }
         if (result.isSuccess) {
-            _selectedDeviceId.value = targetDeviceId
+            selectDevice(targetDeviceId)
             _statusMessage.value = "Transferred playback"
         }
         return result
@@ -127,7 +229,7 @@ class DesktopDeviceRemoteController(
             destinationDeviceId = social.ownDeviceId,
         )
         if (result.isSuccess) {
-            _selectedDeviceId.value = null
+            selectLocalDevice()
             _statusMessage.value = "Transferring playback to this PC…"
         }
         return result
@@ -162,12 +264,25 @@ class DesktopDeviceRemoteController(
         }
     }
 
-    private suspend fun observeSelectedDeviceAvailability() {
-        social.state.collect { state ->
-            val selected = _selectedDeviceId.value ?: return@collect
-            if (state.devices.none { it.deviceId == selected && it.deviceId != state.ownDeviceId }) {
-                _selectedDeviceId.value = null
+    private suspend fun observeActiveDeviceSelection() {
+        val localPlayingFlow = services.playback.state
+            .map { it.isPlaying }
+            .distinctUntilChanged()
+        combine(social.state, localPlayingFlow) { state, localIsPlaying ->
+            Triple(state.devices, state.ownDeviceId, localIsPlaying)
+        }.collect { (devices, ownDeviceId, localIsPlaying) ->
+            val active = synchronized(selectionLock) {
+                val (nextState, resolved) = reduceActiveRemoteDeviceSelection(
+                    previous = selectionState,
+                    devices = devices,
+                    ownDeviceId = ownDeviceId,
+                    localIsPlaying = localIsPlaying,
+                )
+                selectionState = nextState
+                resolved
             }
+            _selectedDeviceId.value = active?.deviceId
+            _activeRemoteDevice.value = active
         }
     }
 

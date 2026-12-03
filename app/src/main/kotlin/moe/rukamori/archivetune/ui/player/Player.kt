@@ -176,6 +176,8 @@ import moe.rukamori.archivetune.constants.ThumbnailCornerRadiusKey
 import moe.rukamori.archivetune.extensions.metadata
 import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.models.MediaMetadata
+import moe.rukamori.archivetune.social.toAndroidPlayerRepeatMode
+import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.ui.component.BottomSheet
 import moe.rukamori.archivetune.ui.component.BottomSheetState
 import moe.rukamori.archivetune.ui.component.LocalBottomSheetPageState
@@ -411,27 +413,43 @@ fun BottomSheetPlayer(
             MaterialTheme.colorScheme.surfaceContainer.copy(alpha = progress)
         }
 
-    val playbackState by playerConnection.playbackState.collectAsState()
-    val isPlaying by playerConnection.isPlaying.collectAsState()
-    val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localPlaybackState by playerConnection.playbackState.collectAsState()
+    val localIsPlaying by playerConnection.isPlaying.collectAsState()
+    val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsStateWithLifecycle()?.value
+    val isRemoteControlActive = activeRemoteDevice != null && deviceRemote != null
+    val playbackState = if (isRemoteControlActive) STATE_READY else localPlaybackState
+    val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
+    val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
+        activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
+    }
     val currentSong by playerConnection.currentSong.collectAsState(initial = null)
-    val currentSongLiked = currentSong?.song?.liked == true
+    val currentSongLiked = !isRemoteControlActive && currentSong?.song?.liked == true
     val queueTitle by playerConnection.queueTitle.collectAsState()
     val currentFormat by playerConnection.currentFormat.collectAsState(initial = null)
     val queueWindows by playerConnection.queueWindows.collectAsState()
     val currentWindowIndex by playerConnection.currentWindowIndex.collectAsState()
     val deviceMusicVolumeController = rememberDeviceMusicVolumeController()
+    val effectivePlayerVolume = activeRemoteDevice?.playback?.volume ?: deviceMusicVolumeController.volumeFraction
     val onPlayerVolumeChange =
-        remember(deviceMusicVolumeController) {
+        remember(deviceMusicVolumeController, activeRemoteDevice, deviceRemote) {
             { volume: Float ->
-                deviceMusicVolumeController.setVolumeFraction(volume)
+                if (activeRemoteDevice != null && deviceRemote != null) {
+                    deviceRemote.launchSetVolume(activeRemoteDevice.deviceId, volume)
+                } else {
+                    deviceMusicVolumeController.setVolumeFraction(volume)
+                }
             }
         }
 
-    val repeatMode by playerConnection.repeatMode.collectAsState()
+    val localRepeatMode by playerConnection.repeatMode.collectAsState()
+    val repeatMode = activeRemoteDevice?.playback?.repeatMode?.toAndroidPlayerRepeatMode() ?: localRepeatMode
 
-    val canSkipPrevious by playerConnection.canSkipPrevious.collectAsState()
-    val canSkipNext by playerConnection.canSkipNext.collectAsState()
+    val localCanSkipPrevious by playerConnection.canSkipPrevious.collectAsState()
+    val localCanSkipNext by playerConnection.canSkipNext.collectAsState()
+    val canSkipPrevious = activeRemoteDevice?.playback?.canSkipPrevious ?: localCanSkipPrevious
+    val canSkipNext = activeRemoteDevice?.playback?.canSkipNext ?: localCanSkipNext
 
     val aodModeEnabled by playerConnection.aodModeEnabled.collectAsStateWithLifecycle()
     val useShellDynamicBackdrop =
@@ -889,7 +907,40 @@ fun BottomSheetPlayer(
         },
     )
 
-    LaunchedEffect(mediaMetadata?.id, playbackState, aodModeEnabled) {
+    LaunchedEffect(
+        mediaMetadata?.id,
+        playbackState,
+        aodModeEnabled,
+        activeRemoteDevice?.deviceId,
+        activeRemoteDevice?.receivedAtLocalMs,
+        activeRemoteDevice?.playback?.isPlaying,
+        activeRemoteDevice?.playback?.positionMs,
+        activeRemoteDevice?.playback?.durationMs,
+    ) {
+        val remote = activeRemoteDevice
+        if (remote != null) {
+            duration = remote.playback.durationMs.coerceAtLeast(0L)
+            position = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+            if (!isUserSeeking) {
+                sliderPosition?.let { target ->
+                    if (abs(position - target) <= SeekbarSettleToleranceMs) {
+                        sliderPosition = null
+                    }
+                }
+            }
+            while (isActive && remote.playback.isPlaying) {
+                delay(if (aodModeEnabled) 500L else 200L)
+                position = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                if (!isUserSeeking) {
+                    sliderPosition?.let { target ->
+                        if (abs(position - target) <= SeekbarSettleToleranceMs) {
+                            sliderPosition = null
+                        }
+                    }
+                }
+            }
+            return@LaunchedEffect
+        }
         val startTime = SystemClock.elapsedRealtime()
         if (playbackState == STATE_READY) {
             while (isActive) {
@@ -1029,7 +1080,14 @@ fun BottomSheetPlayer(
                             }
                             lastKeyboardTapTime = now
                             val skipAmount = 5000L * keyboardSkipMultiplier
-                            playerConnection.player.seekTo((playerConnection.player.currentPosition - skipAmount).coerceAtLeast(0))
+                            val remote = activeRemoteDevice
+                            if (remote != null && deviceRemote != null) {
+                                val nextPosition = (position - skipAmount).coerceAtLeast(0L)
+                                position = nextPosition
+                                deviceRemote.launchSeekTo(remote.deviceId, nextPosition)
+                            } else {
+                                playerConnection.player.seekTo((playerConnection.player.currentPosition - skipAmount).coerceAtLeast(0))
+                            }
                             true
                         }
 
@@ -1042,34 +1100,48 @@ fun BottomSheetPlayer(
                             }
                             lastKeyboardTapTime = now
                             val skipAmount = 5000L * keyboardSkipMultiplier
-                            playerConnection.player.seekTo(
-                                (playerConnection.player.currentPosition + skipAmount).coerceAtMost(playerConnection.player.duration),
-                            )
+                            val remote = activeRemoteDevice
+                            if (remote != null && deviceRemote != null) {
+                                val maxDuration = duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                val nextPosition = (position + skipAmount).coerceAtMost(maxDuration)
+                                position = nextPosition
+                                deviceRemote.launchSeekTo(remote.deviceId, nextPosition)
+                            } else {
+                                playerConnection.player.seekTo(
+                                    (playerConnection.player.currentPosition + skipAmount).coerceAtMost(playerConnection.player.duration),
+                                )
+                            }
                             true
                         }
 
                         Key.DirectionUp -> {
-                            deviceMusicVolumeController.setVolumeFraction(
-                                (deviceMusicVolumeController.volumeFraction + 0.05f).coerceAtMost(1f),
-                            )
+                            onPlayerVolumeChange((effectivePlayerVolume + 0.05f).coerceAtMost(1f))
                             true
                         }
 
                         Key.DirectionDown -> {
-                            deviceMusicVolumeController.setVolumeFraction(
-                                (deviceMusicVolumeController.volumeFraction - 0.05f).coerceAtLeast(0f),
-                            )
+                            onPlayerVolumeChange((effectivePlayerVolume - 0.05f).coerceAtLeast(0f))
                             true
                         }
 
                         Key.Spacebar -> {
-                            playerConnection.player.togglePlayPause()
+                            val remote = activeRemoteDevice
+                            if (remote != null && deviceRemote != null) {
+                                deviceRemote.launchTogglePlayPause(remote)
+                            } else {
+                                playerConnection.player.togglePlayPause()
+                            }
                             true
                         }
 
                         Key.N -> {
                             if (keyEvent.isShiftPressed) {
-                                playerConnection.seekToNext()
+                                val remote = activeRemoteDevice
+                                if (remote != null && deviceRemote != null) {
+                                    deviceRemote.launchSkipNext(remote.deviceId)
+                                } else {
+                                    playerConnection.seekToNext()
+                                }
                                 true
                             } else {
                                 false
@@ -1078,7 +1150,12 @@ fun BottomSheetPlayer(
 
                         Key.P -> {
                             if (keyEvent.isShiftPressed) {
-                                playerConnection.seekToPrevious()
+                                val remote = activeRemoteDevice
+                                if (remote != null && deviceRemote != null) {
+                                    deviceRemote.launchSkipPrevious(remote.deviceId)
+                                } else {
+                                    playerConnection.seekToPrevious()
+                                }
                                 true
                             } else {
                                 false
@@ -1176,7 +1253,11 @@ fun BottomSheetPlayer(
                 }
             },
         onDismiss = {
-            playerConnection.service.stopAndClearPlayback(clearPersistentState = true)
+            if (isRemoteControlActive) {
+                deviceRemote?.selectLocalDevice()
+            } else {
+                playerConnection.service.stopAndClearPlayback(clearPersistentState = true)
+            }
         },
         backHandlerEnabled = !aodModeEnabled,
         collapsedContent = {
@@ -1194,14 +1275,18 @@ fun BottomSheetPlayer(
         }
         val onSliderValueChangeFinished: () -> Unit = {
             sliderPosition?.let {
-                val isTransitioning = playerConnection.player.currentMediaItem?.mediaId != mediaMetadata?.id
-                if (isTransitioning) {
-                    // During crossfade, we want to seek in the NEXT song (the one UI is showing)
-                    // The easiest way is to skip to it and then seek
-                    playerConnection.player.seekToNext()
-                    playerConnection.player.seekTo(it)
+                if (activeRemoteDevice != null && deviceRemote != null) {
+                    deviceRemote.launchSeekTo(activeRemoteDevice.deviceId, it)
                 } else {
-                    playerConnection.player.seekTo(it)
+                    val isTransitioning = playerConnection.player.currentMediaItem?.mediaId != mediaMetadata?.id
+                    if (isTransitioning) {
+                        // During crossfade, we want to seek in the NEXT song (the one UI is showing)
+                        // The easiest way is to skip to it and then seek
+                        playerConnection.player.seekToNext()
+                        playerConnection.player.seekTo(it)
+                    } else {
+                        playerConnection.player.seekTo(it)
+                    }
                 }
                 position = it
             }
@@ -1347,8 +1432,20 @@ fun BottomSheetPlayer(
                                         canSkipNext = canSkipNext,
                                         onSeekToPositionMs = updatedOnSliderValueChange,
                                         onSeekFinished = updatedOnSliderValueChangeFinished,
-                                        onSkipPrevious = playerConnection::seekToPrevious,
-                                        onSkipNext = playerConnection::seekToNext,
+                                        onSkipPrevious = {
+                                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                                deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+                                            } else {
+                                                playerConnection.seekToPrevious()
+                                            }
+                                        },
+                                        onSkipNext = {
+                                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                                deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+                                            } else {
+                                                playerConnection.seekToNext()
+                                            }
+                                        },
                                     ).windowInsetsPadding(
                                         WindowInsets.systemBars.only(
                                             WindowInsetsSides.Horizontal + WindowInsetsSides.Top + WindowInsetsSides.Bottom,
@@ -1431,7 +1528,7 @@ fun BottomSheetPlayer(
                                 sliderPosition = sliderPosition,
                                 position = position,
                                 duration = duration,
-                                volume = deviceMusicVolumeController.volumeFraction,
+                                volume = effectivePlayerVolume,
                                 showVolumeBar = showPlayerVolumeBar,
                                 playerConnection = playerConnection,
                                 navController = navController,
@@ -1642,8 +1739,20 @@ fun BottomSheetPlayer(
                                         canSkipNext = canSkipNext,
                                         onSeekToPositionMs = updatedOnSliderValueChange,
                                         onSeekFinished = updatedOnSliderValueChangeFinished,
-                                        onSkipPrevious = playerConnection::seekToPrevious,
-                                        onSkipNext = playerConnection::seekToNext,
+                                        onSkipPrevious = {
+                                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                                deviceRemote.launchSkipPrevious(activeRemoteDevice.deviceId)
+                                            } else {
+                                                playerConnection.seekToPrevious()
+                                            }
+                                        },
+                                        onSkipNext = {
+                                            if (activeRemoteDevice != null && deviceRemote != null) {
+                                                deviceRemote.launchSkipNext(activeRemoteDevice.deviceId)
+                                            } else {
+                                                playerConnection.seekToNext()
+                                            }
+                                        },
                                     ).windowInsetsPadding(
                                         WindowInsets.systemBars.only(
                                             WindowInsetsSides.Horizontal + WindowInsetsSides.Top + WindowInsetsSides.Bottom,
@@ -1728,7 +1837,7 @@ fun BottomSheetPlayer(
                                 sliderPosition = sliderPosition,
                                 position = position,
                                 duration = duration,
-                                volume = deviceMusicVolumeController.volumeFraction,
+                                volume = effectivePlayerVolume,
                                 showVolumeBar = showPlayerVolumeBar,
                                 playerConnection = playerConnection,
                                 navController = navController,
@@ -1960,7 +2069,13 @@ fun BottomSheetPlayer(
                 canSkipPrevious = canSkipPrevious,
                 canSkipNext = canSkipNext,
                 thumbnailCornerRadius = thumbnailCornerRadius,
-                onPlayPause = { playerConnection.player.togglePlayPause() },
+                onPlayPause = {
+                    if (activeRemoteDevice != null && deviceRemote != null) {
+                        deviceRemote.launchTogglePlayPause(activeRemoteDevice)
+                    } else {
+                        playerConnection.player.togglePlayPause()
+                    }
+                },
                 onSkipPrevious = playerConnection::seekToPrevious,
                 onSkipNext = playerConnection::seekToNext,
                 onSeek = { sliderPosition = it },

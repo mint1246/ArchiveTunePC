@@ -184,7 +184,7 @@ fun PlayerMenu(
     val castPlayerMenuAction = rememberCastPlayerMenuAction()
     val openDevicesSheet = moe.rukamori.archivetune.ui.screens.social.LocalOpenDevicesSheet.current
     val deviceRemoteController = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
-    val activeRemoteDeviceId = deviceRemoteController?.selectedDeviceId?.collectAsState()?.value
+    val activeRemoteDevice = deviceRemoteController?.activeRemoteDevice?.collectAsState()?.value
 
     // Split artists by configured separators
     data class SplitArtist(
@@ -445,7 +445,7 @@ fun PlayerMenu(
                         buildList {
                             castPlayerMenuAction?.let(::add)
                             openDevicesSheet?.let { openDevices ->
-                                val remoteActive = activeRemoteDeviceId != null
+                                val remoteActive = activeRemoteDevice != null
                                 add(
                                     NewAction(
                                         icon = {

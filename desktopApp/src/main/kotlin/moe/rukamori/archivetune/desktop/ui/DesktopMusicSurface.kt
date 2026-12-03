@@ -2375,6 +2375,58 @@ private fun DesktopPlayTogetherDialog(
 }
 
 @Composable
+private fun rememberEffectiveDesktopSnapshot(
+    localSnapshot: PlaybackSnapshot,
+    activeRemote: moe.rukamori.archivetune.desktop.social.SocialDevice?,
+): PlaybackSnapshot {
+    if (activeRemote == null) return localSnapshot
+    val playback = activeRemote.playback
+    var nowMs by remember(activeRemote.deviceId, activeRemote.receivedAtLocalMs) {
+        androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(activeRemote.deviceId, playback.isPlaying, activeRemote.receivedAtLocalMs) {
+        nowMs = System.currentTimeMillis()
+        while (playback.isPlaying) {
+            delay(250L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val livePos = playback.estimatedPositionMs(activeRemote.receivedAtLocalMs, nowMs)
+    val remoteItem = if (!playback.songId.isNullOrBlank() || !playback.title.isNullOrBlank()) {
+        PlaybackItem(
+            PlaybackMetadata(
+                id = playback.songId ?: "remote:${activeRemote.deviceId}",
+                title = playback.title ?: "Connected to ${activeRemote.name}",
+                artists = playback.artist?.takeIf(String::isNotBlank)?.let { listOf(PlaybackArtist(name = it)) }.orEmpty(),
+                artworkUri = playback.artworkUrl,
+                durationHintMs = playback.durationMs.takeIf { it > 0L },
+            ),
+        )
+    } else {
+        null
+    }
+    val repeat = when (playback.repeatMode) {
+        moe.rukamori.archivetune.desktop.social.SocialDeviceRepeatMode.ALL -> RepeatMode.ALL
+        moe.rukamori.archivetune.desktop.social.SocialDeviceRepeatMode.ONE -> RepeatMode.ONE
+        else -> RepeatMode.OFF
+    }
+    return PlaybackSnapshot(
+        status = PlaybackStatus.READY,
+        playWhenReady = playback.isPlaying,
+        queue = listOfNotNull(remoteItem),
+        currentIndex = if (remoteItem != null) 0 else -1,
+        positionMs = livePos,
+        bufferedPositionMs = livePos,
+        durationMs = playback.durationMs.coerceAtLeast(0L),
+        volume = playback.volume ?: localSnapshot.volume,
+        repeatMode = repeat,
+        shuffleEnabled = playback.shuffleEnabled ?: false,
+        hasNextItem = playback.canSkipNext,
+        hasPreviousItem = playback.canSkipPrevious,
+    )
+}
+
+@Composable
 private fun DesktopPlayerTransportButtons(
     services: DesktopMusicServices,
     playTogether: PlayTogetherManager,
@@ -2384,17 +2436,19 @@ private fun DesktopPlayerTransportButtons(
     lyricsActive: Boolean,
     onShowStems: () -> Unit,
     onShowPartyDialog: () -> Unit,
+    activeRemote: moe.rukamori.archivetune.desktop.social.SocialDevice? = null,
+    deviceRemote: moe.rukamori.archivetune.desktop.platform.DesktopDeviceRemoteController? = null,
     onShowDevices: (() -> Unit)? = null,
     otherDevicesOnline: Int = 0,
-    remoteControlActive: Boolean = false,
     onShowQueue: () -> Unit,
     queueVisible: Boolean,
     scope: CoroutineScope,
 ) {
     val item = snapshot.currentItem
-    val guestInParty = partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
+    val remoteActive = activeRemote != null && deviceRemote != null
+    val guestInParty = !remoteActive && partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
     DesktopTooltip(if (lyricsActive) "Close lyrics" else "Lyrics") {
-        TextButton(onClick = onLyricsClick, enabled = item != null || lyricsActive) {
+        TextButton(onClick = onLyricsClick, enabled = (!remoteActive && item != null) || lyricsActive) {
             Text(
                 "Lyrics",
                 color = if (lyricsActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2402,14 +2456,36 @@ private fun DesktopPlayerTransportButtons(
         }
     }
     DesktopTooltip("Stem player") {
-        IconButton(onClick = onShowStems, enabled = item != null) {
+        IconButton(onClick = onShowStems, enabled = !remoteActive && item != null) {
             Icon(Icons.Rounded.GraphicEq, "Stem player")
         }
     }
-    IconButton({ scope.launch { playTogether.skipPrevious() } }, enabled = snapshot.canSkipPrevious && (!guestInParty || partyState.canChangeSong)) {
+    IconButton(
+        onClick = {
+            scope.launch {
+                if (remoteActive) {
+                    deviceRemote.skipPrevious(activeRemote.deviceId)
+                } else {
+                    playTogether.skipPrevious()
+                }
+            }
+        },
+        enabled = snapshot.canSkipPrevious && (remoteActive || !guestInParty || partyState.canChangeSong),
+    ) {
         Icon(Icons.Rounded.SkipPrevious, "Previous")
     }
-    FilledIconButton({ scope.launch { playTogether.togglePlayback() } }, enabled = item != null && (!guestInParty || partyState.canControlPlayback)) {
+    FilledIconButton(
+        onClick = {
+            scope.launch {
+                if (remoteActive) {
+                    deviceRemote.togglePlayPause(activeRemote)
+                } else {
+                    playTogether.togglePlayback()
+                }
+            }
+        },
+        enabled = (remoteActive || item != null) && (remoteActive || !guestInParty || partyState.canControlPlayback),
+    ) {
         AnimatedContent(
             targetState = snapshot.isPlaying,
             transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
@@ -2418,11 +2494,33 @@ private fun DesktopPlayerTransportButtons(
             Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play")
         }
     }
-    IconButton({ scope.launch { playTogether.skipNext() } }, enabled = snapshot.canSkipNext && (!guestInParty || partyState.canChangeSong)) {
+    IconButton(
+        onClick = {
+            scope.launch {
+                if (remoteActive) {
+                    deviceRemote.skipNext(activeRemote.deviceId)
+                } else {
+                    playTogether.skipNext()
+                }
+            }
+        },
+        enabled = snapshot.canSkipNext && (remoteActive || !guestInParty || partyState.canChangeSong),
+    ) {
         Icon(Icons.Rounded.SkipNext, "Next")
     }
     DesktopTooltip(if (snapshot.shuffleEnabled) "Shuffle on" else "Shuffle off") {
-        IconButton({ scope.launch { services.playback.setShuffleEnabled(!snapshot.shuffleEnabled) } }, enabled = partyState.mode == PartyMode.NONE && item != null) {
+        IconButton(
+            onClick = {
+                scope.launch {
+                    if (remoteActive) {
+                        deviceRemote.setShuffle(activeRemote.deviceId, !snapshot.shuffleEnabled)
+                    } else {
+                        services.playback.setShuffleEnabled(!snapshot.shuffleEnabled)
+                    }
+                }
+            },
+            enabled = remoteActive || (partyState.mode == PartyMode.NONE && item != null),
+        ) {
             Icon(
                 Icons.Rounded.Shuffle,
                 if (snapshot.shuffleEnabled) "Shuffle on" else "Shuffle off",
@@ -2432,18 +2530,22 @@ private fun DesktopPlayerTransportButtons(
     }
     DesktopTooltip(when (snapshot.repeatMode) { RepeatMode.OFF -> "Repeat off"; RepeatMode.ALL -> "Repeat all"; RepeatMode.ONE -> "Repeat one" }) {
         IconButton(
-            {
+            onClick = {
                 scope.launch {
-                    services.playback.setRepeatMode(
-                        when (snapshot.repeatMode) {
-                            RepeatMode.OFF -> RepeatMode.ALL
-                            RepeatMode.ALL -> RepeatMode.ONE
-                            RepeatMode.ONE -> RepeatMode.OFF
-                        },
-                    )
+                    if (remoteActive) {
+                        deviceRemote.cycleRepeat(activeRemote)
+                    } else {
+                        services.playback.setRepeatMode(
+                            when (snapshot.repeatMode) {
+                                RepeatMode.OFF -> RepeatMode.ALL
+                                RepeatMode.ALL -> RepeatMode.ONE
+                                RepeatMode.ONE -> RepeatMode.OFF
+                            },
+                        )
+                    }
                 }
             },
-            enabled = !guestInParty && item != null,
+            enabled = remoteActive || (!guestInParty && item != null),
         ) {
             Icon(
                 if (snapshot.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
@@ -2462,26 +2564,26 @@ private fun DesktopPlayerTransportButtons(
         }
     }
     onShowDevices?.let { openDevices ->
-        DesktopTooltip(if (remoteControlActive) "Controlling remote device" else "Devices") {
+        DesktopTooltip(if (remoteActive) "Controlling ${activeRemote.name}" else "Devices") {
             IconButton(onClick = openDevices) {
                 BadgedBox(
                     badge = {
-                        if (otherDevicesOnline > 0 && !remoteControlActive) {
+                        if (otherDevicesOnline > 0 && !remoteActive) {
                             Badge()
                         }
                     },
                 ) {
                     Icon(
-                        Icons.Rounded.Devices,
+                        if (remoteActive) activeRemote.platform.icon() else Icons.Rounded.Devices,
                         "Devices",
-                        tint = if (remoteControlActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (remoteActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         }
     }
     DesktopTooltip("Queue") {
-        IconButton(onClick = onShowQueue, enabled = item != null || queueVisible) {
+        IconButton(onClick = onShowQueue, enabled = (!remoteActive && item != null) || queueVisible) {
             Icon(
                 Icons.Rounded.QueueMusic,
                 "Queue",
@@ -2490,7 +2592,30 @@ private fun DesktopPlayerTransportButtons(
         }
     }
     Icon(Icons.Rounded.VolumeUp, null)
-    Slider(snapshot.volume, { scope.launch { services.playback.setVolume(it) } }, Modifier.width(90.dp))
+    var draggingRemoteVolume by remember(activeRemote?.deviceId) { mutableStateOf(false) }
+    var remoteVolumeDraft by remember(activeRemote?.deviceId, snapshot.volume) {
+        androidx.compose.runtime.mutableFloatStateOf(snapshot.volume)
+    }
+    val shownVolume = if (remoteActive && draggingRemoteVolume) remoteVolumeDraft else snapshot.volume
+    Slider(
+        value = shownVolume,
+        onValueChange = { value ->
+            if (remoteActive) {
+                draggingRemoteVolume = true
+                remoteVolumeDraft = value
+            } else {
+                scope.launch { services.playback.setVolume(value) }
+            }
+        },
+        onValueChangeFinished = {
+            if (remoteActive) {
+                val target = remoteVolumeDraft
+                draggingRemoteVolume = false
+                scope.launch { deviceRemote.setVolume(activeRemote.deviceId, target) }
+            }
+        },
+        modifier = Modifier.width(90.dp),
+    )
 }
 
 @Composable internal fun DesktopMiniPlayer(
@@ -2507,18 +2632,17 @@ private fun DesktopPlayerTransportButtons(
     queueVisible: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val snapshot by services.playback.state.collectAsState()
+    val localSnapshot by services.playback.state.collectAsState()
     val partyState by playTogether.state.collectAsState()
     val socialState = social?.state?.collectAsState()?.value
-    val selectedRemoteId = deviceRemote?.selectedDeviceId?.collectAsState()?.value
+    val activeRemote = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
     val otherDevices = remember(socialState?.devices, socialState?.ownDeviceId) {
         socialState?.devices.orEmpty().filter { it.deviceId != socialState?.ownDeviceId }
     }
-    val selectedRemoteDevice = remember(otherDevices, selectedRemoteId) {
-        otherDevices.firstOrNull { it.deviceId == selectedRemoteId }
-    }
+    val snapshot = rememberEffectiveDesktopSnapshot(localSnapshot, activeRemote)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val item = snapshot.currentItem
+    val remoteActive = activeRemote != null && deviceRemote != null
     var showPartyDialog by remember { mutableStateOf(false) }
 
     if (showPartyDialog) {
@@ -2548,20 +2672,34 @@ private fun DesktopPlayerTransportButtons(
         shape = MaterialTheme.shapes.large,
         border = dynamicGlassBorder(alpha = 0.14f),
     ) { Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-        val guestInParty = partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
-        if (selectedRemoteDevice != null && deviceRemote != null && onShowDevices != null) {
-            DesktopActiveRemoteControlBar(
-                device = selectedRemoteDevice,
-                remote = deviceRemote,
-                onOpenDevices = onShowDevices,
-            )
-        }
+        val guestInParty = !remoteActive && partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
         Row(verticalAlignment = Alignment.CenterVertically) {
             BeatSyncedArtwork(item?.metadata?.artworkUri, Modifier.size(46.dp), beatSync)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                NowPlayingTitle(item, { albumId -> browse.openAlbum(albumId, scope) })
-                NowPlayingSubtitle(snapshot, item, onAlbumClick = { albumId -> browse.openAlbum(albumId, scope) }, onArtistClick = { artistId -> browse.openArtist(artistId, scope) })
+                NowPlayingTitle(item, { albumId -> if (!remoteActive) browse.openAlbum(albumId, scope) })
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    NowPlayingSubtitle(
+                        snapshot = snapshot,
+                        item = item,
+                        onAlbumClick = { albumId -> if (!remoteActive) browse.openAlbum(albumId, scope) },
+                        onArtistClick = { artistId -> if (!remoteActive) browse.openArtist(artistId, scope) },
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (remoteActive && onShowDevices != null) {
+                        Text(
+                            text = "• ${activeRemote.name}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable(onClick = onShowDevices),
+                        )
+                    }
+                }
             }
             DesktopPlayerTransportButtons(
                 services = services,
@@ -2572,15 +2710,48 @@ private fun DesktopPlayerTransportButtons(
                 lyricsActive = false,
                 onShowStems = onShowStems,
                 onShowPartyDialog = { showPartyDialog = true },
+                activeRemote = activeRemote,
+                deviceRemote = deviceRemote,
                 onShowDevices = onShowDevices,
                 otherDevicesOnline = otherDevices.size,
-                remoteControlActive = selectedRemoteDevice != null,
                 onShowQueue = onShowQueue,
                 queueVisible = queueVisible,
                 scope = scope,
             )
         }
-        if (item != null) Slider(if (snapshot.durationMs > 0) snapshot.positionMs.toFloat() / snapshot.durationMs else 0f, { scope.launch { playTogether.seekTo((it * snapshot.durationMs).roundToLong()) } }, Modifier.fillMaxWidth(), enabled = !guestInParty || partyState.canSeek)
+        if (item != null) {
+            var draggingSeek by remember(activeRemote?.deviceId, item.metadata.id) { mutableStateOf(false) }
+            var seekDraft by remember(activeRemote?.deviceId, item.metadata.id) {
+                androidx.compose.runtime.mutableFloatStateOf(0f)
+            }
+            val progressFraction = if (draggingSeek && remoteActive) {
+                seekDraft
+            } else if (snapshot.durationMs > 0) {
+                (snapshot.positionMs.toFloat() / snapshot.durationMs).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            Slider(
+                value = progressFraction,
+                onValueChange = { fraction ->
+                    if (remoteActive) {
+                        draggingSeek = true
+                        seekDraft = fraction
+                    } else {
+                        scope.launch { playTogether.seekTo((fraction * snapshot.durationMs).roundToLong()) }
+                    }
+                },
+                onValueChangeFinished = {
+                    if (remoteActive) {
+                        val targetMs = (seekDraft * snapshot.durationMs).roundToLong()
+                        draggingSeek = false
+                        scope.launch { deviceRemote.seekTo(activeRemote.deviceId, targetMs) }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = remoteActive || !guestInParty || partyState.canSeek,
+            )
+        }
     } }
 }
 
@@ -2602,16 +2773,17 @@ internal fun DesktopLyricsView(
     modifier: Modifier = Modifier,
     useShellDynamicBackdrop: Boolean = false,
 ) {
-    val snapshot by services.playback.state.collectAsState()
+    val localSnapshot by services.playback.state.collectAsState()
     val canvasState by services.canvas.state.collectAsState()
     val partyState by playTogether.state.collectAsState()
     val socialState = social?.state?.collectAsState()?.value
-    val selectedRemoteId = deviceRemote?.selectedDeviceId?.collectAsState()?.value
+    val activeRemote = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
     val otherDevicesCount = remember(socialState?.devices, socialState?.ownDeviceId) {
         socialState?.devices.orEmpty().count { it.deviceId != socialState?.ownDeviceId }
     }
-    val remoteControlActive = selectedRemoteId != null && socialState?.devices.orEmpty().any { it.deviceId == selectedRemoteId }
-    val guestInParty = partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
+    val snapshot = rememberEffectiveDesktopSnapshot(localSnapshot, activeRemote)
+    val remoteActive = activeRemote != null && deviceRemote != null
+    val guestInParty = !remoteActive && partyState.mode == PartyMode.GUEST && partyState.phase == PartyPhase.CONNECTED
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val item = snapshot.currentItem
     var showPartyDialog by remember { mutableStateOf(false) }
@@ -2633,11 +2805,11 @@ internal fun DesktopLyricsView(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val canvasVideo = canvasState.videoUri.takeIf { canvasState.mediaId == item?.metadata?.id }
+                    val canvasVideo = if (remoteActive) null else canvasState.videoUri.takeIf { canvasState.mediaId == item?.metadata?.id }
                     DesktopCanvasSurface(
                         mediaId = item?.metadata?.id,
                         videoUri = canvasVideo,
-                        artworkUri = canvasState.artwork?.static ?: item?.metadata?.artworkUri,
+                        artworkUri = if (remoteActive) item?.metadata?.artworkUri else (canvasState.artwork?.static ?: item?.metadata?.artworkUri),
                         isPlaying = snapshot.isPlaying,
                         modifier = Modifier.size(64.dp).graphicsLayer {
                             val scale = 1f + 0.030f * beatSync.visualPulse
@@ -2647,12 +2819,12 @@ internal fun DesktopLyricsView(
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
-                        NowPlayingTitle(item, { albumId -> browse.openAlbum(albumId, scope, onOpened = onBrowseOpened) }, Modifier.fillMaxWidth())
+                        NowPlayingTitle(item, { albumId -> if (!remoteActive) browse.openAlbum(albumId, scope, onOpened = onBrowseOpened) }, Modifier.fillMaxWidth())
                         NowPlayingSubtitle(
                             snapshot,
                             item,
-                            onAlbumClick = { albumId -> browse.openAlbum(albumId, scope, onOpened = onBrowseOpened) },
-                            onArtistClick = { artistId -> browse.openArtist(artistId, scope, onOpened = onBrowseOpened) },
+                            onAlbumClick = { albumId -> if (!remoteActive) browse.openAlbum(albumId, scope, onOpened = onBrowseOpened) },
+                            onArtistClick = { artistId -> if (!remoteActive) browse.openArtist(artistId, scope, onOpened = onBrowseOpened) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -2665,9 +2837,10 @@ internal fun DesktopLyricsView(
                         lyricsActive = true,
                         onShowStems = onShowStems,
                         onShowPartyDialog = { showPartyDialog = true },
+                        activeRemote = activeRemote,
+                        deviceRemote = deviceRemote,
                         onShowDevices = onShowDevices,
                         otherDevicesOnline = otherDevicesCount,
-                        remoteControlActive = remoteControlActive,
                         onShowQueue = onShowQueue,
                         queueVisible = queueVisible,
                         scope = scope,
@@ -2676,9 +2849,18 @@ internal fun DesktopLyricsView(
                 if (item != null) {
                     Slider(
                         value = if (snapshot.durationMs > 0) (snapshot.positionMs.toFloat() / snapshot.durationMs).coerceIn(0f, 1f) else 0f,
-                        onValueChange = { scope.launch { playTogether.seekTo((it * snapshot.durationMs).roundToLong()) } },
+                        onValueChange = {
+                            val targetMs = (it * snapshot.durationMs).roundToLong()
+                            scope.launch {
+                                if (remoteActive) {
+                                    deviceRemote.seekTo(activeRemote.deviceId, targetMs)
+                                } else {
+                                    playTogether.seekTo(targetMs)
+                                }
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
-                        enabled = !guestInParty || partyState.canSeek,
+                        enabled = remoteActive || !guestInParty || partyState.canSeek,
                     )
                 }
                 DesktopLyricsPane(

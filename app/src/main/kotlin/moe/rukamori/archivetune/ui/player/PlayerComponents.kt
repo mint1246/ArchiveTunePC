@@ -157,6 +157,7 @@ import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.extensions.toggleRepeatMode
 import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.playback.PlayerConnection
+import moe.rukamori.archivetune.social.toAndroidPlayerRepeatMode
 import moe.rukamori.archivetune.ui.component.BottomSheetPageState
 import moe.rukamori.archivetune.ui.component.BottomSheetState
 import moe.rukamori.archivetune.ui.component.MenuState
@@ -946,7 +947,9 @@ fun PlayerPlaybackControls(
     currentSongLiked: Boolean,
 ) {
     val haptic = LocalHapticFeedback.current
-    val shuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+    val transport = rememberActivePlayerTransport(playerConnection)
+    val localShuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+    val shuffleModeEnabled = transport.shuffleEnabled(localShuffleModeEnabled)
     val view = LocalView.current
     val (enableHapticFeedback) = rememberPreference(EnableHapticFeedbackKey, true)
 
@@ -979,7 +982,7 @@ fun PlayerPlaybackControls(
                     FilledTonalIconButton(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            playerConnection.seekToPrevious()
+                            transport.skipPrevious()
                         },
                         enabled = canSkipPrevious,
                         colors =
@@ -1004,12 +1007,7 @@ fun PlayerPlaybackControls(
                     FilledIconButton(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (playbackState == STATE_ENDED) {
-                                playerConnection.player.seekTo(0, 0)
-                                playerConnection.player.playWhenReady = true
-                            } else {
-                                playerConnection.player.togglePlayPause()
-                            }
+                            transport.togglePlayPause(playbackState)
                         },
                         colors =
                             IconButtonDefaults.filledIconButtonColors(
@@ -1047,7 +1045,7 @@ fun PlayerPlaybackControls(
                     FilledTonalIconButton(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            playerConnection.seekToNext()
+                            transport.skipNext()
                         },
                         enabled = canSkipNext,
                         colors =
@@ -1090,7 +1088,7 @@ fun PlayerPlaybackControls(
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+                                    transport.toggleShuffle(shuffleModeEnabled)
                                 },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1113,7 +1111,7 @@ fun PlayerPlaybackControls(
                                 .background(textBackgroundColor.copy(alpha = 0.08f))
                                 .clickable(enabled = canSkipPrevious) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    playerConnection.seekToPrevious()
+                                    transport.skipPrevious()
                                 },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1133,12 +1131,7 @@ fun PlayerPlaybackControls(
                                 .background(textBackgroundColor)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    if (playbackState == STATE_ENDED) {
-                                        playerConnection.player.seekTo(0, 0)
-                                        playerConnection.player.playWhenReady = true
-                                    } else {
-                                        playerConnection.player.togglePlayPause()
-                                    }
+                                    transport.togglePlayPause(playbackState)
                                 },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1172,7 +1165,7 @@ fun PlayerPlaybackControls(
                                 .background(textBackgroundColor.copy(alpha = 0.08f))
                                 .clickable(enabled = canSkipNext) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    playerConnection.seekToNext()
+                                    transport.skipNext()
                                 },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1196,7 +1189,7 @@ fun PlayerPlaybackControls(
                                             android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                         )
                                     }
-                                    playerConnection.player.toggleRepeatMode()
+                                    transport.toggleRepeat()
                                 },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1265,7 +1258,7 @@ fun PlayerPlaybackControls(
                                         android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                     )
                                 }
-                                playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+                                transport.toggleShuffle(shuffleModeEnabled)
                             },
                             shape = RoundedCornerShape(smallRadius),
                             color =
@@ -1295,7 +1288,7 @@ fun PlayerPlaybackControls(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                playerConnection.seekToPrevious()
+                                transport.skipPrevious()
                             },
                             enabled = canSkipPrevious,
                             shape = RoundedCornerShape(largeRadius),
@@ -1322,12 +1315,7 @@ fun PlayerPlaybackControls(
                     Surface(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (playbackState == STATE_ENDED) {
-                                playerConnection.player.seekTo(0, 0)
-                                playerConnection.player.playWhenReady = true
-                            } else {
-                                playerConnection.player.togglePlayPause()
-                            }
+                            transport.togglePlayPause(playbackState)
                         },
                         shape = RoundedCornerShape(cinematicPlayPauseCorner),
                         color = textButtonColor,
@@ -1370,7 +1358,7 @@ fun PlayerPlaybackControls(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                playerConnection.seekToNext()
+                                transport.skipNext()
                             },
                             enabled = canSkipNext,
                             shape = RoundedCornerShape(largeRadius),
@@ -1403,7 +1391,7 @@ fun PlayerPlaybackControls(
                                         android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                     )
                                 }
-                                playerConnection.player.toggleRepeatMode()
+                                transport.toggleRepeat()
                             },
                             shape = RoundedCornerShape(smallRadius),
                             color =
@@ -1468,7 +1456,7 @@ fun PlayerPlaybackControls(
                                     android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                 )
                             }
-                            playerConnection.player.toggleRepeatMode()
+                            transport.toggleRepeat()
                         },
                     )
                 }
@@ -1484,7 +1472,7 @@ fun PlayerPlaybackControls(
                                 .align(Alignment.Center),
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            playerConnection.seekToPrevious()
+                            transport.skipPrevious()
                         },
                     )
                 }
@@ -1499,12 +1487,7 @@ fun PlayerPlaybackControls(
                             .background(textButtonColor)
                             .clickable {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (playbackState == STATE_ENDED) {
-                                    playerConnection.player.seekTo(0, 0)
-                                    playerConnection.player.playWhenReady = true
-                                } else {
-                                    playerConnection.player.togglePlayPause()
-                                }
+                                transport.togglePlayPause(playbackState)
                             },
                 ) {
                     if (isLoading) {
@@ -1552,7 +1535,7 @@ fun PlayerPlaybackControls(
                                 .align(Alignment.Center),
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            playerConnection.seekToNext()
+                            transport.skipNext()
                         },
                     )
                 }
@@ -1596,7 +1579,7 @@ fun PlayerPlaybackControls(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                playerConnection.seekToPrevious()
+                                transport.skipPrevious()
                             },
                             enabled = canSkipPrevious,
                             shape =
@@ -1633,12 +1616,7 @@ fun PlayerPlaybackControls(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (playbackState == STATE_ENDED) {
-                                    playerConnection.player.seekTo(0, 0)
-                                    playerConnection.player.playWhenReady = true
-                                } else {
-                                    playerConnection.player.togglePlayPause()
-                                }
+                                transport.togglePlayPause(playbackState)
                             },
                             shape = RoundedCornerShape(28.dp),
                             color = textButtonColor,
@@ -1678,7 +1656,7 @@ fun PlayerPlaybackControls(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                playerConnection.seekToNext()
+                                transport.skipNext()
                             },
                             enabled = canSkipNext,
                             shape =
@@ -1727,7 +1705,7 @@ fun PlayerPlaybackControls(
                                     android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                 )
                             }
-                            playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+                            transport.toggleShuffle(shuffleModeEnabled)
                         },
                         shape = RoundedCornerShape(50),
                         color =
@@ -1766,7 +1744,7 @@ fun PlayerPlaybackControls(
                                     android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING,
                                 )
                             }
-                            playerConnection.player.toggleRepeatMode()
+                            transport.toggleRepeat()
                         },
                         shape = RoundedCornerShape(50),
                         color =
@@ -2019,28 +1997,22 @@ fun V8PlayerControlsContent(
     val titleActions = rememberPlayerTitleActions(mediaMetadata, navController, state)
     val onTitleClick = titleActions.onTitleClick
     val onArtistClick = titleActions.onArtistClick
+    val transport = rememberActivePlayerTransport(playerConnection)
     val onPlayPauseClick =
-        remember(playbackState, playerConnection) {
-            {
-                if (playbackState == STATE_ENDED) {
-                    playerConnection.player.seekTo(0, 0)
-                    playerConnection.player.playWhenReady = true
-                } else {
-                    playerConnection.player.togglePlayPause()
-                }
-            }
+        remember(playbackState, transport) {
+            { transport.togglePlayPause(playbackState) }
         }
     val onToggleLike =
         remember(playerConnection) {
             { playerConnection.toggleLike() }
         }
     val onPreviousClick =
-        remember(playerConnection) {
-            { playerConnection.seekToPrevious() }
+        remember(transport) {
+            { transport.skipPrevious() }
         }
     val onNextClick =
-        remember(playerConnection) {
-            { playerConnection.seekToNext() }
+        remember(transport) {
+            { transport.skipNext() }
         }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
@@ -2194,6 +2166,7 @@ fun V8PlayerContent(
     val titleActions = rememberPlayerTitleActions(mediaMetadata, navController, state)
     val onTitleClick = titleActions.onTitleClick
     val onArtistClick = titleActions.onArtistClick
+    val transport = rememberActivePlayerTransport(playerConnection)
 
     if (landscape) {
         V8LandscapeContent(
@@ -2222,16 +2195,9 @@ fun V8PlayerContent(
             onToggleLike = playerConnection::toggleLike,
             onTitleClick = onTitleClick,
             onArtistClick = onArtistClick,
-            onPreviousClick = playerConnection::seekToPrevious,
-            onNextClick = playerConnection::seekToNext,
-            onPlayPauseClick = {
-                if (playbackState == STATE_ENDED) {
-                    playerConnection.player.seekTo(0, 0)
-                    playerConnection.player.playWhenReady = true
-                } else {
-                    playerConnection.player.togglePlayPause()
-                }
-            },
+            onPreviousClick = transport::skipPrevious,
+            onNextClick = transport::skipNext,
+            onPlayPauseClick = { transport.togglePlayPause(playbackState) },
             onSliderValueChange = onSliderValueChange,
             onSliderValueChangeFinished = onSliderValueChangeFinished,
             onVolumeChange = onVolumeChange,
@@ -2264,16 +2230,9 @@ fun V8PlayerContent(
             onToggleLike = playerConnection::toggleLike,
             onTitleClick = onTitleClick,
             onArtistClick = onArtistClick,
-            onPreviousClick = playerConnection::seekToPrevious,
-            onNextClick = playerConnection::seekToNext,
-            onPlayPauseClick = {
-                if (playbackState == STATE_ENDED) {
-                    playerConnection.player.seekTo(0, 0)
-                    playerConnection.player.playWhenReady = true
-                } else {
-                    playerConnection.player.togglePlayPause()
-                }
-            },
+            onPreviousClick = transport::skipPrevious,
+            onNextClick = transport::skipNext,
+            onPlayPauseClick = { transport.togglePlayPause(playbackState) },
             onSliderValueChange = onSliderValueChange,
             onSliderValueChangeFinished = onSliderValueChangeFinished,
             onVolumeChange = onVolumeChange,
@@ -3099,33 +3058,23 @@ fun V9PlayerContent(
     val titleActions = rememberPlayerTitleActions(mediaMetadata, navController, state)
     val onTitleClick = titleActions.onTitleClick
     val onArtistClick = titleActions.onArtistClick
-    val onPlayPauseClick = {
-        if (playbackState == STATE_ENDED) {
-            playerConnection.player.seekTo(0, 0)
-            playerConnection.player.playWhenReady = true
-        } else {
-            playerConnection.player.togglePlayPause()
-        }
-    }
+    val transport = rememberActivePlayerTransport(playerConnection)
+    val onPlayPauseClick = { transport.togglePlayPause(playbackState) }
 
-    val shuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
-    val repeatMode by playerConnection.repeatMode.collectAsState()
+    val localShuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+    val localRepeatMode by playerConnection.repeatMode.collectAsState()
+    val shuffleModeEnabled = transport.shuffleEnabled(localShuffleModeEnabled)
+    val repeatMode = transport.repeatMode(localRepeatMode)
     val currentSong by playerConnection.currentSong.collectAsState(initial = null)
     val liked = currentSong?.song?.liked == true
     val onToggleLike = playerConnection::toggleLike
     val menuState = LocalMenuState.current
 
     val onShuffleClick = {
-        playerConnection.player.shuffleModeEnabled = !shuffleModeEnabled
+        transport.toggleShuffle(shuffleModeEnabled)
     }
     val onRepeatClick = {
-        playerConnection.player.repeatMode =
-            when (repeatMode) {
-                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-                Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_OFF
-                else -> Player.REPEAT_MODE_OFF
-            }
+        transport.toggleRepeat()
     }
     val onMenuClick = {
         menuState.show {
@@ -3164,9 +3113,9 @@ fun V9PlayerContent(
             onLyricsClick = onLyricsClick,
             onTitleClick = onTitleClick,
             onArtistClick = onArtistClick,
-            onPreviousClick = playerConnection::seekToPrevious,
+            onPreviousClick = transport::skipPrevious,
             onPlayPauseClick = onPlayPauseClick,
-            onNextClick = playerConnection::seekToNext,
+            onNextClick = transport::skipNext,
             onSliderValueChange = onSliderValueChange,
             onSliderValueChangeFinished = onSliderValueChangeFinished,
             shuffleModeEnabled = shuffleModeEnabled,
@@ -3201,9 +3150,9 @@ fun V9PlayerContent(
             onLyricsClick = onLyricsClick,
             onTitleClick = onTitleClick,
             onArtistClick = onArtistClick,
-            onPreviousClick = playerConnection::seekToPrevious,
+            onPreviousClick = transport::skipPrevious,
             onPlayPauseClick = onPlayPauseClick,
-            onNextClick = playerConnection::seekToNext,
+            onNextClick = transport::skipNext,
             onSliderValueChange = onSliderValueChange,
             onSliderValueChangeFinished = onSliderValueChangeFinished,
             liked = liked,
@@ -4489,17 +4438,13 @@ fun V10PlayerContent(
     val titleActions = rememberPlayerTitleActions(mediaMetadata, navController, state)
     val onTitleClick = titleActions.onTitleClick
     val onArtistClick = titleActions.onArtistClick
-    val onPlayPauseClick = {
-        if (playbackState == STATE_ENDED) {
-            playerConnection.player.seekTo(0, 0)
-            playerConnection.player.playWhenReady = true
-        } else {
-            playerConnection.player.togglePlayPause()
-        }
-    }
+    val transport = rememberActivePlayerTransport(playerConnection)
+    val onPlayPauseClick = { transport.togglePlayPause(playbackState) }
 
-    val shuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
-    val repeatMode by playerConnection.repeatMode.collectAsState()
+    val localShuffleModeEnabled by playerConnection.shuffleModeEnabled.collectAsState()
+    val localRepeatMode by playerConnection.repeatMode.collectAsState()
+    val shuffleModeEnabled = transport.shuffleEnabled(localShuffleModeEnabled)
+    val repeatMode = transport.repeatMode(localRepeatMode)
     val currentSong by playerConnection.currentSong.collectAsState(initial = null)
     val liked = currentSong?.song?.liked == true
     val onToggleLike = playerConnection::toggleLike
@@ -4607,8 +4552,8 @@ fun V10PlayerContent(
                 field = field,
                 canSkipPrevious = canSkipPrevious,
                 canSkipNext = canSkipNext,
-                onSkipPrevious = { playerConnection.player.seekToPrevious() },
-                onSkipNext = { playerConnection.player.seekToNext() }
+                onSkipPrevious = transport::skipPrevious,
+                onSkipNext = transport::skipNext
             )
         }
 
@@ -4732,7 +4677,7 @@ fun V10PlayerContent(
                 EditorialCircleButton(
                     onClick = {
                         haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                        playerConnection.seekToNext()
+                        transport.skipNext()
                     },
                     accent = accent,
                     field = field,
@@ -4753,7 +4698,7 @@ fun V10PlayerContent(
                 EditorialCircleButton(
                     onClick = {
                         haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                        playerConnection.seekToPrevious()
+                        transport.skipPrevious()
                     },
                     accent = accent,
                     field = field,
@@ -5129,4 +5074,78 @@ internal fun formatEditorialTime(durationMs: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return String.format("%d:%02d", minutes, seconds)
+}
+
+internal class ActivePlayerTransport(
+    private val playerConnection: PlayerConnection,
+    private val deviceRemote: moe.rukamori.archivetune.social.AndroidDeviceRemoteController?,
+    private val activeRemote: moe.rukamori.archivetune.social.SocialDevice?,
+) {
+    fun shuffleEnabled(localValue: Boolean): Boolean =
+        activeRemote?.playback?.shuffleEnabled ?: localValue
+
+    fun repeatMode(localValue: Int): Int =
+        activeRemote?.playback?.repeatMode?.toAndroidPlayerRepeatMode() ?: localValue
+
+    fun togglePlayPause(playbackState: Int) {
+        val remote = activeRemote
+        val controller = deviceRemote
+        if (remote != null && controller != null) {
+            controller.launchTogglePlayPause(remote)
+        } else if (playbackState == STATE_ENDED) {
+            playerConnection.player.seekTo(0, 0)
+            playerConnection.player.playWhenReady = true
+        } else {
+            playerConnection.player.togglePlayPause()
+        }
+    }
+
+    fun skipNext() {
+        val remote = activeRemote
+        val controller = deviceRemote
+        if (remote != null && controller != null) {
+            controller.launchSkipNext(remote.deviceId)
+        } else {
+            playerConnection.seekToNext()
+        }
+    }
+
+    fun skipPrevious() {
+        val remote = activeRemote
+        val controller = deviceRemote
+        if (remote != null && controller != null) {
+            controller.launchSkipPrevious(remote.deviceId)
+        } else {
+            playerConnection.seekToPrevious()
+        }
+    }
+
+    fun toggleShuffle(currentShuffle: Boolean) {
+        val remote = activeRemote
+        val controller = deviceRemote
+        if (remote != null && controller != null) {
+            controller.launchSetShuffle(remote.deviceId, !currentShuffle)
+        } else {
+            playerConnection.player.shuffleModeEnabled = !currentShuffle
+        }
+    }
+
+    fun toggleRepeat() {
+        val remote = activeRemote
+        val controller = deviceRemote
+        if (remote != null && controller != null) {
+            controller.launchCycleRepeat(remote)
+        } else {
+            playerConnection.player.toggleRepeatMode()
+        }
+    }
+}
+
+@Composable
+internal fun rememberActivePlayerTransport(playerConnection: PlayerConnection): ActivePlayerTransport {
+    val deviceRemote = moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController.current
+    val activeRemote = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
+    return remember(playerConnection, deviceRemote, activeRemote) {
+        ActivePlayerTransport(playerConnection, deviceRemote, activeRemote)
+    }
 }
