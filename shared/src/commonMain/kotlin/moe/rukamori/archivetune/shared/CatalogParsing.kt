@@ -36,14 +36,18 @@ class CatalogException(
 /** JSON projections, not a strict wire schema: youtubei renderer wrappers change frequently. */
 internal object CatalogParsing {
     fun searchItems(response: JsonElement): List<MusicCatalogItem> {
+        val androidSections = parseAndroidMusicSearchSections(response)
+        if (androidSections.isNotEmpty()) {
+            return androidSections
+                .flatMap { it.items }
+                .distinctBy(::catalogItemKey)
+                .take(MAX_SEARCH_RESULTS)
+        }
         val items = linkedMapOf<String, MusicCatalogItem>()
         walkRenderers(response) { key, value ->
             if (key in rendererNames) {
                 if (items.size < MAX_SEARCH_RESULTS) parseCatalogItem(key, value)?.let { item ->
-                    val id = when (item) {
-                        is MusicCatalogItem.Track -> "track:${item.track.id}"
-                        is MusicCatalogItem.Browse -> "browse:${item.id}"
-                    }
+                    val id = catalogItemKey(item)
                     if (!items.containsKey(id)) items[id] = item
                 }
                 true
@@ -52,25 +56,32 @@ internal object CatalogParsing {
         return items.values.toList()
     }
 
-    /** Grouped search sections for Android's "All" search results (Top Result + categorized shelves). */
+    /** Grouped search sections for "All" search results (Top result + categorized shelves). */
     fun searchSections(response: JsonElement): List<MusicSearchSection> {
-        val sections = mutableListOf<MusicSearchSection>()
+        val androidSections = parseAndroidMusicSearchSections(response)
+        if (androidSections.isNotEmpty()) return androidSections
+
+        val explicitShelves = mutableListOf<MusicSearchSection>()
+        val cardItems = mutableListOf<RankedCatalogEntry>()
+        val flatItems = mutableListOf<RankedCatalogEntry>()
+        var cardHeaderTitle = "Top result"
+
         walkRenderers(response) { key, child ->
             when (key) {
                 "musicCardShelfRenderer" -> {
-                    val headerTitle = child.field("header").field("musicCardShelfHeaderBasicRenderer")
+                    cardHeaderTitle = child.field("header").field("musicCardShelfHeaderBasicRenderer")
                         .field("title").displayText() ?: "Top result"
-                    val items = mutableListOf<MusicCatalogItem>()
-                    parseCatalogItem(key, child)?.let(items::add)
+                    parseCatalogItem(key, child)?.let { item ->
+                        cardItems += RankedCatalogEntry(item, isVideo = isVideoRenderer(child), isEditorialPlaylist = isEditorialMoodPlaylist(item))
+                    }
                     child.field("contents").elements().take(6).forEach { wrapper ->
                         (wrapper as? JsonObject)?.forEach { (type, renderer) ->
                             if (renderer is JsonObject && type in rendererNames) {
-                                parseCatalogItem(type, renderer)?.let(items::add)
+                                parseCatalogItem(type, renderer)?.let { item ->
+                                    cardItems += RankedCatalogEntry(item, isVideo = isVideoRenderer(renderer), isEditorialPlaylist = isEditorialMoodPlaylist(item))
+                                }
                             }
                         }
-                    }
-                    if (items.isNotEmpty()) {
-                        sections += MusicSearchSection(headerTitle, items)
                     }
                     true
                 }
@@ -87,7 +98,14 @@ internal object CatalogParsing {
                         }
                     }
                     if (items.isNotEmpty()) {
-                        sections += MusicSearchSection(title, items, filterParams)
+                        explicitShelves += MusicSearchSection(title, items, filterParams)
+                    }
+                    true
+                }
+
+                "musicResponsiveListItemRenderer" -> {
+                    parseCatalogItem(key, child)?.let { item ->
+                        flatItems += RankedCatalogEntry(item, isVideo = isVideoRenderer(child), isEditorialPlaylist = isEditorialMoodPlaylist(item))
                     }
                     true
                 }
@@ -95,8 +113,318 @@ internal object CatalogParsing {
                 else -> false
             }
         }
-        return sections
+
+        if (explicitShelves.isNotEmpty()) {
+            val top = (cardItems + flatItems).map { it.item }.distinctBy(::catalogItemKey)
+            return buildList {
+                if (top.isNotEmpty()) add(MusicSearchSection(cardHeaderTitle, top))
+                addAll(explicitShelves)
+            }
+        }
+
+        return buildGroupedSearchSections(
+            topHeaderTitle = cardHeaderTitle,
+            cardItems = cardItems,
+            flatItems = flatItems,
+        )
     }
+
+    private data class RankedCatalogEntry(
+        val item: MusicCatalogItem,
+        val isVideo: Boolean = false,
+        val isEditorialPlaylist: Boolean = false,
+        val isPodcastOrEpisode: Boolean = false,
+    )
+
+    private fun catalogItemKey(item: MusicCatalogItem): String = when (item) {
+        is MusicCatalogItem.Track -> "track:${item.track.id}"
+        is MusicCatalogItem.Browse -> "browse:${item.id}"
+    }
+
+    private fun isEditorialMoodPlaylist(item: MusicCatalogItem): Boolean {
+        val browse = item as? MusicCatalogItem.Browse ?: return false
+        if (browse.kind != MusicBrowseKind.PLAYLIST) return false
+        val sub = browse.subtitle.orEmpty()
+        return sub.split(" • ").any { it.trim().equals("YouTube Music", ignoreCase = true) }
+    }
+
+    private fun isVideoRenderer(renderer: JsonObject): Boolean {
+        val mvt = renderer.field("onTap").field("watchEndpoint")
+            .field("watchEndpointMusicSupportedConfigs").field("watchEndpointMusicConfig")
+            .field("musicVideoType").str()
+            ?: renderer.field("overlay").field("musicItemThumbnailOverlayRenderer").field("content")
+                .field("musicPlayButtonRenderer").field("playNavigationEndpoint").field("watchEndpoint")
+                .field("watchEndpointMusicSupportedConfigs").field("watchEndpointMusicConfig")
+                .field("musicVideoType").str()
+        if (mvt == "MUSIC_VIDEO_TYPE_UGC" || mvt == "MUSIC_VIDEO_TYPE_OMV") return true
+        val subtitle = renderer.field("flexColumns").elements().drop(1).firstOrNull()
+            .field("musicResponsiveListItemFlexColumnRenderer").field("text").displayText()
+            ?: renderer.field("subtitle").displayText()
+            ?: ""
+        return subtitle.trimStart().startsWith("Video", ignoreCase = true)
+    }
+
+    private fun parseAndroidMusicSearchSections(response: JsonElement): List<MusicSearchSection> {
+        val sectionContents = response
+            .field("contents")
+            .field("tabbedSearchResultsRenderer")
+            .field("tabs").elements().firstOrNull()
+            .field("tabRenderer")
+            .field("content")
+            .field("sectionListRenderer")
+            .field("contents").elements()
+        if (sectionContents.isEmpty()) return emptyList()
+
+        val cardItems = mutableListOf<RankedCatalogEntry>()
+        val flatItems = mutableListOf<RankedCatalogEntry>()
+
+        sectionContents.forEachIndexed { sectionIndex, sectionElement ->
+            sectionElement.field("itemSectionRenderer").field("contents").elements().forEach { content ->
+                val model = content.field("elementRenderer")
+                    .field("newElement")
+                    .field("type")
+                    .field("componentType")
+                    .field("model") as? JsonObject ?: return@forEach
+
+                (model["musicTopResultCardShelfModel"] as? JsonObject)?.let { cardModel ->
+                    var headerArtistName: String? = null
+                    var headerArtistId: String? = null
+                    cardModel.field("shelfData").field("cardItems").elements().forEach { cardEntry ->
+                        (cardEntry.field("headerData") as? JsonObject)?.let { headerData ->
+                            parseAndroidMusicEntry(headerData, null, null)?.let { entry ->
+                                val browse = entry.item as? MusicCatalogItem.Browse
+                                if (browse?.kind == MusicBrowseKind.ARTIST) {
+                                    headerArtistName = browse.title
+                                    headerArtistId = browse.id
+                                }
+                                cardItems += entry
+                            }
+                        }
+                        (cardEntry.field("listItemData") as? JsonObject)?.let { listData ->
+                            parseAndroidMusicEntry(listData, headerArtistName, headerArtistId)?.let { entry ->
+                                cardItems += entry
+                            }
+                        }
+                    }
+                    return@forEach
+                }
+
+                (model.field("musicListItemWrapperModel").field("musicListItemData") as? JsonObject)?.let { itemData ->
+                    parseAndroidMusicEntry(itemData, null, null)?.let(flatItems::add)
+                    return@forEach
+                }
+
+                (model["musicListItemShelfModel"] as? JsonObject)?.field("data")?.field("items").elements().forEach { shelfEntry ->
+                    (shelfEntry as? JsonObject)?.let { itemData ->
+                        val target = if (sectionIndex == 0 && cardItems.isEmpty()) cardItems else flatItems
+                        parseAndroidMusicEntry(itemData, null, null)?.let(target::add)
+                    }
+                }
+            }
+        }
+
+        return buildGroupedSearchSections(
+            topHeaderTitle = "Top result",
+            cardItems = cardItems,
+            flatItems = flatItems,
+        )
+    }
+
+    private fun parseAndroidMusicEntry(
+        data: JsonObject,
+        fallbackArtistName: String?,
+        fallbackArtistId: String?,
+    ): RankedCatalogEntry? {
+        val title = data.field("title").str()?.trim()?.takeIf(String::isNotBlank) ?: return null
+        val subtitleRaw = data.field("subtitle").str()?.trim().orEmpty()
+        val subtitleParts = subtitleRaw.split(" • ").map(String::trim).filter(String::isNotBlank)
+        val artwork = data.field("thumbnail").field("image").field("sources").elements()
+            .asReversed()
+            .firstNotNullOfOrNull { normalizedPublicThumbnail(it.field("url").str()) }
+        val explicit = data.field("musicInlineBadges").elements().any { badge ->
+            val icon = badge.field("iconName").str().orEmpty()
+            val label = badge.field("accessibilityData").field("label").str().orEmpty()
+            icon.contains("explicit", ignoreCase = true) || label.equals("Explicit", ignoreCase = true)
+        }
+        val command = data.field("onTap").field("innertubeCommand") as? JsonObject ?: return null
+
+        (command["watchEndpoint"] as? JsonObject)?.let { watch ->
+            val videoId = watch.field("videoId").str()?.takeIf(::isYouTubeVideoId) ?: return null
+            val videoType = watch.field("watchEndpointMusicSupportedConfigs")
+                .field("watchEndpointMusicConfig").field("musicVideoType").str().orEmpty()
+            val isEpisode = videoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" ||
+                subtitleParts.firstOrNull()?.equals("Episode", ignoreCase = true) == true
+            val isVideo = videoType == "MUSIC_VIDEO_TYPE_UGC" || videoType == "MUSIC_VIDEO_TYPE_OMV" ||
+                subtitleParts.firstOrNull()?.equals("Video", ignoreCase = true) == true
+            val durationMs = subtitleParts.asReversed().firstNotNullOfOrNull(::parseDuration)
+            val artist = subtitleParts.firstOrNull { part ->
+                part.lowercase() !in ANDROID_MEDIA_LABELS &&
+                    parseDuration(part) == null &&
+                    !part.endsWith("views", ignoreCase = true) &&
+                    !part.endsWith("plays", ignoreCase = true)
+            } ?: fallbackArtistName.orEmpty()
+            val artistId = if (artist.isNotBlank() && "," !in artist && "&" !in artist) {
+                findFirstMenuString(data.field("menuCommand"), "browseId") { it.startsWith("UC") } ?: fallbackArtistId
+            } else {
+                fallbackArtistId
+            }
+            return RankedCatalogEntry(
+                item = MusicCatalogItem.Track(
+                    MusicTrack(
+                        id = videoId,
+                        title = title,
+                        artist = artist,
+                        artworkUrl = artwork,
+                        durationMs = durationMs,
+                        artistId = artistId,
+                        explicit = explicit,
+                    ),
+                ),
+                isVideo = isVideo,
+                isPodcastOrEpisode = isEpisode,
+            )
+        }
+
+        (command["browseEndpoint"] as? JsonObject)?.let { browse ->
+            val browseId = browse.field("browseId").str()?.takeIf(String::isNotBlank) ?: return null
+            val musicConfig = browse.field("browseEndpointContextSupportedConfigs")
+                .field("browseEndpointContextMusicConfig")
+            val pageType = musicConfig.field("pageType").str().orEmpty()
+            if (pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL") return null
+            if (pageType == "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE") {
+                val videoId = findFirstMenuString(data.field("menuCommand"), "videoId", ::isYouTubeVideoId)
+                    ?: browseId.removePrefix("MPED").takeIf(::isYouTubeVideoId)
+                    ?: return null
+                val durationMs = subtitleParts.asReversed().firstNotNullOfOrNull(::parseDuration)
+                return RankedCatalogEntry(
+                    item = MusicCatalogItem.Track(
+                        MusicTrack(
+                            id = videoId,
+                            title = title,
+                            artist = subtitleParts.firstOrNull { it.lowercase() !in ANDROID_MEDIA_LABELS && parseDuration(it) == null }.orEmpty(),
+                            artworkUrl = artwork,
+                            durationMs = durationMs,
+                            explicit = explicit,
+                        ),
+                    ),
+                    isPodcastOrEpisode = true,
+                )
+            }
+            val kind = when {
+                pageType.contains("ARTIST") || browseId.startsWith("UC") || browseId.startsWith("MPLA") -> MusicBrowseKind.ARTIST
+                pageType.contains("ALBUM") || pageType.contains("AUDIOBOOK") || browseId.startsWith("MPRE") -> MusicBrowseKind.ALBUM
+                pageType.contains("PODCAST") || browseId.startsWith("MPSP") -> MusicBrowseKind.PODCAST
+                pageType.contains("PLAYLIST") || browseId.startsWith("VL") || browseId.startsWith("OLAK") || browseId.startsWith("PL") -> MusicBrowseKind.PLAYLIST
+                else -> MusicBrowseKind.OTHER
+            }
+            val item = MusicCatalogItem.Browse(
+                id = browseId,
+                title = title,
+                subtitle = subtitleRaw.takeIf(String::isNotBlank),
+                artworkUrl = artwork,
+                kind = kind,
+                params = browse.field("params").str(),
+            )
+            return RankedCatalogEntry(
+                item = item,
+                isEditorialPlaylist = isEditorialMoodPlaylist(item),
+                isPodcastOrEpisode = kind == MusicBrowseKind.PODCAST,
+            )
+        }
+
+        return null
+    }
+
+    private fun buildGroupedSearchSections(
+        topHeaderTitle: String,
+        cardItems: List<RankedCatalogEntry>,
+        flatItems: List<RankedCatalogEntry>,
+    ): List<MusicSearchSection> {
+        val ranked = (cardItems + flatItems).distinctBy { catalogItemKey(it.item) }
+        if (ranked.isEmpty()) return emptyList()
+
+        val podcastFocused = ranked.take(3).any { it.isPodcastOrEpisode }
+        val topLimit = maxOf(6, cardItems.size.coerceAtMost(8))
+        val seen = mutableSetOf<String>()
+        val topResults = mutableListOf<MusicCatalogItem>()
+
+        cardItems.forEach { entry ->
+            if (seen.add(catalogItemKey(entry.item))) {
+                topResults += entry.item
+            }
+        }
+        flatItems.forEachIndexed { index, entry ->
+            if (topResults.size >= topLimit) return@forEachIndexed
+            if (!podcastFocused && entry.isPodcastOrEpisode) return@forEachIndexed
+            if (index >= 2 && entry.isEditorialPlaylist) return@forEachIndexed
+            if (seen.add(catalogItemKey(entry.item))) {
+                topResults += entry.item
+            }
+        }
+        if (topResults.isEmpty()) {
+            ranked.take(topLimit).forEach { entry ->
+                if (seen.add(catalogItemKey(entry.item))) {
+                    topResults += entry.item
+                }
+            }
+        }
+
+        val buckets = linkedMapOf<String, MutableList<MusicCatalogItem>>()
+        ranked.forEachIndexed { rankedIndex, entry ->
+            val key = catalogItemKey(entry.item)
+            if (key in seen) return@forEachIndexed
+            if (rankedIndex >= 3 && entry.isEditorialPlaylist) return@forEachIndexed
+            if (entry.isPodcastOrEpisode && !podcastFocused && rankedIndex >= 12) return@forEachIndexed
+            val category = when (val item = entry.item) {
+                is MusicCatalogItem.Track -> when {
+                    entry.isPodcastOrEpisode -> "Podcasts"
+                    entry.isVideo -> "Videos"
+                    else -> "Songs"
+                }
+                is MusicCatalogItem.Browse -> when (item.kind) {
+                    MusicBrowseKind.ARTIST -> "Artists"
+                    MusicBrowseKind.ALBUM -> "Albums"
+                    MusicBrowseKind.PLAYLIST -> "Playlists"
+                    MusicBrowseKind.PODCAST -> "Podcasts"
+                    MusicBrowseKind.OTHER -> "Results"
+                }
+            }
+            buckets.getOrPut(category) { mutableListOf() }.add(entry.item)
+            seen.add(key)
+        }
+
+        return buildList {
+            if (topResults.isNotEmpty()) add(MusicSearchSection(topHeaderTitle, topResults))
+            buckets.forEach { (title, items) ->
+                if (items.isNotEmpty()) add(MusicSearchSection(title, items))
+            }
+        }
+    }
+
+    private fun findFirstMenuString(
+        element: JsonElement?,
+        key: String,
+        predicate: (String) -> Boolean,
+    ): String? {
+        when (element) {
+            is JsonObject -> {
+                val direct = element[key]?.str()
+                if (direct != null && predicate(direct)) return direct
+                element.values.forEach { value ->
+                    findFirstMenuString(value, key, predicate)?.let { return it }
+                }
+            }
+            is JsonArray -> element.forEach { item ->
+                findFirstMenuString(item, key, predicate)?.let { return it }
+            }
+            else -> Unit
+        }
+        return null
+    }
+
+    private val ANDROID_MEDIA_LABELS = setOf(
+        "song", "video", "artist", "album", "single", "ep", "playlist", "episode", "podcast", "profile",
+    )
 
     fun homeContinuation(response: JsonElement): String? {
         var token: String? = null

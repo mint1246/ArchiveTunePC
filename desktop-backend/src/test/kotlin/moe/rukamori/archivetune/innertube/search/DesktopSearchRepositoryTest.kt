@@ -209,6 +209,38 @@ class DesktopSearchRepositoryTest {
         }
     }
 
+    @Test
+    fun excludesTrailingPodcastAndEpisodeSectionsFromDefaultMusicResults() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val repo = repository(scope) {
+                Result.success(
+                    SearchSummaryPage(
+                        listOf(
+                            SearchSummary(
+                                title = "Top results",
+                                items = listOf(SongItem(id = "can-u-be", title = "CAN U BE", artists = emptyList(), thumbnail = "")),
+                            ),
+                            SearchSummary(
+                                title = "Podcasts",
+                                items = listOf(SongItem(id = "random-podcast", title = "Random Podcast", artists = emptyList(), thumbnail = "")),
+                            ),
+                            SearchSummary(
+                                title = "Episodes",
+                                items = listOf(SongItem(id = "random-episode", title = "Random Episode", artists = emptyList(), thumbnail = "")),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            repo.activate("can u be kanye")
+            awaitQuery(repo, "can u be kanye")
+            assertEquals(listOf("can-u-be"), repo.state.value.items.map { it.id })
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun repository(
         scope: CoroutineScope,
         maxMemoryQueries: Int = 12,

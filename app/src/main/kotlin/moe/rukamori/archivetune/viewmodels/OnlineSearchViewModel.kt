@@ -24,13 +24,6 @@ import moe.rukamori.archivetune.aicontentfilter.LoadAiContentFilterPolicyUseCase
 import moe.rukamori.archivetune.constants.HideExplicitKey
 import moe.rukamori.archivetune.constants.HideVideoKey
 import moe.rukamori.archivetune.innertube.YouTube
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_ALBUM
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_ARTIST
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_COMMUNITY_PLAYLIST
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_FEATURED_PLAYLIST
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_PODCAST
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_SONG
-import moe.rukamori.archivetune.innertube.YouTube.SearchFilter.Companion.FILTER_VIDEO
 import moe.rukamori.archivetune.innertube.models.SongItem
 import moe.rukamori.archivetune.innertube.models.YTItem
 import moe.rukamori.archivetune.innertube.models.filterExplicit
@@ -64,18 +57,9 @@ class OnlineSearchViewModel
             )
         val filter = MutableStateFlow<YouTube.SearchFilter?>(null)
         var summaryPage by mutableStateOf<SearchSummaryPage?>(null)
+        var summaryLoaded by mutableStateOf(false)
         val viewStateMap = mutableStateMapOf<String, ItemsPage?>()
 
-        private val allModeFilters =
-            listOf(
-                FILTER_SONG,
-                FILTER_VIDEO,
-                FILTER_ALBUM,
-                FILTER_ARTIST,
-                FILTER_PODCAST,
-                FILTER_COMMUNITY_PLAYLIST,
-                FILTER_FEATURED_PLAYLIST,
-            )
         private var isSummaryLoading = false
         private val loadingFilters = mutableSetOf<String>()
 
@@ -83,14 +67,7 @@ class OnlineSearchViewModel
             viewModelScope.launch {
                 filter.collect { selectedFilter ->
                     if (selectedFilter == null) {
-                        viewModelScope.launch {
-                            loadSummaryIfNeeded()
-                        }
-                        allModeFilters.forEach { allModeFilter ->
-                            viewModelScope.launch {
-                                loadFilterIfNeeded(allModeFilter)
-                            }
-                        }
+                        loadSummaryIfNeeded()
                     } else {
                         loadFilterIfNeeded(selectedFilter)
                     }
@@ -99,7 +76,7 @@ class OnlineSearchViewModel
         }
 
         private suspend fun loadSummaryIfNeeded() {
-            if (summaryPage != null || isSummaryLoading) return
+            if (summaryLoaded || isSummaryLoading) return
 
             isSummaryLoading = true
             try {
@@ -125,6 +102,7 @@ class OnlineSearchViewModel
                     }
             } finally {
                 isSummaryLoading = false
+                summaryLoaded = true
             }
         }
 

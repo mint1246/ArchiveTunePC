@@ -173,10 +173,20 @@ class DesktopSearchRepository(
         if (generation != requestGeneration.get() || normalize(_state.value.query) != normalized) return
 
         result.onSuccess { page ->
-            val items = page.summaries.asSequence()
+            val musicItems = page.summaries.asSequence()
+                .filterNot { summary ->
+                    summary.title.equals("Podcasts", ignoreCase = true) ||
+                        summary.title.equals("Episodes", ignoreCase = true)
+                }
                 .flatMap { it.items.asSequence() }
                 .distinctBy { it::class to it.id }
                 .toList()
+            val items = musicItems.ifEmpty {
+                page.summaries.asSequence()
+                    .flatMap { it.items.asSequence() }
+                    .distinctBy { it::class to it.id }
+                    .toList()
+            }
             val storedAt = now()
             val snapshot = SearchSnapshot(query, items, storedAt)
             synchronized(sessionLock) { sessions[normalized] = snapshot }

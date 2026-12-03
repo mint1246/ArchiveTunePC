@@ -123,41 +123,14 @@ fun OnlineSearchResult(
         }
     }
     val allModeSections =
-        buildList<SearchSummary> {
-            searchSummary
-                ?.summaries
-                ?.firstOrNull()
-                ?.takeIf { it.items.isNotEmpty() }
-                ?.let(::add)
-
-            listOf(
-                FILTER_SONG to stringResource(R.string.filter_songs),
-                FILTER_VIDEO to stringResource(R.string.filter_videos),
-                FILTER_ALBUM to stringResource(R.string.filter_albums),
-                FILTER_ARTIST to stringResource(R.string.filter_artists),
-                FILTER_PODCAST to stringResource(R.string.podcast),
-                FILTER_COMMUNITY_PLAYLIST to stringResource(R.string.filter_community_playlists),
-                FILTER_FEATURED_PLAYLIST to stringResource(R.string.filter_featured_playlists),
-            ).forEach { (sectionFilter, sectionTitle) ->
-                viewModel.viewStateMap[sectionFilter.value]
-                    ?.items
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { items ->
-                        add(SearchSummary(title = sectionTitle, items = viewModel.sortedItems(items, searchSort)))
-                    }
+        searchSummary
+            ?.summaries
+            .orEmpty()
+            .filter { it.items.isNotEmpty() }
+            .map { summary ->
+                summary.copy(items = viewModel.sortedItems(summary.items, searchSort))
             }
-        }
-    val isAllModeLoaded =
-        searchSummary != null ||
-            listOf(
-                FILTER_SONG,
-                FILTER_VIDEO,
-                FILTER_ALBUM,
-                FILTER_ARTIST,
-                FILTER_PODCAST,
-                FILTER_COMMUNITY_PLAYLIST,
-                FILTER_FEATURED_PLAYLIST,
-            ).all { viewModel.viewStateMap.containsKey(it.value) }
+    val isAllModeLoaded = viewModel.summaryLoaded
 
     LaunchedEffect(lazyListState) {
         snapshotFlow {

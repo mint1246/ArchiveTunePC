@@ -92,6 +92,20 @@ class InnerTubeCatalog(
         ensureOpen()
         val normalized = query.trim().take(200)
         if (normalized.isEmpty()) return emptyList()
+        if (params == null) {
+            val androidItems = try {
+                val androidBody = buildJsonObject {
+                    put("context", ANDROID_MUSIC_SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
+                    put("query", normalized)
+                }
+                CatalogParsing.searchItems(request(ANDROID_MUSIC_SEARCH_CLIENT, "search", androidBody.toString()))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (androidItems.isNotEmpty()) return androidItems
+        }
         val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl)); put("query", normalized); if (params != null && params.length <= 4096) put("params", params) }
         return CatalogParsing.searchItems(request(SEARCH_CLIENT, "search", body.toString()))
     }
@@ -100,6 +114,18 @@ class InnerTubeCatalog(
         ensureOpen()
         val normalized = query.trim().take(200)
         if (normalized.isEmpty()) return emptyList()
+        val androidSections = try {
+            val androidBody = buildJsonObject {
+                put("context", ANDROID_MUSIC_SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
+                put("query", normalized)
+            }
+            CatalogParsing.searchSections(request(ANDROID_MUSIC_SEARCH_CLIENT, "search", androidBody.toString()))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (androidSections.isNotEmpty()) return androidSections
         val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl)); put("query", normalized) }
         val response = request(SEARCH_CLIENT, "search", body.toString())
         val sections = CatalogParsing.searchSections(response)
@@ -541,6 +567,18 @@ class InnerTubeCatalog(
             version = "1.20260707.12.00",
             userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
             baseUrl = "https://music.youtube.com",
+        )
+
+        private val ANDROID_MUSIC_SEARCH_CLIENT = ClientProfile(
+            clientName = "ANDROID_MUSIC",
+            clientId = "21",
+            version = "7.27.52",
+            userAgent = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002; Cronet/132.0.6834.79) gzip",
+            baseUrl = "https://music.youtube.com",
+            osName = "Android",
+            osVersion = "15",
+            deviceMake = "Google",
+            deviceModel = "Pixel 9 Pro",
         )
 
         // Native Apple player-compatible response preference; deliberately no JS cipher or POT.
