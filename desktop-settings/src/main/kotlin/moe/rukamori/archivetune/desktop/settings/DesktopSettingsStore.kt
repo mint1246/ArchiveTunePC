@@ -160,6 +160,7 @@ data class DesktopSettings(
     val desktopCanvasEnabled: Boolean = false,
     val desktopCanvasSource: DesktopCanvasSource = DesktopCanvasSource.ALL,
     val desktopCanvasCacheLimitMb: Int = 256,
+    val youtubeListenHistoryEnabled: Boolean = true,
     val lastFmEnabled: Boolean = false,
     val lastFmNowPlayingEnabled: Boolean = true,
     val lastFmMinTrackDurationSeconds: Int = 30,
@@ -279,6 +280,7 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
                 desktopCanvasEnabled = values.getProperty("playback.canvas.enabled")?.toBooleanStrictOrNull() ?: false,
                 desktopCanvasSource = values.enumValue("playback.canvas.source", DesktopCanvasSource.ALL),
                 desktopCanvasCacheLimitMb = values.getProperty("playback.canvas.cacheLimitMb")?.toIntOrNull() ?: 256,
+                youtubeListenHistoryEnabled = values.getProperty("integrations.youtube.listenHistory")?.toBooleanStrictOrNull() ?: true,
                 lastFmEnabled = values.getProperty("integrations.lastfm.enabled")?.toBooleanStrictOrNull() ?: false,
                 lastFmNowPlayingEnabled = values.getProperty("integrations.lastfm.nowPlaying")?.toBooleanStrictOrNull() ?: true,
                 lastFmMinTrackDurationSeconds = values.getProperty("integrations.lastfm.minTrackDurationSeconds")?.toIntOrNull() ?: 30,
@@ -339,6 +341,7 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
             setProperty("playback.canvas.enabled", settings.desktopCanvasEnabled.toString())
             setProperty("playback.canvas.source", settings.desktopCanvasSource.name)
             setProperty("playback.canvas.cacheLimitMb", settings.desktopCanvasCacheLimitMb.toString())
+            setProperty("integrations.youtube.listenHistory", settings.youtubeListenHistoryEnabled.toString())
             setProperty("integrations.lastfm.enabled", settings.lastFmEnabled.toString())
             setProperty("integrations.lastfm.nowPlaying", settings.lastFmNowPlayingEnabled.toString())
             setProperty("integrations.lastfm.minTrackDurationSeconds", settings.lastFmMinTrackDurationSeconds.toString())

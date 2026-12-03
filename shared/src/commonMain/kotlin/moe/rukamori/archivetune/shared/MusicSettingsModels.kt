@@ -136,6 +136,7 @@ data class MusicSettings(
     val hideVideo: Boolean = false,
     val topLength: Int = 50,
     // Behavior & Privacy
+    val youtubeListenHistoryEnabled: Boolean = true,
     val pauseListenHistory: Boolean = false,
     val pauseSearchHistory: Boolean = false,
     val enableHapticFeedback: Boolean = true,

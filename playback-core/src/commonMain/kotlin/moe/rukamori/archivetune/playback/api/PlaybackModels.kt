@@ -142,6 +142,8 @@ data class PlaybackSnapshot(
     val speed: Float = 1f,
     val pitchSemitones: Float = 0f,
     val error: PlaybackFailure? = null,
+    val mediaRevision: Long = 0L,
+    val seekRevision: Long = 0L,
 ) {
     val currentItem: PlaybackItem?
         get() = queue.getOrNull(currentIndex)

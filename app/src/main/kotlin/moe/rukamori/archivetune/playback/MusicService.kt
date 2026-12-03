@@ -219,6 +219,13 @@ import moe.rukamori.archivetune.extensions.toMediaItem
 import moe.rukamori.archivetune.extensions.toPersistQueue
 import moe.rukamori.archivetune.extensions.toQueue
 import moe.rukamori.archivetune.innertube.YouTube
+import moe.rukamori.archivetune.innertube.models.YouTubeClient
+import moe.rukamori.archivetune.innertube.utils.youtubeLoginCookieValue
+import moe.rukamori.archivetune.playback.api.YouTubeListenEndpoints
+import moe.rukamori.archivetune.playback.api.YouTubeListenReporter
+import moe.rukamori.archivetune.playback.api.YouTubeListenTransport
+import moe.rukamori.archivetune.playback.api.sendYouTubeListenPing
+import moe.rukamori.archivetune.playback.api.youtubeListenHeaders
 import moe.rukamori.archivetune.innertube.models.SongItem
 import moe.rukamori.archivetune.innertube.models.WatchEndpoint
 import moe.rukamori.archivetune.innertube.models.response.PlayerResponse
@@ -498,7 +505,6 @@ class MusicService :
     )
     private val playbackUrlCache = ConcurrentHashMap<String, AuthScopedCacheValue>()
     private val extractorPlaybackUrlCache = ConcurrentHashMap<String, AuthScopedCacheValue>()
-    private val remotePlaybackTrackingUrlCache = ConcurrentHashMap<String, String>()
     private val contentLengthCache = ConcurrentHashMap<String, Long>()
     private val castMimeTypeCache = LruCache<String, String>(128)
     private val extractorTokenRepository by lazy {
@@ -606,7 +612,6 @@ class MusicService :
     private var currentHistoryAccumulatedPlayMs = 0L
     private var currentHistoryStartedAtElapsedMs: Long? = null
     private var currentHistoryEventId: Long? = null
-    private var currentHistoryRemoteRegistered = false
     private var currentHistoryImmediateAttempted = false
     private var currentHistorySessionQueued = false
     private var historyThresholdJob: Job? = null
@@ -705,19 +710,11 @@ class MusicService :
     private data class PendingHistoryFinalization(
         val sessionToken: Long,
         val eventId: Long?,
-        val remoteRegistered: Boolean,
     )
 
     private data class ImmediateHistoryResult(
         val eventId: Long?,
-        val remoteRegistered: Boolean,
     )
-
-    private fun PlayerResponse.PlaybackTracking.remotePlaybackTrackingUrl(): String? =
-        videostatsPlaybackUrl
-            ?.baseUrl
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
 
     private fun ResolvedAudioStream.toPlaybackData(mediaId: String): YTPlayerUtils.PlaybackData {
         val resolvedMimeType =
@@ -6751,7 +6748,6 @@ if (
         pendingSessions[index] =
             existing.copy(
                 eventId = result.eventId ?: existing.eventId,
-                remoteRegistered = existing.remoteRegistered || result.remoteRegistered,
             )
     }
 
@@ -6765,7 +6761,6 @@ if (
                 PendingHistoryFinalization(
                     sessionToken = currentHistorySessionToken,
                     eventId = currentHistoryEventId,
-                    remoteRegistered = currentHistoryRemoteRegistered,
                 ),
             )
         currentHistorySessionQueued = true
@@ -6801,7 +6796,6 @@ if (
         currentHistoryAccumulatedPlayMs = 0L
         currentHistoryStartedAtElapsedMs = null
         currentHistoryEventId = null
-        currentHistoryRemoteRegistered = false
         currentHistoryImmediateAttempted = false
         currentHistorySessionQueued = false
 
@@ -6868,7 +6862,7 @@ if (
         val mediaId = currentHistoryMediaId ?: return
         if (currentHistorySessionQueued) return
         if (dataStore.get(PauseListenHistoryKey, false)) return
-        if (currentHistoryEventId != null && currentHistoryRemoteRegistered) return
+        if (currentHistoryEventId != null) return
 
         val thresholdMs = historyThresholdMs()
         val playedMs = currentHistoryPlayedMs()
@@ -6904,7 +6898,6 @@ if (
         currentHistoryImmediateAttempted = true
 
         val eventIdSnapshot = currentHistoryEventId
-        val remoteRegisteredSnapshot = currentHistoryRemoteRegistered
         val mediaMetadataSnapshot = player.currentMetadata?.takeIf { it.id == mediaId }
 
         val deferred =
@@ -6917,10 +6910,8 @@ if (
                                 playTimeMs = playedMs,
                                 mediaMetadata = mediaMetadataSnapshot,
                             )
-                    val remoteRegistered = remoteRegisteredSnapshot || registerRemotePlaybackHistory(mediaId)
                     ImmediateHistoryResult(
                         eventId = resolvedEventId,
-                        remoteRegistered = remoteRegistered,
                     )
                 }
             }
@@ -6940,7 +6931,6 @@ if (
                     currentHistoryMediaId == mediaId
                 ) {
                     currentHistoryEventId = result.eventId ?: currentHistoryEventId
-                    currentHistoryRemoteRegistered = currentHistoryRemoteRegistered || result.remoteRegistered
                 } else {
                     updatePendingHistoryFinalization(mediaId, sessionToken, result)
                 }
@@ -6976,79 +6966,65 @@ if (
             null
         }
 
-    private suspend fun registerRemotePlaybackHistory(mediaId: String): Boolean {
-        if (database
-                .song(mediaId)
-                .first()
-                ?.song
-                ?.isLocal == true
-        ) {
-            return false
-        }
-
-        suspend fun registerTracking(playbackTrackingUrl: String): Boolean =
-            YouTube
-                .registerPlayback(
-                    playlistId = null,
-                    playbackTracking = playbackTrackingUrl,
-                ).onFailure { throwable ->
-                    if (throwable is CancellationException) {
-                        throw throwable
-                    }
-                    Timber.tag("MusicService").w(
-                        throwable,
-                        "Failed to register remote playback history for %s",
-                        mediaId,
-                    )
-                }.onSuccess {
-                    YouTube.notifyHistorySynced()
-                }.isSuccess
-
-        remotePlaybackTrackingUrlCache[mediaId]?.let { cachedPlaybackTrackingUrl ->
-            if (registerTracking(cachedPlaybackTrackingUrl)) {
-                return true
+    private val youtubeListenClient = lazy {
+        io.ktor.client.HttpClient(io.ktor.client.engine.okhttp.OkHttp) {
+            followRedirects = false
+            install(io.ktor.client.plugins.HttpTimeout) { requestTimeoutMillis = 10_000 }
+            engine {
+                config {
+                    proxy(YouTube.proxy)
+                    addInterceptor(moe.rukamori.archivetune.innertube.NetworkGatekeeper)
+                }
             }
-            remotePlaybackTrackingUrlCache.remove(mediaId, cachedPlaybackTrackingUrl)
         }
+    }
 
-        val remotePlaybackTracking =
-            retryWithoutPlaybackLoginContext {
-                YTPlayerUtils.playerResponseForMetadata(mediaId)
-            }.onFailure { throwable ->
-                if (throwable is CancellationException) {
-                    throw throwable
+    private fun youtubeListenEnabled() = !dataStore.get(PauseListenHistoryKey, false)
+
+    private val youtubeListenReporter by lazy {
+        YouTubeListenReporter(scope, minimumListenMs = ::historyThresholdMs) {
+            val initial = YouTube.currentPlaybackAuthState()
+            val cookie = initial.cookie ?: return@YouTubeListenReporter null
+            val sapisid = youtubeLoginCookieValue(cookie) ?: return@YouTubeListenReporter null
+            val profile = YouTubeClient.WEB_REMIX
+            fun active(): Boolean {
+                val current = YouTube.currentPlaybackAuthState()
+                return youtubeListenEnabled() && current.cookie == cookie && current.dataSyncId == initial.dataSyncId
+            }
+            object : YouTubeListenTransport {
+                override suspend fun endpoints(videoId: String): YouTubeListenEndpoints? {
+                    if (!active()) return null
+                    val tracking = YTPlayerUtils.playerResponseForMetadata(videoId, authState = initial)
+                        .getOrNull()?.playbackTracking ?: return null
+                    return YouTubeListenEndpoints(tracking.videostatsPlaybackUrl?.baseUrl, tracking.videostatsWatchtimeUrl?.baseUrl)
                 }
-                when (throwable) {
-                    is YTPlayerUtils.InvalidPlaybackLoginContextException -> {
-                        promptLoginRecovery(mediaId, throwable.targetUrl)
-                    }
 
-                    is YTPlayerUtils.LoginRequiredForPlaybackException -> {
-                        Timber.tag("MusicService").w(
-                            throwable,
-                            "Playback confirmation is required before refreshing remote playback tracking for %s",
-                            mediaId,
-                        )
-                    }
-
-                    else -> {
-                        Timber.tag("MusicService").w(
-                            throwable,
-                            "Failed to refresh remote playback tracking for %s",
-                            mediaId,
-                        )
-                    }
+                override suspend fun ping(url: String, parameters: Map<String, String>): Boolean {
+                    if (!active()) return false
+                    val sent = sendYouTubeListenPing(youtubeListenClient.value, url, parameters, youtubeListenHeaders(
+                        cookie, sapisid, profile.clientId, profile.clientVersion, profile.userAgent,
+                        initial.visitorData, initial.dataSyncId?.substringBefore("||")?.takeIf { "||" in initial.dataSyncId.orEmpty() && it.isNotBlank() },
+                    ))
+                    if (sent && parameters["st"] == null) YouTube.notifyHistorySynced()
+                    return sent
                 }
-            }.getOrNull()
-                ?.playbackTracking
-
-        val refreshedPlaybackTrackingUrl = remotePlaybackTracking?.remotePlaybackTrackingUrl()
-        if (refreshedPlaybackTrackingUrl != null) {
-            remotePlaybackTrackingUrlCache[mediaId] = refreshedPlaybackTrackingUrl
-            return registerTracking(refreshedPlaybackTrackingUrl)
+            }
         }
+    }
 
-        return false
+    private var youtubeListenSamplingJob: Job? = null
+
+    private fun sampleYouTubeListening(playing: Boolean = player.isPlaying) {
+        val mediaId = player.currentMediaItem?.mediaId
+        youtubeListenReporter.sample(
+            sessionKey = currentHistorySessionToken,
+            videoId = mediaId?.takeUnless { it.isLocalMediaId() },
+            positionMs = player.currentPosition,
+            nowMs = android.os.SystemClock.elapsedRealtime(),
+            playing = playing && player.volume > 0f,
+            eligible = youtubeListenEnabled(),
+            speed = player.playbackParameters.speed,
+        )
     }
 
     override fun onMediaItemTransition(
@@ -7281,6 +7257,14 @@ if (
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         super.onIsPlayingChanged(isPlaying)
+        sampleYouTubeListening(isPlaying)
+        youtubeListenSamplingJob?.cancel()
+        youtubeListenSamplingJob = if (!isPlaying) null else scope.launch {
+            while (true) {
+                delay(1_000)
+                sampleYouTubeListening()
+            }
+        }
         secondaryCrossfadePlayer?.let { secondaryPlayer ->
             if (isCrossfading && !crossfadeHandoffInProgress) {
                 val isEndOfOutgoingItemPause =
@@ -7625,6 +7609,7 @@ if (
         val isSeekDiscontinuity =
             reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
         if (isSeekDiscontinuity) {
+            youtubeListenReporter.discontinuity()
             if (!crossfadeHandoffInProgress) {
                 cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
             }
@@ -8160,9 +8145,6 @@ if (
                 getString(R.string.playback_error_unknown)
             }
         if (cacheAllowed()) {
-            nonNullPlayback.playbackTracking
-                ?.remotePlaybackTrackingUrl()
-                ?.let { remotePlaybackTrackingUrlCache[mediaId] = it }
         }
         val format = nonNullPlayback.format
         format.mimeType.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
@@ -8366,7 +8348,7 @@ if (
         val mediaId = mediaItem.mediaId
         val thresholdMs = historyThresholdMs()
         val pendingSession = popPendingHistoryFinalization(mediaId)
-        val alreadyPersistedForSession = pendingSession?.eventId != null || pendingSession?.remoteRegistered == true
+        val alreadyPersistedForSession = pendingSession?.eventId != null
         val reachedHistoryThreshold =
             playbackStats.totalPlayTimeMs >= thresholdMs &&
                 !dataStore.get(PauseListenHistoryKey, false)
@@ -8385,7 +8367,6 @@ if (
                             }?.let { result ->
                                 session.copy(
                                     eventId = result.eventId ?: session.eventId,
-                                    remoteRegistered = session.remoteRegistered || result.remoteRegistered,
                                 )
                             }
                             ?: session
@@ -8413,9 +8394,6 @@ if (
                     reportException(throwable)
                 }
 
-                if (pendingResult?.remoteRegistered != true) {
-                    registerRemotePlaybackHistory(mediaId)
-                }
             }
 
             if (fallbackMetadata?.isPodcast != true) {
@@ -8827,6 +8805,7 @@ if (
         }
         nextStreamPreloader.cancel()
         scopeJob.cancel()
+        if (youtubeListenClient.isInitialized()) youtubeListenClient.value.close()
     }
 
     override fun onBind(intent: Intent?): android.os.IBinder? {

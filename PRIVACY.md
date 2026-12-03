@@ -40,7 +40,7 @@ ArchiveTune does not silently forward your data to unrelated services. It only c
 
 | Service or feature | Data that may be sent | When it happens |
 | --- | --- | --- |
-| YouTube or YouTube Music | Search terms, media playback requests, library or playlist requests, and signed-in session values such as visitor data, sync identifiers, cookies, or token values | When you browse, stream, sync, or sign in |
+| YouTube or YouTube Music | Search terms, media playback requests, listening history and playback progress, library or playlist requests, and signed-in session values such as visitor data, sync identifiers, cookies, or token values | When you browse, stream, sync, or sign in |
 | Lyrics providers | Song title, artist name, album identifiers, or similar lookup data needed to fetch lyrics | When lyrics features are enabled or lyrics are requested |
 | ArchiveTune canvas service | Song and artist names, album ID, or album URL, plus a bearer token if configured in the app build | When canvas or artwork lookup features are used |
 | Last.fm | Now playing and scrobble metadata, plus your Last.fm session information | When Last.fm scrobbling is enabled |
@@ -92,7 +92,7 @@ You can control a significant amount of privacy-related behavior from the app an
 - You can enable or disable Last.fm scrobbling, ListenBrainz sync, Discord Rich Presence, lyrics providers, and Together features.
 - You can grant or deny Android runtime permissions such as media access, notifications, and microphone access.
 - You can configure or disable proxy-related settings.
-- The codebase includes settings to pause search history and listening history.
+- The codebase includes settings to pause search history and listening history. When signed in, YouTube Music listening history and playback progress sync by default. You can turn sync off in the app settings (on Android, turn on **Pause listen history**).
 - You can create a local backup export.
 - You can clear app data or uninstall the app to remove local app storage from your device.
 - If you connected external services, you may also need to revoke access or rotate tokens with those external providers.

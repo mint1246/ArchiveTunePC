@@ -115,6 +115,7 @@ interface MusicCatalog : AutoCloseable {
     fun invalidateResolved(trackId: String) {}
     fun setLocale(language: String, country: String) {}
     fun setAudioQuality(quality: MusicAudioQuality) {}
+    fun newYouTubeListenTransport(enabled: () -> Boolean): moe.rukamori.archivetune.playback.api.YouTubeListenTransport? = null
     fun setAuth(auth: MusicYouTubeAuth?) {}
     suspend fun fetchAccountInfo(): MusicYouTubeAccount? = null
     override fun close()

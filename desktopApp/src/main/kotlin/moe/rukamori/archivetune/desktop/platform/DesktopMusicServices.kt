@@ -218,6 +218,11 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         runtime.paths.data.resolve("home-store.json"),
         asyncPersistence = true,
     )
+    private val youtubeListenReporter = moe.rukamori.archivetune.playback.api.YouTubeListenReporter(runtime.applicationScope) {
+        backend.newYouTubeListenTransport(::youtubeListenEnabled)
+    }
+    private fun youtubeListenEnabled() = settings.snapshot().youtubeListenHistoryEnabled && statisticsListeningEligible()
+
     val statistics = DesktopStatisticsStore(runtime.paths.data.resolve("statistics.json"))
     private val statisticsTracker = DesktopListenTracker(statistics)
     @Volatile private var statisticsPartyActive = false
@@ -365,8 +370,21 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
             playback.state.collect(nextTrackPrefetcher::onSnapshot)
         }
         runtime.applicationScope.launch {
+            var previousSeekRevision = 0L
             playback.state.collect { snapshot ->
                 statisticsTracker.onSnapshot(snapshot, statisticsListeningEligible())
+                val item = snapshot.currentItem
+                if (previousSeekRevision != snapshot.seekRevision) youtubeListenReporter.discontinuity()
+                previousSeekRevision = snapshot.seekRevision
+                youtubeListenReporter.sample(
+                    sessionKey = snapshot.mediaRevision to item?.metadata?.id,
+                    videoId = item?.takeUnless { it.source is moe.rukamori.archivetune.playback.api.PlaybackSource.LocalFile }?.metadata?.id,
+                    positionMs = snapshot.positionMs,
+                    nowMs = System.nanoTime() / 1_000_000,
+                    playing = snapshot.isPlaying && snapshot.volume > 0f,
+                    eligible = youtubeListenEnabled(),
+                    speed = snapshot.speed,
+                )
                 lastFm.onSnapshot(
                     snapshot = snapshot,
                     eligible = statisticsListeningEligible() && snapshot.currentItem?.metadata?.isPodcast != true,
@@ -730,6 +748,7 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         }
         nextTrackPrefetcher.close()
         sponsorBlock.close()
+        backend.closeYouTubeListenClient()
         lastFm.close()
         canvas.close()
         statisticsTracker.flush()

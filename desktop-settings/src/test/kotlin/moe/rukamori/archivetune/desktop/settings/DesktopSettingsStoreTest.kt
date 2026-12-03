@@ -2,6 +2,7 @@ package moe.rukamori.archivetune.desktop.settings
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
 import java.util.Properties
@@ -9,6 +10,22 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
 class DesktopSettingsStoreTest {
+    @Test
+    fun youtubeListenHistoryDefaultsOnButRespectsSavedOptOut() {
+        val root = Files.createTempDirectory("archivetune-youtube-history-")
+        assertTrue(DesktopSettingsStore(root.resolve("fresh.properties")).snapshot().youtubeListenHistoryEnabled)
+
+        val oldFile = root.resolve("old.properties")
+        Files.writeString(oldFile, "integrations.lastfm.enabled=false\n")
+        val oldStore = DesktopSettingsStore(oldFile)
+        assertTrue(oldStore.snapshot().youtubeListenHistoryEnabled)
+
+        oldStore.save(oldStore.snapshot().copy(youtubeListenHistoryEnabled = false))
+        val reopened = root.resolve("reopened.properties")
+        Files.copy(oldFile, reopened)
+        assertFalse(DesktopSettingsStore(reopened).snapshot().youtubeListenHistoryEnabled)
+    }
+
     @Test
     fun persistsTypedSettingsAcrossRestart() {
         val root = Files.createTempDirectory("archivetune-settings-")

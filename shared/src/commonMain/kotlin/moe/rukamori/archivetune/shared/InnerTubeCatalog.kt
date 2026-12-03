@@ -26,6 +26,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import moe.rukamori.archivetune.playback.api.ResolvedPlaybackSource
 import moe.rukamori.archivetune.playback.api.ResolvedSourceCache
+import moe.rukamori.archivetune.playback.api.YouTubeListenEndpoints
+import moe.rukamori.archivetune.playback.api.YouTubeListenTransport
+import moe.rukamori.archivetune.playback.api.sendYouTubeListenPing
 
 /**
  * Minimal KMP youtubei implementation using only Ktor core + kotlinx.serialization JSON.
@@ -37,7 +40,52 @@ import moe.rukamori.archivetune.playback.api.ResolvedSourceCache
  * The supplied HttpClient is dedicated to the catalog and is closed by [close].
  * No authenticated session, cookies, signed media URLs or headers are cached or logged.
  */
-class InnerTubeCatalog(private val httpClient: HttpClient, private val preferHls: Boolean = false) : MusicCatalog {
+class InnerTubeCatalog(
+    private val httpClient: HttpClient,
+    private val preferHls: Boolean = false,
+    private val listenClient: HttpClient? = null,
+) : MusicCatalog {
+    override fun newYouTubeListenTransport(enabled: () -> Boolean): YouTubeListenTransport? {
+        val initial = auth ?: return null
+        val client = listenClient ?: return null
+        val profile = SEARCH_CLIENT
+        fun active() = !closed && enabled() && auth === initial
+        fun JsonElement?.value(key: String): JsonElement? = (this as? JsonObject)?.get(key)
+        fun JsonElement?.trackingUrl(key: String): String? =
+            (value(key).value("baseUrl") as? JsonPrimitive)?.contentOrNull
+        return object : YouTubeListenTransport {
+            override suspend fun endpoints(videoId: String): YouTubeListenEndpoints? {
+                if (!active()) return null
+                val body = buildJsonObject {
+                    put("context", profile.context(visitorData, localeHl, localeGl))
+                    put("videoId", videoId)
+                }
+                val tracking = request(profile, "player", body.toString()).value("playbackTracking") ?: return null
+                return YouTubeListenEndpoints(
+                    tracking.trackingUrl("videostatsPlaybackUrl"),
+                    tracking.trackingUrl("videostatsWatchtimeUrl"),
+                )
+            }
+
+            override suspend fun ping(url: String, parameters: Map<String, String>): Boolean {
+                if (!active()) return false
+                return sendYouTubeListenPing(client, url, parameters, buildMap {
+                    put(HttpHeaders.Cookie, initial.cookie)
+                    put(HttpHeaders.Authorization, KmpSha1.sapisidHash(initial.sapisid, profile.baseUrl, currentEpochMillis() / 1000L))
+                    put("X-Goog-AuthUser", "0")
+                    put("X-Goog-Api-Format-Version", "1")
+                    put("X-Origin", profile.baseUrl)
+                    put(HttpHeaders.Referrer, profile.baseUrl + "/")
+                    put(HttpHeaders.UserAgent, profile.userAgent)
+                    put("X-YouTube-Client-Name", profile.clientId.toString())
+                    put("X-YouTube-Client-Version", profile.version)
+                    put(HttpHeaders.CacheControl, "no-cache")
+                    visitorData?.let { put("X-Goog-Visitor-Id", it) }
+                })
+            }
+        }
+    }
+
     override suspend fun searchItems(query: String): List<MusicCatalogItem> = searchItems(query, null)
 
     override suspend fun searchItems(query: String, params: String?): List<MusicCatalogItem> {
@@ -426,6 +474,7 @@ class InnerTubeCatalog(private val httpClient: HttpClient, private val preferHls
         closed = true
         visitorData = null
         resolvedSourceCache.clear()
+        listenClient?.close()
         httpClient.close()
     }
 

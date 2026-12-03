@@ -966,6 +966,7 @@ private object MusicLibraryJson {
             hideExplicit = obj.bool("hideExplicit") ?: d.hideExplicit,
             hideVideo = obj.bool("hideVideo") ?: d.hideVideo,
             topLength = (obj.int("topLength") ?: d.topLength).coerceIn(10, 200),
+            youtubeListenHistoryEnabled = obj.bool("youtubeListenHistoryEnabled") ?: d.youtubeListenHistoryEnabled,
             pauseListenHistory = obj.bool("pauseListenHistory") ?: d.pauseListenHistory,
             pauseSearchHistory = obj.bool("pauseSearchHistory") ?: d.pauseSearchHistory,
             enableHapticFeedback = obj.bool("enableHapticFeedback") ?: d.enableHapticFeedback,
@@ -1026,6 +1027,7 @@ private object MusicLibraryJson {
         put("hideExplicit", s.hideExplicit)
         put("hideVideo", s.hideVideo)
         put("topLength", s.topLength)
+        put("youtubeListenHistoryEnabled", s.youtubeListenHistoryEnabled)
         put("pauseListenHistory", s.pauseListenHistory)
         put("pauseSearchHistory", s.pauseSearchHistory)
         put("enableHapticFeedback", s.enableHapticFeedback)

@@ -47,6 +47,11 @@ import moe.rukamori.archivetune.stream.StreamAudioQuality
 import moe.rukamori.archivetune.stream.StreamClientPreference
 import moe.rukamori.archivetune.stream.YtDlpException
 import moe.rukamori.archivetune.stream.YtDlpFailure
+import moe.rukamori.archivetune.innertube.utils.youtubeLoginCookieValue
+import moe.rukamori.archivetune.playback.api.YouTubeListenEndpoints
+import moe.rukamori.archivetune.playback.api.YouTubeListenTransport
+import moe.rukamori.archivetune.playback.api.sendYouTubeListenPing
+import moe.rukamori.archivetune.playback.api.youtubeListenHeaders
 import java.io.File
 import java.net.URI
 import java.util.Locale
@@ -131,6 +136,47 @@ class ArchiveTuneJvmClient(
     fun bindSessionProvider(provider: DesktopSessionProvider?) {
         sessionProvider = provider
         applyProvidedSession()
+    }
+
+    private val listenClient = lazy {
+        io.ktor.client.HttpClient(io.ktor.client.engine.okhttp.OkHttp) {
+            followRedirects = false
+            install(io.ktor.client.plugins.HttpTimeout) { requestTimeoutMillis = 10_000 }
+            engine {
+                config {
+                    proxy(YouTube.proxy)
+                    addInterceptor(NetworkGatekeeper)
+                }
+            }
+        }
+    }
+
+    fun closeYouTubeListenClient() {
+        if (listenClient.isInitialized()) listenClient.value.close()
+    }
+
+    fun newYouTubeListenTransport(enabled: () -> Boolean): YouTubeListenTransport? {
+        val initial = authState
+        val cookie = initial.cookie ?: return null
+        val sapisid = youtubeLoginCookieValue(cookie) ?: return null
+        val profile = YouTubeClient.WEB_REMIX
+        fun active() = enabled() && authState.cookie == cookie && authState.dataSyncId == initial.dataSyncId
+        return object : YouTubeListenTransport {
+            override suspend fun endpoints(videoId: String): YouTubeListenEndpoints? {
+                if (!active()) return null
+                val tracking = YouTube.player(videoId = videoId, client = profile, authState = initial)
+                    .getOrNull()?.playbackTracking ?: return null
+                return YouTubeListenEndpoints(tracking.videostatsPlaybackUrl?.baseUrl, tracking.videostatsWatchtimeUrl?.baseUrl)
+            }
+
+            override suspend fun ping(url: String, parameters: Map<String, String>): Boolean {
+                if (!active()) return false
+                return sendYouTubeListenPing(listenClient.value, url, parameters, youtubeListenHeaders(
+                    cookie, sapisid, profile.clientId, profile.clientVersion, profile.userAgent,
+                    initial.visitorData, initial.dataSyncId?.substringBefore("||")?.takeIf { "||" in initial.dataSyncId.orEmpty() && it.isNotBlank() },
+                ))
+            }
+        }
     }
 
     suspend fun search(

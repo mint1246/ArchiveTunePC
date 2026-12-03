@@ -975,6 +975,11 @@ fun DesktopSettingsPanel(
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.large) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 ToggleRow(
+                    "Sync listening to YouTube Music",
+                    settings.youtubeListenHistoryEnabled,
+                    Icons.Rounded.BarChart,
+                ) { enabled -> update { it.copy(youtubeListenHistoryEnabled = enabled) } }
+                ToggleRow(
                     "Count party listening",
                     settings.countPartyListeningInStatistics,
                     Icons.Rounded.BarChart,

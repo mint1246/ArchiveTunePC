@@ -95,6 +95,14 @@ class MusicController(
 
     private val lifecycle = SdkLifecycle.forScope(scope)
     private val applicationScope = lifecycle.scope()
+    private var youtubeListenRepeat = 0L
+    private val youtubeListenClock = kotlin.time.TimeSource.Monotonic.markNow()
+    private fun youtubeListenEnabled(): Boolean = libraryController?.state?.value?.settings?.let {
+        it.youtubeListenHistoryEnabled && !it.pauseListenHistory
+    } == true
+    private val youtubeListenReporter = moe.rukamori.archivetune.playback.api.YouTubeListenReporter(applicationScope) {
+        catalog.newYouTubeListenTransport(::youtubeListenEnabled)
+    }
     private val playbackQueue = PlaybackQueue()
     private val browseCache = lifecycle.register(
         DiscoveryContentCache<MusicBrowsePage>(
@@ -208,6 +216,15 @@ class MusicController(
             var lastPresencePlaying = false
             playback.collect { transport ->
                 val settings = libraryController?.state?.value?.settings ?: MusicSettings()
+                youtubeListenReporter.sample(
+                    sessionKey = playbackGeneration to youtubeListenRepeat,
+                    videoId = transport.track?.takeIf { it.localFilePath == null }?.id,
+                    positionMs = transport.positionMs,
+                    nowMs = youtubeListenClock.elapsedNow().inWholeMilliseconds,
+                    playing = transport.isPlaying && !transport.isBuffering && !transport.ended,
+                    eligible = youtubeListenEnabled(),
+                    speed = playbackOptions.value.speed,
+                )
                 if (transport.isPlaying) {
                     if (!transport.isBuffering) {
                         startupContentionGate.markReady()
@@ -257,6 +274,8 @@ class MusicController(
                         sleepTimer.clear()
                         mutablePlaybackOptions.update { it.copy(sleepAfterCurrent = false) }
                     } else if (playbackQueue.repeatMode == RepeatMode.ONE) {
+                        youtubeListenRepeat++
+                        youtubeListenReporter.discontinuity()
                         player.seekTo(0)
                         player.play()
                     } else {
@@ -1047,7 +1066,10 @@ class MusicController(
     }
 
     fun seekTo(positionMs: Long) {
-        if (!lifecycle.isClosed && state.value.resolvingTrackId == null) player.seekTo(positionMs.coerceAtLeast(0))
+        if (!lifecycle.isClosed && state.value.resolvingTrackId == null) {
+            youtubeListenReporter.discontinuity()
+            player.seekTo(positionMs.coerceAtLeast(0))
+        }
     }
 
     fun toggleFavorite(track: MusicTrack) {

@@ -558,6 +558,7 @@ class VlcjPlaybackController(
                 it.copy(
                     positionMs = safePosition,
                     bufferedPositionMs = maxOf(it.bufferedPositionMs, safePosition),
+                    seekRevision = it.seekRevision + 1,
                 )
             }
             player?.controls()?.setTime(safePosition)
@@ -2195,6 +2196,7 @@ class VlcjPlaybackController(
             recoveryAttemptedMediaId = null
             prematureFinishRetriedMediaId = null
         }
+        if (reason != TransitionReason.RETRY) _state.update { it.copy(mediaRevision = it.mediaRevision + 1) }
         _events.tryEmit(PlaybackEvent.MediaTransition(previous, current, reason))
     }
 

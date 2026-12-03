@@ -46,7 +46,10 @@ private object IosServices {
             requestTimeoutMillis = 30_000
             socketTimeoutMillis = 30_000
         }
-    }, preferHls = true)
+    }, preferHls = true, listenClient = HttpClient(Darwin) {
+        followRedirects = false
+        install(HttpTimeout) { requestTimeoutMillis = 10_000 }
+    })
     private val engine = AvFoundationPlaybackEngine()
     private val library = MusicLibrary(IosMusicStore(), scope)
     private val lyrics = LyricsController(AndroidLyricsRepository(HttpClient(Darwin) {

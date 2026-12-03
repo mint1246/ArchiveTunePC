@@ -16,6 +16,7 @@ dependencies {
     implementation(project(":morideobfuscator:jvm"))
     implementation(libs.okhttp)
     implementation(libs.ktor.client.core)
+    implementation(libs.ktor.client.okhttp)
     api(project(":lyrics:betterlyrics"))
     api(project(":lyrics:kugou"))
     api(project(":lyrics:lrclib"))

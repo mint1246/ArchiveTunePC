@@ -995,6 +995,15 @@ private fun PrivacySettingsPage(controller: MusicController, settings: MusicSett
         item { AndroidPreferenceGroupHeader("Listen History") }
         item {
             AndroidSwitchPreference(
+                title = "Sync listening to YouTube Music",
+                subtitle = "Send listening history and playback progress when signed in",
+                checked = settings.youtubeListenHistoryEnabled,
+                icon = Res.drawable.history,
+                onCheckedChange = { v -> controller.updateSettings { it.copy(youtubeListenHistoryEnabled = v) } },
+            )
+        }
+        item {
+            AndroidSwitchPreference(
                 title = "Pause listen history",
                 subtitle = "Stop recording recent tracks and listening statistics",
                 checked = settings.pauseListenHistory,
