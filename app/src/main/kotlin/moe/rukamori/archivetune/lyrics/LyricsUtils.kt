@@ -599,6 +599,7 @@ object LyricsUtils {
 
     private fun isEscapedTtml(lyrics: String): Boolean {
         val trimmed = lyrics.trimStart()
+        if (trimmed.startsWith("<")) return false
         return trimmed.startsWith("&lt;tt", ignoreCase = true) ||
             trimmed.contains("&lt;tt", ignoreCase = true) ||
             trimmed.contains("http://www.w3.org/ns/ttml", ignoreCase = true) &&

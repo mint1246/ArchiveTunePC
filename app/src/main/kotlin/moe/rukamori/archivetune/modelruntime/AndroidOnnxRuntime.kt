@@ -103,6 +103,7 @@ class AndroidOnnxRuntime(
     fun createAcceleratedSession(
         model: File,
         contract: AndroidOnnxModelContract? = null,
+        enableArenaAndThreads: Boolean = false,
     ): AndroidOnnxSession {
         require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
         val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
@@ -147,7 +148,7 @@ class AndroidOnnxRuntime(
                 val options = OrtSession.SessionOptions()
                 val attemptStarted = System.nanoTime()
                 try {
-                    configureCommonOptions(options, allowDefaultCpuFallback)
+                    configureCommonOptions(options, allowDefaultCpuFallback, enableArenaAndThreads)
                     configureProvider(options, provider, webGpuEpDevices)
                     if (addXnnpackFallback) configureProvider(options, AndroidOnnxProvider.XNNPACK, webGpuEpDevices)
                     val session = environment.createSession(model.absolutePath, options)
@@ -201,6 +202,43 @@ class AndroidOnnxRuntime(
         throw AndroidOnnxNoAcceleratorException(diagnostics)
     }
 
+    /**
+     * Lightweight CPU/XNNPACK session for small auxiliary models (e.g. Mini-Jev link scorer and
+     * ReNikud Hebrew G2P) where GPU shader compilation would cost more than the entire inference.
+     */
+    fun createFastCpuSession(
+        model: File,
+        contract: AndroidOnnxModelContract? = null,
+    ): OrtSession {
+        require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
+        val environment = OrtEnvironment.getEnvironment()
+        val available = OrtEnvironment.getAvailableProviders()
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val options = OrtSession.SessionOptions()
+        try {
+            options.setMemoryPatternOptimization(true)
+            options.setCPUArenaAllocator(true)
+            options.setInterOpNumThreads(1)
+            options.setIntraOpNumThreads(threads)
+            options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
+            if (OrtProvider.XNNPACK in available) {
+                runCatching {
+                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+            }
+            val session = environment.createSession(model.absolutePath, options)
+            val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
+            val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
+            if (missingInputs.isNotEmpty() || missingOutputs.isNotEmpty()) {
+                session.close()
+                error("Unexpected ONNX graph contract; missing inputs=$missingInputs outputs=$missingOutputs")
+            }
+            return session
+        } finally {
+            options.close()
+        }
+    }
+
     private fun publishDiagnostics(
         version: String?,
         abi: String,
@@ -221,11 +259,18 @@ class AndroidOnnxRuntime(
     private fun configureCommonOptions(
         options: OrtSession.SessionOptions,
         allowDefaultCpuFallback: Boolean,
+        enableArenaAndThreads: Boolean,
     ) {
-        options.setMemoryPatternOptimization(false)
-        options.setCPUArenaAllocator(false)
+        options.setMemoryPatternOptimization(enableArenaAndThreads)
+        options.setCPUArenaAllocator(enableArenaAndThreads)
         options.setInterOpNumThreads(1)
-        options.setIntraOpNumThreads(1)
+        val intraThreads =
+            if (enableArenaAndThreads) {
+                Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            } else {
+                1
+            }
+        options.setIntraOpNumThreads(intraThreads)
         if (!allowDefaultCpuFallback) options.addConfigEntry(DISABLE_CPU_FALLBACK_KEY, "1")
         options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
     }

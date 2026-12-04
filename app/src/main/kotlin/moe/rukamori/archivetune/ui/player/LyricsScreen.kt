@@ -65,6 +65,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,9 +103,11 @@ import coil3.size.Size
 import coil3.toBitmap
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalDatabase
 import moe.rukamori.archivetune.LocalPlayerConnection
@@ -135,7 +138,9 @@ import moe.rukamori.archivetune.constants.ShowLyricsPlayerControlsKey
 import moe.rukamori.archivetune.db.entities.LyricsEntity
 import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.models.MediaMetadata
+import moe.rukamori.archivetune.lyrics.LyricsUtils
 import moe.rukamori.archivetune.lyrics.PreparedLyrics
+import moe.rukamori.archivetune.lyrics.ai.AndroidLyricsAlignmentState
 import moe.rukamori.archivetune.ui.component.LocalMenuState
 import moe.rukamori.archivetune.ui.component.LyricsEnhanced
 import moe.rukamori.archivetune.ui.component.LyricsV2
@@ -254,14 +259,25 @@ fun LyricsScreen(
                 }
             }
         }
-    val lyricsHelper =
+    val lyricsEntryPoint =
         remember(context) {
-            EntryPointAccessors
-                .fromApplication(
-                    context.applicationContext,
-                    moe.rukamori.archivetune.di.LyricsHelperEntryPoint::class.java,
-                ).lyricsHelper()
+            EntryPointAccessors.fromApplication(
+                context.applicationContext,
+                moe.rukamori.archivetune.di.LyricsHelperEntryPoint::class.java,
+            )
         }
+    val lyricsHelper = remember(lyricsEntryPoint) { lyricsEntryPoint.lyricsHelper() }
+    val lyricsAligner = remember(lyricsEntryPoint) { lyricsEntryPoint.lyricsAligner() }
+    val alignmentState by lyricsAligner.state.collectAsStateWithLifecycle()
+    val alignScope = rememberCoroutineScope()
+    var alignJob by remember(mediaMetadata.id) { mutableStateOf<Job?>(null) }
+    DisposableEffect(mediaMetadata.id) {
+        onDispose {
+            alignJob?.cancel()
+            alignJob = null
+            lyricsAligner.resetStateIfFor(mediaMetadata.id)
+        }
+    }
     val neuralChordAnalyzer =
         remember(context.applicationContext) {
             AndroidNeuralChordAnalyzer(context.applicationContext)
@@ -482,6 +498,52 @@ fun LyricsScreen(
         }
     }
 
+    val currentRawLyrics = currentLyrics?.lyrics.orEmpty()
+    val hasAlignableLyrics = LyricsUtils.hasMeaningfulLyricsContent(currentRawLyrics)
+    val hasWordTiming =
+        remember(currentRawLyrics) {
+            currentRawLyrics.contains("<span", ignoreCase = true) ||
+                currentRawLyrics.contains("itunes:timing=\"Word\"", ignoreCase = true)
+        }
+    val isAligningCurrent =
+        (alignmentState as? AndroidLyricsAlignmentState.Aligning)?.mediaId == mediaMetadata.id
+    val currentAlignError =
+        (alignmentState as? AndroidLyricsAlignmentState.Error)?.takeIf { it.mediaId == mediaMetadata.id }?.message
+
+    val triggerAlignment: (Boolean) -> Unit = { forceRecompute ->
+        if (isAligningCurrent) {
+            alignJob?.cancel()
+            alignJob = null
+            lyricsAligner.resetStateIfFor(mediaMetadata.id)
+        } else if (hasAlignableLyrics) {
+            val targetMediaId = mediaMetadata.id
+            val targetMediaItem = playerConnection.player.currentMediaItem
+            val targetLyrics = currentRawLyrics
+            alignJob?.cancel()
+            alignJob =
+                alignScope.launch {
+                    val result =
+                        lyricsAligner.alignToTtml(
+                            mediaId = targetMediaId,
+                            mediaItem = targetMediaItem,
+                            rawLyrics = targetLyrics,
+                            forceRecompute = forceRecompute,
+                        )
+                    result.onSuccess { alignedTtml ->
+                        withContext(Dispatchers.IO) {
+                            database.query {
+                                replaceLyrics(
+                                    id = targetMediaId,
+                                    lyrics = alignedTtml,
+                                    source = LyricsEntity.Source.USER_SELECTION.value,
+                                )
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
     val showLyricsMenu: (Boolean) -> Unit = { initialShowSearch ->
         menuState.show {
             LyricsMenu(
@@ -492,6 +554,9 @@ fun LyricsScreen(
                 showPlayerControlsState = showPlayerControlsState,
                 onShowPlayerControlsChange = onShowPlayerControlsChange,
                 initialShowSearch = initialShowSearch,
+                onAlignClick = if (hasAlignableLyrics || isAligningCurrent) ({ triggerAlignment(hasWordTiming) }) else null,
+                isAligning = isAligningCurrent,
+                hasWordTiming = hasWordTiming,
                 onDismiss = menuState::dismiss,
             )
         }
@@ -545,6 +610,13 @@ fun LyricsScreen(
                 lyricsSourceLabel = lyricsSourceLabel,
                 chordsSelected = showChords,
                 onChordsClick = { showChords = !showChords },
+                showAlignButton = hasAlignableLyrics || isAligningCurrent,
+                isAligning = isAligningCurrent,
+                hasWordTiming = hasWordTiming,
+                onAlignClick = {
+                    hapticClick()
+                    triggerAlignment(hasWordTiming)
+                },
                 onSearchLyricsClick = { showLyricsMenu(true) },
                 onMoreClick = { showLyricsMenu(false) },
                 onDismissClick = onBackClick,
@@ -553,6 +625,74 @@ fun LyricsScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 24.dp),
             )
+
+            val activeAlignState = (alignmentState as? AndroidLyricsAlignmentState.Aligning)?.takeIf { it.mediaId == mediaMetadata.id }
+            if (activeAlignState != null) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(foregroundColor.copy(alpha = 0.12f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularWavyProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = foregroundColor,
+                    )
+                    Text(
+                        text = activeAlignState.stage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = foregroundColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            alignJob?.cancel()
+                            alignJob = null
+                            lyricsAligner.resetStateIfFor(mediaMetadata.id)
+                        },
+                    ) {
+                        Text("Cancel", color = foregroundColor)
+                    }
+                }
+            } else if (currentAlignError != null) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x55B3261E))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = currentAlignError,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.TextButton(
+                        onClick = { triggerAlignment(true) },
+                    ) {
+                        Text("Retry", color = Color.White)
+                    }
+                    androidx.compose.material3.TextButton(
+                        onClick = { lyricsAligner.resetStateIfFor(mediaMetadata.id) },
+                    ) {
+                        Text("Dismiss", color = Color.White.copy(alpha = 0.8f))
+                    }
+                }
+            }
 
             if (orientation == Configuration.ORIENTATION_LANDSCAPE && showPlayerControls) {
                 val landscapeChordWidth =
@@ -1001,6 +1141,10 @@ private fun AppleMusicTrackHeader(
     lyricsSourceLabel: String?,
     chordsSelected: Boolean,
     onChordsClick: () -> Unit,
+    showAlignButton: Boolean,
+    isAligning: Boolean,
+    hasWordTiming: Boolean,
+    onAlignClick: () -> Unit,
     onSearchLyricsClick: () -> Unit,
     onMoreClick: () -> Unit,
     onDismissClick: () -> Unit,
@@ -1080,6 +1224,22 @@ private fun AppleMusicTrackHeader(
         }
 
         Spacer(modifier = Modifier.width(12.dp))
+
+        if (showAlignButton) {
+            AppleMusicHeaderIconButton(
+                iconRes = R.drawable.auto_awesome,
+                contentDescription =
+                    when {
+                        isAligning -> "Cancel alignment"
+                        hasWordTiming -> "Re-align lyrics"
+                        else -> "Align lyrics"
+                    },
+                foregroundColor = if (isAligning) foregroundColor else foregroundColor.copy(alpha = 0.82f),
+                onClick = onAlignClick,
+            )
+
+            Spacer(modifier = Modifier.width(4.dp))
+        }
 
         AppleMusicHeaderIconButton(
             iconRes = R.drawable.graphic_eq,

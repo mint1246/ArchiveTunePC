@@ -496,6 +496,8 @@ dependencies {
 
     implementation(libs.webkit)
     implementation(libs.ktor.client.core)
+    implementation(libs.jsoup)
+    implementation(libs.okhttp)
     implementation(libs.ktor.client.okhttp)
     implementation(libs.ktor.serialization.json)
     implementation(libs.ktor.client.websockets)

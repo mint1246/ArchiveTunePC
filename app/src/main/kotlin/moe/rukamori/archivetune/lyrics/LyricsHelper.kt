@@ -11,7 +11,12 @@ import android.content.Context
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import moe.rukamori.archivetune.constants.EnablePaxsenixLyricsKey
 import moe.rukamori.archivetune.constants.LyricsProviderOrderKey
 import moe.rukamori.archivetune.constants.PaxsenixApiKeyKey
@@ -39,6 +44,8 @@ class LyricsHelper
         @ApplicationContext private val context: Context,
         private val networkConnectivity: NetworkConnectivityObserver,
     ) {
+        private val webAiProvider = WebAiLyricsProvider(context)
+
         private val baseProviders =
             listOf(
                 BetterLyricsProvider,
@@ -54,6 +61,7 @@ class LyricsHelper
                 PaxsenixMusixmatchLyricsProvider,
                 YouTubeSubtitleLyricsProvider,
                 YouTubeLyricsProvider,
+                webAiProvider,
             )
 
         private val requestCache = LyricsRequestCache()
@@ -98,7 +106,20 @@ class LyricsHelper
                     GlobalLog.append(Log.WARN, "LyricsHelper", "Network unavailable, aborting lyrics fetch")
                     LYRICS_NOT_FOUND
                 } else {
-                    fetchCoordinator.fetchOrdered(providers, mediaMetadata.toQuery())
+                    val query = mediaMetadata.toQuery()
+                    val standardProviders = providers.filterNot { it === webAiProvider }
+                    val includeWebAi = providers.any { it === webAiProvider }
+                    val standardResult =
+                        if (standardProviders.isNotEmpty()) {
+                            fetchCoordinator.fetchOrdered(standardProviders, query)
+                        } else {
+                            LYRICS_NOT_FOUND
+                        }
+                    if (isMeaningfulLyrics(standardResult) || !includeWebAi) {
+                        standardResult
+                    } else {
+                        fetchWebAiFallback(query)
+                    }
                 }
             }
         }
@@ -159,18 +180,38 @@ class LyricsHelper
                     forceRefresh = forceRefresh,
                 ) {
                     fetchedFresh = true
-                    fetchCoordinator.searchAll(
-                        providers = providers,
-                        query =
-                            LyricsQuery(
-                                mediaId = mediaId,
-                                title = songTitle,
-                                artists = songArtists,
-                                album = songAlbum,
-                                duration = duration,
-                            ),
-                        onProviderUpdate = onProviderUpdate,
-                    )
+                    val query =
+                        LyricsQuery(
+                            mediaId = mediaId,
+                            title = songTitle,
+                            artists = songArtists,
+                            album = songAlbum,
+                            duration = duration,
+                        )
+                    val webAiIndex = providers.indexOfFirst { it === webAiProvider }
+                    val standardIndexed = providers.mapIndexedNotNull { idx, p -> if (p === webAiProvider) null else idx to p }
+                    supervisorScope {
+                        val standardDeferred =
+                            async {
+                                fetchCoordinator.searchAll(
+                                    providers = standardIndexed.map { it.second },
+                                    query = query,
+                                    onProviderUpdate = { update ->
+                                        val mappedIdx = standardIndexed.getOrNull(update.providerIndex)?.first ?: update.providerIndex
+                                        onProviderUpdate(update.copy(providerIndex = mappedIdx))
+                                    },
+                                )
+                            }
+                        val webAiDeferred =
+                            if (webAiIndex >= 0) {
+                                async(Dispatchers.IO) {
+                                    searchWebAiProvider(webAiIndex, query, onProviderUpdate)
+                                }
+                            } else {
+                                null
+                            }
+                        standardDeferred.await() + webAiDeferred?.await().orEmpty()
+                    }
                 }
 
             if (!fetchedFresh) {
@@ -226,6 +267,7 @@ class LyricsHelper
                     PreferredLyricsProvider.PAXSENIX_SPOTIFY to PaxsenixSpotifyLyricsProvider,
                     PreferredLyricsProvider.PAXSENIX_MUSIXMATCH to PaxsenixMusixmatchLyricsProvider,
                     PreferredLyricsProvider.UNISON to UnisonLyricsProvider,
+                    PreferredLyricsProvider.WEB_AI to webAiProvider,
                 )
             val userOrdered = orderedEnums.mapNotNull { providerMap[it] }
             val rest = baseProviders.filterNot { it in userOrdered }
@@ -259,7 +301,87 @@ class LyricsHelper
                 duration = duration,
             )
 
+        private suspend fun fetchWebAiFallback(query: LyricsQuery): String =
+            try {
+                withTimeout(WEB_AI_TIMEOUT_MS) {
+                    webAiProvider
+                        .getLyrics(query.mediaId, query.title, query.artists, query.album, query.duration)
+                        .fold(
+                            onSuccess = { normalizeForLookup(it) },
+                            onFailure = { LYRICS_NOT_FOUND },
+                        )
+                }
+            } catch (_: TimeoutCancellationException) {
+                GlobalLog.append(Log.WARN, "LyricsHelper", "${webAiProvider.name} timed out during automatic lookup")
+                LYRICS_NOT_FOUND
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                reportException(error)
+                LYRICS_NOT_FOUND
+            }
+
+        private suspend fun searchWebAiProvider(
+            providerIndex: Int,
+            query: LyricsQuery,
+            onProviderUpdate: (LyricsProviderSearchUpdate) -> Unit,
+        ): List<LyricsResult> {
+            if (!isNetworkAvailable()) {
+                onProviderUpdate(
+                    LyricsProviderSearchUpdate(
+                        providerIndex = providerIndex,
+                        providerName = webAiProvider.name,
+                        status = LyricsProviderSearchStatus.FAILED,
+                    ),
+                )
+                return emptyList()
+            }
+            return try {
+                withTimeout(WEB_AI_TIMEOUT_MS) {
+                    val found =
+                        webAiProvider
+                            .getLyrics(query.mediaId, query.title, query.artists, query.album, query.duration)
+                            .getOrNull()
+                            ?.let(::normalizeForLookup)
+                            ?.takeIf(::isMeaningfulLyrics)
+                    val results = if (found != null) listOf(LyricsResult(webAiProvider.name, found)) else emptyList()
+                    onProviderUpdate(
+                        LyricsProviderSearchUpdate(
+                            providerIndex = providerIndex,
+                            providerName = webAiProvider.name,
+                            status = if (results.isNotEmpty()) LyricsProviderSearchStatus.FOUND else LyricsProviderSearchStatus.NO_MATCH,
+                            results = results,
+                        ),
+                    )
+                    results
+                }
+            } catch (_: TimeoutCancellationException) {
+                GlobalLog.append(Log.WARN, "LyricsHelper", "${webAiProvider.name} timed out during lyrics search")
+                onProviderUpdate(
+                    LyricsProviderSearchUpdate(
+                        providerIndex = providerIndex,
+                        providerName = webAiProvider.name,
+                        status = LyricsProviderSearchStatus.TIMED_OUT,
+                    ),
+                )
+                emptyList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                reportException(error)
+                onProviderUpdate(
+                    LyricsProviderSearchUpdate(
+                        providerIndex = providerIndex,
+                        providerName = webAiProvider.name,
+                        status = LyricsProviderSearchStatus.FAILED,
+                    ),
+                )
+                emptyList()
+            }
+        }
+
         companion object {
+            private const val WEB_AI_TIMEOUT_MS = 120_000L
             private val paxsenixProviders =
                 setOf(
                     PaxsenixAppleMusicLyricsProvider,

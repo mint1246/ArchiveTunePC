@@ -135,6 +135,9 @@ fun LyricsMenu(
     showPlayerControlsState: State<Boolean>,
     onShowPlayerControlsChange: (Boolean) -> Unit,
     initialShowSearch: Boolean = false,
+    onAlignClick: (() -> Unit)? = null,
+    isAligning: Boolean = false,
+    hasWordTiming: Boolean = false,
     onDismiss: () -> Unit,
     viewModel: LyricsMenuViewModel = hiltViewModel(),
 ) {
@@ -761,6 +764,38 @@ fun LyricsMenu(
                         ),
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                 )
+                if (onAlignClick != null && (isTranslateEnabled || isAligning)) {
+                    NewMenuItem(
+                        leadingContent = {
+                            Icon(
+                                painter = painterResource(R.drawable.auto_awesome),
+                                contentDescription = null,
+                            )
+                        },
+                        headlineContent = {
+                            Text(
+                                when {
+                                    isAligning -> "Cancel alignment"
+                                    hasWordTiming -> "Re-align lyrics"
+                                    else -> "Align lyrics"
+                                },
+                            )
+                        },
+                        supportingContent = {
+                            Text("Word-by-word & dual-vocal sync via on-device AI")
+                        },
+                        onClick = {
+                            onDismiss()
+                            onAlignClick()
+                        },
+                        modifier =
+                            Modifier.padding(
+                                start = 8.dp,
+                                end = 8.dp,
+                                bottom = 4.dp,
+                            ),
+                    )
+                }
                 NewMenuItem(
                     headlineContent = {
                         Text(stringResource(R.string.show_lyrics_player_controls))

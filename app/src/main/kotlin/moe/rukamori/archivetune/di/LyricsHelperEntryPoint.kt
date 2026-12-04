@@ -11,9 +11,11 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import moe.rukamori.archivetune.lyrics.LyricsHelper
+import moe.rukamori.archivetune.lyrics.ai.AndroidLyricsAligner
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 interface LyricsHelperEntryPoint {
     fun lyricsHelper(): LyricsHelper
+    fun lyricsAligner(): AndroidLyricsAligner
 }

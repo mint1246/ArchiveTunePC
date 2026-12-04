@@ -81,6 +81,7 @@ import moe.rukamori.archivetune.constants.EnablePaxsenixMusixmatchLyricsKey
 import moe.rukamori.archivetune.constants.EnablePaxsenixSpotifyLyricsKey
 import moe.rukamori.archivetune.constants.EnableSimpMusicLyricsKey
 import moe.rukamori.archivetune.constants.EnableUnisonLyricsKey
+import moe.rukamori.archivetune.constants.EnableWebAiLyricsKey
 import moe.rukamori.archivetune.constants.EnableYouLyPlusLyricsKey
 import moe.rukamori.archivetune.constants.LyricsClickKey
 import moe.rukamori.archivetune.constants.LyricsLineBlurKey
@@ -191,6 +192,7 @@ fun LyricsSettings(
             defaultValue = true,
         )
     val (enableUnisonLyrics, onEnableUnisonLyricsChange) = rememberPreference(key = EnableUnisonLyricsKey, defaultValue = true)
+    val (enableWebAiLyrics, onEnableWebAiLyricsChange) = rememberPreference(key = EnableWebAiLyricsKey, defaultValue = true)
     val (providerOrderStr, onProviderOrderStrChange) =
         rememberPreference(
             key = LyricsProviderOrderKey,
@@ -620,6 +622,16 @@ fun LyricsSettings(
             }
 
             item {
+                SwitchPreference(
+                    title = { Text("Web Search + AI") },
+                    description = "Search web lyrics and extract locally on-device via Dawn WebGPU",
+                    icon = { Icon(painterResource(R.drawable.auto_awesome), null) },
+                    checked = enableWebAiLyrics,
+                    onCheckedChange = onEnableWebAiLyricsChange,
+                )
+            }
+
+            item {
                 PreferenceEntry(
                     title = { Text(stringResource(R.string.set_first_lyrics_provider)) },
                     description = providerOrder.firstOrNull()?.displayName(),
@@ -720,6 +732,7 @@ private fun PreferredLyricsProvider.displayName(): String =
         PreferredLyricsProvider.PAXSENIX_SPOTIFY -> stringResource(R.string.paxsenix_spotify)
         PreferredLyricsProvider.PAXSENIX_MUSIXMATCH -> stringResource(R.string.paxsenix_musixmatch)
         PreferredLyricsProvider.UNISON -> "Unison"
+        PreferredLyricsProvider.WEB_AI -> "Web Search + AI"
     }
 
 @Composable
