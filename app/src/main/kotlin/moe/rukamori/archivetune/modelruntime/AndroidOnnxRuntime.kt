@@ -8,13 +8,18 @@
 package moe.rukamori.archivetune.modelruntime
 
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtEpDevice
+import ai.onnxruntime.OrtHardwareDevice
 import ai.onnxruntime.OnnxTensorLike
 import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.providers.NNAPIFlags
+import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import java.io.File
 import java.util.EnumSet
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +28,7 @@ import timber.log.Timber
 
 enum class AndroidOnnxProvider {
     QNN_HTP,
+    WEBGPU,
     QNN_GPU,
     NNAPI,
     XNNPACK,
@@ -89,22 +95,37 @@ class AndroidOnnxSession internal constructor(
  * model off the GPU/NPU. We first try with the default CPU EP disabled; only if every accelerated
  * + XNNPACK combination still has uncovered nodes do we allow the default CPU EP as a last resort.
  */
-class AndroidOnnxRuntime {
+class AndroidOnnxRuntime(
+    context: Context? = null,
+) {
+    private val appContext = context?.applicationContext
+
     fun createAcceleratedSession(
         model: File,
         contract: AndroidOnnxModelContract? = null,
     ): AndroidOnnxSession {
         require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
         val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        val hasVulkan11 = appContext?.let(::hasVulkan11Support) ?: true
         val environment = OrtEnvironment.getEnvironment()
+        ensureWebGpuPluginRegistered(environment, appContext)
         val available = OrtEnvironment.getAvailableProviders()
+        val webGpuEpDevices = discoverWebGpuEpDevices(environment)
+        val availableProviderNames =
+            buildSet {
+                available.forEach { add(it.name) }
+                if (webGpuEpDevices.isNotEmpty()) add(OrtProvider.WEBGPU.name)
+            }
         val attempts = mutableListOf<AndroidOnnxProviderAttempt>()
         val totalStarted = System.nanoTime()
         for (allowDefaultCpuFallback in listOf(false, true)) {
             for (provider in providerOrder()) {
                 val ortProvider = provider.ortProvider()
-                val platformReason = provider.platformRejectionReason(abi, Build.VERSION.SDK_INT)
-                val providerAvailable = ortProvider in available && platformReason == null
+                val platformReason = provider.platformRejectionReason(abi, Build.VERSION.SDK_INT, hasVulkan11)
+                val providerPackaged =
+                    ortProvider in available ||
+                        (provider == AndroidOnnxProvider.WEBGPU && webGpuEpDevices.isNotEmpty())
+                val providerAvailable = providerPackaged && platformReason == null
                 if (!providerAvailable) {
                     if (!allowDefaultCpuFallback) {
                         attempts +=
@@ -112,9 +133,9 @@ class AndroidOnnxRuntime {
                                 provider = provider,
                                 available = false,
                                 selected = false,
-                                message = if (ortProvider !in available) "not present in packaged ORT" else checkNotNull(platformReason),
+                                message = if (!providerPackaged) "not present in packaged ORT" else checkNotNull(platformReason),
                             )
-                        publishDiagnostics(environment.version, abi, available, attempts, null, totalStarted)
+                        publishDiagnostics(environment.version, abi, availableProviderNames, attempts, null, totalStarted)
                     }
                     continue
                 }
@@ -122,13 +143,13 @@ class AndroidOnnxRuntime {
                 val addXnnpackFallback =
                     provider != AndroidOnnxProvider.XNNPACK &&
                         OrtProvider.XNNPACK in available &&
-                        AndroidOnnxProvider.XNNPACK.platformRejectionReason(abi, Build.VERSION.SDK_INT) == null
+                        AndroidOnnxProvider.XNNPACK.platformRejectionReason(abi, Build.VERSION.SDK_INT, hasVulkan11) == null
                 val options = OrtSession.SessionOptions()
                 val attemptStarted = System.nanoTime()
                 try {
                     configureCommonOptions(options, allowDefaultCpuFallback)
-                    configureProvider(options, provider)
-                    if (addXnnpackFallback) configureProvider(options, AndroidOnnxProvider.XNNPACK)
+                    configureProvider(options, provider, webGpuEpDevices)
+                    if (addXnnpackFallback) configureProvider(options, AndroidOnnxProvider.XNNPACK, webGpuEpDevices)
                     val session = environment.createSession(model.absolutePath, options)
                     val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
                     val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
@@ -147,7 +168,7 @@ class AndroidOnnxRuntime {
                         AndroidOnnxDiagnostics(
                             ortVersion = environment.version,
                             abi = abi.ifBlank { "unknown" },
-                            availableProviders = available.mapTo(linkedSetOf()) { it.name },
+                            availableProviders = availableProviderNames,
                             attempts = attempts.toList(),
                             selectedProvider = provider,
                             sessionCreateMs = elapsedMs(totalStarted),
@@ -169,21 +190,21 @@ class AndroidOnnxRuntime {
                             message = error.rootMessage() + fallbackSuffix,
                             durationMs = elapsedMs(attemptStarted),
                         )
-                    publishDiagnostics(environment.version, abi, available, attempts, null, totalStarted)
+                    publishDiagnostics(environment.version, abi, availableProviderNames, attempts, null, totalStarted)
                     Timber.tag(LOG_TAG).w(error, "provider %s rejected model after %d ms", provider, attempts.last().durationMs)
                 } finally {
                     options.close()
                 }
             }
         }
-        val diagnostics = publishDiagnostics(environment.version, abi, available, attempts, null, totalStarted)
+        val diagnostics = publishDiagnostics(environment.version, abi, availableProviderNames, attempts, null, totalStarted)
         throw AndroidOnnxNoAcceleratorException(diagnostics)
     }
 
     private fun publishDiagnostics(
         version: String?,
         abi: String,
-        available: Set<OrtProvider>,
+        available: Set<String>,
         attempts: List<AndroidOnnxProviderAttempt>,
         selected: AndroidOnnxProvider?,
         startedNanos: Long,
@@ -191,7 +212,7 @@ class AndroidOnnxRuntime {
         AndroidOnnxDiagnostics(
             ortVersion = version,
             abi = abi.ifBlank { "unknown" },
-            availableProviders = available.mapTo(linkedSetOf()) { it.name },
+            availableProviders = available,
             attempts = attempts.toList(),
             selectedProvider = selected,
             sessionCreateMs = elapsedMs(startedNanos),
@@ -212,6 +233,7 @@ class AndroidOnnxRuntime {
     private fun configureProvider(
         options: OrtSession.SessionOptions,
         provider: AndroidOnnxProvider,
+        webGpuEpDevices: List<OrtEpDevice>,
     ) {
         when (provider) {
             AndroidOnnxProvider.QNN_HTP ->
@@ -224,6 +246,23 @@ class AndroidOnnxRuntime {
                         "offload_graph_io_quantization" to "0",
                     ),
                 )
+
+            AndroidOnnxProvider.WEBGPU -> {
+                if (webGpuEpDevices.isNotEmpty()) {
+                    val hardwareGpu =
+                        webGpuEpDevices.firstOrNull { epDevice ->
+                            val hw = epDevice.device
+                            hw.type == OrtHardwareDevice.OrtHardwareDeviceType.GPU &&
+                                !isSoftwareWebGpuAdapter(hw.vendor, hw.metadata.values)
+                        }
+                    if (hardwareGpu == null) {
+                        error("WebGPU only discovered software adapter(s)")
+                    }
+                    options.addExecutionProvider(listOf(hardwareGpu), emptyMap())
+                } else {
+                    options.addWebGPU(emptyMap())
+                }
+            }
 
             AndroidOnnxProvider.QNN_GPU ->
                 options.addQnn(
@@ -244,8 +283,13 @@ class AndroidOnnxRuntime {
 
     companion object {
         private const val LOG_TAG = "OnnxRuntime"
+        private const val WEBGPU_EP_NAME = "WebGpuExecutionProvider"
+        private const val WEBGPU_PLUGIN_LIBRARY = "libonnxruntime_providers_webgpu.so"
+        private const val VULKAN_VERSION_1_1 = 0x401000
         const val DISABLE_CPU_FALLBACK_KEY = "session.disable_cpu_ep_fallback"
         const val INTRA_OP_SPINNING_KEY = "session.intra_op.allow_spinning"
+
+        private val webGpuPluginAttempted = AtomicBoolean(false)
 
         private val _diagnostics =
             MutableStateFlow(
@@ -258,6 +302,50 @@ class AndroidOnnxRuntime {
                 ),
             )
         val diagnostics: StateFlow<AndroidOnnxDiagnostics> = _diagnostics.asStateFlow()
+
+        private fun hasVulkan11Support(context: Context): Boolean =
+            context.packageManager.hasSystemFeature(
+                PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+                VULKAN_VERSION_1_1,
+            )
+
+        private fun ensureWebGpuPluginRegistered(
+            environment: OrtEnvironment,
+            context: Context?,
+        ) {
+            if (!webGpuPluginAttempted.compareAndSet(false, true)) return
+            val nativeLibDir = context?.applicationInfo?.nativeLibraryDir
+            val candidate =
+                nativeLibDir?.let { File(it, WEBGPU_PLUGIN_LIBRARY) }
+                    ?.takeIf(File::isFile)
+                    ?.absolutePath
+                    ?: return
+            runCatching {
+                environment.registerExecutionProviderLibrary(WEBGPU_EP_NAME, candidate)
+                Timber.tag(LOG_TAG).i("Registered WebGPU plugin EP from %s", candidate)
+            }.onFailure { error ->
+                Timber.tag(LOG_TAG).w(error, "Failed to register WebGPU plugin EP from %s", candidate)
+            }
+        }
+
+        private fun discoverWebGpuEpDevices(environment: OrtEnvironment): List<OrtEpDevice> =
+            runCatching {
+                environment.epDevices.filter { it.epName == WEBGPU_EP_NAME }
+            }.getOrDefault(emptyList())
+
+        internal fun isSoftwareWebGpuAdapter(
+            vendor: String?,
+            metadataValues: Collection<String> = emptyList(),
+        ): Boolean {
+            val haystacks = buildList {
+                if (!vendor.isNullOrBlank()) add(vendor)
+                addAll(metadataValues)
+            }
+            return haystacks.any { value ->
+                val lower = value.lowercase()
+                lower.contains("llvmpipe") || lower.contains("swiftshader") || lower.contains("warp")
+            }
+        }
 
         internal fun recordRun(
             provider: AndroidOnnxProvider?,
@@ -278,6 +366,7 @@ class AndroidOnnxRuntime {
         fun providerOrder(): List<AndroidOnnxProvider> =
             listOf(
                 AndroidOnnxProvider.QNN_HTP,
+                AndroidOnnxProvider.WEBGPU,
                 AndroidOnnxProvider.QNN_GPU,
                 AndroidOnnxProvider.NNAPI,
                 AndroidOnnxProvider.XNNPACK,
@@ -288,9 +377,11 @@ class AndroidOnnxRuntime {
             abi: String,
             sdkInt: Int,
             availableProviderNames: Set<String>,
+            hasVulkan11: Boolean = true,
         ): List<AndroidOnnxProvider> =
             providerOrder().filter { provider ->
-                provider.ortProvider().name in availableProviderNames && provider.platformRejectionReason(abi, sdkInt) == null
+                provider.ortProvider().name in availableProviderNames &&
+                    provider.platformRejectionReason(abi, sdkInt, hasVulkan11) == null
             }
     }
 }
@@ -298,6 +389,7 @@ class AndroidOnnxRuntime {
 private fun AndroidOnnxProvider.ortProvider(): OrtProvider =
     when (this) {
         AndroidOnnxProvider.QNN_HTP -> OrtProvider.QNN
+        AndroidOnnxProvider.WEBGPU -> OrtProvider.WEBGPU
         AndroidOnnxProvider.QNN_GPU -> OrtProvider.QNN
         AndroidOnnxProvider.NNAPI -> OrtProvider.NNAPI
         AndroidOnnxProvider.XNNPACK -> OrtProvider.XNNPACK
@@ -306,9 +398,13 @@ private fun AndroidOnnxProvider.ortProvider(): OrtProvider =
 private fun AndroidOnnxProvider.platformRejectionReason(
     abi: String,
     sdkInt: Int,
+    hasVulkan11: Boolean,
 ): String? =
     when {
         this == AndroidOnnxProvider.QNN_HTP && abi != "arm64-v8a" -> "QNN HTP requires arm64-v8a"
+        this == AndroidOnnxProvider.WEBGPU && abi != "arm64-v8a" -> "WebGPU requires arm64-v8a"
+        this == AndroidOnnxProvider.WEBGPU && sdkInt < 29 -> "WebGPU Vulkan requires API 29+"
+        this == AndroidOnnxProvider.WEBGPU && !hasVulkan11 -> "WebGPU requires Vulkan 1.1+"
         this == AndroidOnnxProvider.QNN_GPU && abi != "arm64-v8a" -> "QNN GPU requires arm64-v8a"
         this == AndroidOnnxProvider.NNAPI && sdkInt < 29 -> "NNAPI CPU_DISABLED requires API 29+"
         else -> null

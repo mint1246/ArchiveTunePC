@@ -41,7 +41,7 @@ internal class AndroidNeuralChordAnalyzer(
     context: Context,
     private val modelStore: AndroidChordModelStore =
         AndroidChordModelStore(File(context.applicationContext.noBackupFilesDir, "models")),
-    private val runtime: AndroidOnnxRuntime = AndroidOnnxRuntime(),
+    private val runtime: AndroidOnnxRuntime = AndroidOnnxRuntime(context.applicationContext),
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val decoder = AndroidChordAudioDecoder(appContext)

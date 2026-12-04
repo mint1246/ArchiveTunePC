@@ -406,14 +406,11 @@ dependencies {
     implementation(libs.media3.session)
     implementation(libs.car.app)
     implementation(libs.media3.okhttp)
-    // Microsoft's QNN AAR is built without NNAPI/XNNPACK. ArchiveTune's arm64 runtime is the
-    // same ORT 1.29 Java/native package rebuilt with QNN + NNAPI + XNNPACK in one binary. Runtime
-    // policy is accelerator-first, then XNNPACK for uncovered nodes, then generic CPU last-resort.
-    add("arm64Implementation", "moe.rukamori.archivetune.runtime:onnxruntime-android-accelerated:1.29.0-2")
-    add("universalImplementation", "com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
-    add("armeabiImplementation", "com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
-    add("x86Implementation", "com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
-    add("x86_64Implementation", "com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
+    // Official ONNX Runtime 1.29 Android AAR ships Dawn-backed WebGPU (Vulkan), NNAPI, and
+    // XNNPACK across all ABIs. Runtime policy is accelerator-first (WebGPU -> NNAPI -> XNNPACK,
+    // with QNN still supported if a custom QNN runtime is supplied), pairing accelerated providers
+    // with XNNPACK for uncovered nodes and generic CPU only as a last resort.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
     implementation("androidx.media3:media3-ui:${libs.versions.media3.get()}")
     implementation("androidx.media3:media3-ui-compose:${libs.versions.media3.get()}")
     add("gmsImplementation", libs.media3.cast)

@@ -58,7 +58,7 @@ internal class AndroidStemSeparationCenter(
     context: Context,
     private val cache: AndroidStemCache,
     private val modelStore: AndroidModelStore = AndroidModelStore(File(context.noBackupFilesDir, "models")),
-    private val runtime: AndroidOnnxRuntime = AndroidOnnxRuntime(),
+    private val runtime: AndroidOnnxRuntime = AndroidOnnxRuntime(context.applicationContext),
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val decoder = AndroidStemPcmDecoder(appContext)
