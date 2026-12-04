@@ -101,6 +101,76 @@ object DesktopModels {
                     "notice" to "ARCHIVETUNE_CHORD_NOTICE",
                 ),
         )
+
+    val LYRICS_EXTRACTOR =
+        DesktopModelSpec(
+            id = "lyrics-extractor",
+            manifestKey = "lyricsExtractor",
+            version = "mmbert-lyrics-line-v4-nbits8",
+            file = "mmbert-lyrics-line-v4-nbits8.onnx",
+            size = 143_352_066L,
+            sha256 = "70e96cf296e358b12efe8598e5ed751a4deb000d17452f9519e87bbf808e9b0f",
+            assets =
+                listOf(
+                    DesktopModelAssetSpec(
+                        key = "tokenizer",
+                        file = "mmbert-lyrics-v2.tokenizer.json",
+                        size = 34_363_188L,
+                        sha256 = "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+                    ),
+                ),
+            modelPathEnvironment = "ARCHIVETUNE_LYRICS_MODEL",
+            assetPathEnvironment =
+                mapOf(
+                    "tokenizer" to "ARCHIVETUNE_LYRICS_TOKENIZER",
+                ),
+        )
+
+    val ALIGNER_ZIPA =
+        DesktopModelSpec(
+            id = "lyrics-aligner",
+            manifestKey = "lyricsAligner",
+            version = "zipa-dual-v3-nbits8",
+            file = "zipa-dual-v3-nbits8.onnx",
+            size = 82_308_832L,
+            sha256 = "b1870ed37cc084634abfb93cddc79c04dd77f120f727b4c89c7cc5acdc95ae29",
+            assets =
+                listOf(
+                    DesktopModelAssetSpec(
+                        key = "tokens",
+                        file = "zipa-small-crctc-ns-700k.tokens.txt",
+                        size = 769L,
+                        sha256 = "f8e042a0c9130532b22d03ec7cae2f75a23fbec70c450c31a8efb51787b2b8fe",
+                    ),
+                ),
+            modelPathEnvironment = "ARCHIVETUNE_ZIPA_MODEL",
+            assetPathEnvironment =
+                mapOf(
+                    "tokens" to "ARCHIVETUNE_ZIPA_TOKENS",
+                ),
+        )
+
+    val G2P_RENIKUD =
+        DesktopModelSpec(
+            id = "hebrew-g2p",
+            manifestKey = "hebrewG2p",
+            version = "renikud-onnx-v1",
+            file = "renikud-onnx-v1.onnx",
+            size = 20_620_594L,
+            sha256 = "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca",
+            modelPathEnvironment = "ARCHIVETUNE_RENIKUD_MODEL",
+        )
+
+    val LINK_SCORER =
+        DesktopModelSpec(
+            id = "lyrics-link-scorer",
+            manifestKey = "lyricsLinkScorer",
+            version = "mini-jev-link-v1",
+            file = "mini-jev-link-v1.onnx",
+            size = 3_282_089L,
+            sha256 = "22620917f12eccb0b3a5193ad901d15412e48d5212bbc8b752520c4c6babd5a6",
+            modelPathEnvironment = "ARCHIVETUNE_LINK_SCORER_MODEL",
+        )
 }
 
 data class DesktopModelManifestAsset(
@@ -185,8 +255,10 @@ fun validateDesktopModelManifest(
 }
 
 object DesktopModelRuntime {
-    private const val RUNNER_NAME = "archivetune-model-runner.exe"
-    private const val LEGACY_RUNNER_NAME = "archivetune-stems.exe"
+    private val isWindows = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
+    private val RUNNER_NAME = if (isWindows) "archivetune-model-runner.exe" else "archivetune-model-runner"
+    private val LEGACY_RUNNER_NAME = if (isWindows) "archivetune-stems.exe" else "archivetune-stems"
+    private val ORT_LIB_NAME = if (isWindows) "onnxruntime.dll" else "libonnxruntime.so"
     private val http =
         HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
@@ -358,11 +430,18 @@ object DesktopModelRuntime {
     }
 
     fun configureRunnerEnvironment(builder: ProcessBuilder, runner: Path) {
+        val explicitOrt = System.getenv("ARCHIVETUNE_ONNXRUNTIME")?.takeIf(String::isNotBlank)
+        if (explicitOrt != null) {
+            builder.environment()["ARCHIVETUNE_ONNXRUNTIME"] = explicitOrt
+            return
+        }
         val directory = findRuntimeDirectory(runner) ?: return
-        builder.environment()["ARCHIVETUNE_ONNXRUNTIME"] = directory.resolve("onnxruntime.dll").toString()
-        val existingPath = builder.environment()["PATH"].orEmpty()
-        builder.environment()["PATH"] =
-            directory.toString() + if (existingPath.isBlank()) "" else ";" + existingPath
+        builder.environment()["ARCHIVETUNE_ONNXRUNTIME"] = directory.resolve(ORT_LIB_NAME).toString()
+        val pathVar = if (isWindows) "PATH" else "LD_LIBRARY_PATH"
+        val sep = if (isWindows) ";" else ":"
+        val existingPath = builder.environment()[pathVar].orEmpty()
+        builder.environment()[pathVar] =
+            directory.toString() + if (existingPath.isBlank()) "" else sep + existingPath
     }
 
     private fun explicitBundle(spec: DesktopModelSpec): DesktopModelBundle? {
@@ -456,7 +535,11 @@ object DesktopModelRuntime {
     }
 
     private fun hasRuntime(directory: Path): Boolean =
-        Files.isRegularFile(directory.resolve("onnxruntime.dll")) &&
-            Files.isRegularFile(directory.resolve("DirectML.dll")) &&
-            Files.isRegularFile(directory.resolve("onnxruntime_providers_shared.dll"))
+        if (isWindows) {
+            Files.isRegularFile(directory.resolve("onnxruntime.dll")) &&
+                Files.isRegularFile(directory.resolve("DirectML.dll")) &&
+                Files.isRegularFile(directory.resolve("onnxruntime_providers_shared.dll"))
+        } else {
+            Files.isRegularFile(directory.resolve("libonnxruntime.so"))
+        }
 }

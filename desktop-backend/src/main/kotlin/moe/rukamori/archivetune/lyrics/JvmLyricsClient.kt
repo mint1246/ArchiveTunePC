@@ -72,10 +72,12 @@ data class NamedLyricsProvider(
     val id: String,
     val name: String,
     val provider: JvmLyricsProvider,
+    val aiFallbackOnly: Boolean = false,
 )
 
 enum class LyricsProviderSearchStatus {
     SEARCHING,
+    ON_DEMAND,
     FOUND,
     NO_MATCH,
     TIMED_OUT,
@@ -89,6 +91,7 @@ data class LyricsProviderSearchResult(
     val status: LyricsProviderSearchStatus,
     val document: LyricsDocument? = null,
     val failureMessage: String? = null,
+    val quality: LyricsMatchQuality? = null,
 )
 
 /**
@@ -162,30 +165,89 @@ class JvmLyricsClient(
         request: LyricsRequest,
         providerIds: List<String>? = null,
     ): List<LyricsProviderSearchResult> {
-        val variants = request.normalized().providerQueryVariants()
+        val normalized = request.normalized()
+        val variants = normalized.providerQueryVariants()
         val selected = selectProviders(providerIds)
         return supervisorScope {
             selected.map { provider ->
-                async { searchProvider(provider, variants) }
+                async { searchProvider(provider, normalized, variants) }
             }.awaitAll()
         }
     }
 
+    /**
+     * Automatic track-lookup flow:
+     * 1. Runs all standard (non-AI) enabled providers concurrently and scores each match.
+     * 2. If any standard provider returns HIGH or MEDIUM quality lyrics, AI fallback providers
+     *    are NOT run and are returned as [LyricsProviderSearchStatus.ON_DEMAND] so the user can
+     *    still invoke them manually whenever desired.
+     * 3. If all standard providers miss or are rated LOW quality (e.g., wrong song / duration or
+     *    script mismatch), enabled AI fallback providers run automatically.
+     */
+    suspend fun searchLyricsWithQualityGate(
+        request: LyricsRequest,
+        providerIds: List<String>? = null,
+    ): List<LyricsProviderSearchResult> {
+        val normalized = request.normalized()
+        val variants = normalized.providerQueryVariants()
+        val selected = selectProviders(providerIds)
+        val standardProviders = selected.filterNot(NamedLyricsProvider::aiFallbackOnly)
+        val aiProviders = selected.filter(NamedLyricsProvider::aiFallbackOnly)
+
+        val standardResults = supervisorScope {
+            standardProviders.map { provider ->
+                async { searchProvider(provider, normalized, variants) }
+            }.awaitAll()
+        }
+
+        val hasAcceptableStandardMatch = standardResults.any { res ->
+            res.document != null &&
+                (res.quality == LyricsMatchQuality.HIGH || res.quality == LyricsMatchQuality.MEDIUM)
+        }
+
+        val aiResults = if (aiProviders.isEmpty()) {
+            emptyList()
+        } else if (hasAcceptableStandardMatch) {
+            aiProviders.map { provider ->
+                LyricsProviderSearchResult(
+                    providerId = provider.id,
+                    providerName = provider.name,
+                    status = LyricsProviderSearchStatus.ON_DEMAND,
+                )
+            }
+        } else {
+            supervisorScope {
+                aiProviders.map { provider ->
+                    async { searchProvider(provider, normalized, variants) }
+                }.awaitAll()
+            }
+        }
+
+        val byId = (standardResults + aiResults).associateBy(LyricsProviderSearchResult::providerId)
+        return selected.mapNotNull { byId[it.id] }
+    }
+
     private suspend fun searchProvider(
         provider: NamedLyricsProvider,
+        normalizedRequest: LyricsRequest,
         variants: List<LyricsRequest>,
-    ): LyricsProviderSearchResult =
-        try {
-            withTimeout(providerTimeoutMillis) {
-                for (variant in variants) {
+    ): LyricsProviderSearchResult {
+        val timeout = if (provider.aiFallbackOnly) maxOf(providerTimeoutMillis, DEFAULT_AI_PROVIDER_TIMEOUT_MILLIS) else providerTimeoutMillis
+        val queryVariants = if (provider.aiFallbackOnly) listOf(variants.first()) else variants
+        return try {
+            withTimeout(timeout) {
+                for (variant in queryVariants) {
                     currentCoroutineContext().ensureActive()
                     val text = provider.provider.getLyrics(variant).trim().takeIf(String::isNotEmpty)
                     if (text != null) {
+                        val doc = provider.toDocument(text)
+                        val quality = LyricsResultQualityScorer.assess(normalizedRequest, doc).quality
                         return@withTimeout LyricsProviderSearchResult(
-                            provider.id,
-                            provider.name,
-                            LyricsProviderSearchStatus.FOUND,
-                            provider.toDocument(text),
+                            providerId = provider.id,
+                            providerName = provider.name,
+                            status = LyricsProviderSearchStatus.FOUND,
+                            document = doc,
+                            quality = quality,
                         )
                     }
                 }
@@ -195,9 +257,15 @@ class JvmLyricsClient(
             LyricsProviderSearchResult(provider.id, provider.name, LyricsProviderSearchStatus.TIMED_OUT)
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (_: Exception) {
-            LyricsProviderSearchResult(provider.id, provider.name, LyricsProviderSearchStatus.FAILED)
+        } catch (failure: Exception) {
+            LyricsProviderSearchResult(
+                providerId = provider.id,
+                providerName = provider.name,
+                status = LyricsProviderSearchStatus.FAILED,
+                failureMessage = failure.message?.takeIf(String::isNotBlank),
+            )
         }
+    }
 
     private fun selectProviders(providerIds: List<String>?): List<NamedLyricsProvider> {
         if (providerIds == null) return providers
@@ -220,6 +288,7 @@ object BuiltInLyricsProviders {
     const val PAXSENIX_APPLE_MUSIC = "paxsenix-apple-music"
     const val PAXSENIX_SPOTIFY = "paxsenix-spotify"
     const val PAXSENIX_MUSIXMATCH = "paxsenix-musixmatch"
+    const val WEB_AI = "web-ai"
 
     /** These endpoints now require the user-configured Paxsenix API key. */
     val paxsenixProviderIds: Set<String> = setOf(
@@ -227,6 +296,8 @@ object BuiltInLyricsProviders {
         PAXSENIX_SPOTIFY,
         PAXSENIX_MUSIXMATCH,
     )
+
+    val aiFallbackProviderIds: Set<String> = setOf(WEB_AI)
 
     /** Drops retired provider IDs from saved selections without rejecting the whole preference. */
     fun normalizeProviderIds(providerIds: List<String>): List<String> {
@@ -284,14 +355,23 @@ object BuiltInLyricsProviders {
             named(PAXSENIX_MUSIXMATCH, "Paxsenix: Musixmatch") { request ->
                 PaxsenixLyrics.getMusixmatchLyrics(request.title, request.artist, request.durationSeconds).getOrThrow()
             },
+            named(WEB_AI, "Web Search + AI", aiFallbackOnly = true) { _ ->
+                ""
+            },
         )
     }
+
+    fun webAiProvider(extractor: WebAiLyricsExtractor): NamedLyricsProvider =
+        named(WEB_AI, "Web Search + AI", aiFallbackOnly = true) { request ->
+            extractor.fetchLyrics(request)
+        }
 
     private fun named(
         id: String,
         name: String,
+        aiFallbackOnly: Boolean = false,
         getLyrics: suspend (LyricsRequest) -> String,
-    ) = NamedLyricsProvider(id, name, JvmLyricsProvider(getLyrics))
+    ) = NamedLyricsProvider(id, name, JvmLyricsProvider(getLyrics), aiFallbackOnly = aiFallbackOnly)
 }
 
 class LyricsUnavailableException(
@@ -372,4 +452,5 @@ private val RELEASE_SUFFIX = Regex("""\s*[\[(](?:official\s+(?:music\s+)?video|o
 private val DASH_RELEASE_SUFFIX = Regex("""\s+-\s+(?:official\s+(?:music\s+)?video|official\s+audio|lyrics?\s+video|music\s+video|visuali[sz]er|remaster(?:ed)?(?:\s+\d{4})?)\s*$""", RegexOption.IGNORE_CASE)
 private val WHITESPACE = Regex("""\s+""")
 private const val DEFAULT_PROVIDER_TIMEOUT_MILLIS = 8_000L
+private const val DEFAULT_AI_PROVIDER_TIMEOUT_MILLIS = 35_000L
 private const val DEFAULT_OVERALL_TIMEOUT_MILLIS = 30_000L

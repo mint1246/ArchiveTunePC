@@ -66,6 +66,7 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.lyrics.anim.VibrantLyricsBackground
 import moe.rukamori.archivetune.chords.ChordTrackSource
+import moe.rukamori.archivetune.lyrics.LyricsMatchQuality
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchResult
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchStatus
 import moe.rukamori.archivetune.lyrics.LyricsRequest
@@ -91,6 +92,7 @@ fun DesktopLyricsPane(
     val searchState by presenter.searchState.collectAsState()
     val chordState by presenter.chordState.collectAsState()
     val translationState by presenter.translationState.collectAsState()
+    val alignmentState by presenter.alignmentState.collectAsState()
     val playback by presenter.playbackState.collectAsState()
     var showSearch by remember(searchState.itemId) { mutableStateOf(false) }
     var showChords by remember(searchState.itemId) { mutableStateOf(false) }
@@ -157,7 +159,22 @@ fun DesktopLyricsPane(
                     }
                 },
                 onCancelTranslation = presenter::cancelTranslation,
+                alignmentState = alignmentState,
+                showAlignButton = presenter.canAlign && ready != null,
+                hasWordTiming = ready?.timeline?.let { it.synchronized && it.lines.any { line -> line.words.isNotEmpty() } } == true,
+                onAlign = presenter::alignCurrentLyrics,
+                onCancelAlign = presenter::cancelAlignment,
             )
+            (alignmentState as? DesktopLyricsAlignmentState.Error)
+                ?.takeIf { it.itemId == searchState.itemId }
+                ?.let { error ->
+                    Text(
+                        error.message,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 4.dp),
+                    )
+                }
             (translationState as? DesktopLyricsTranslationState.Error)
                 ?.takeIf { it.itemId == searchState.itemId }
                 ?.let { error ->
@@ -190,6 +207,7 @@ fun DesktopLyricsPane(
                         )
                     },
                     onSelect = { if (presenter.select(it)) showSearch = false },
+                    onTriggerProvider = { presenter.runProviderOnDemand(it) },
                 )
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -307,6 +325,11 @@ private fun HeaderRow(
     showTranslationToggle: Boolean,
     onToggleTranslation: () -> Unit,
     onCancelTranslation: () -> Unit,
+    alignmentState: DesktopLyricsAlignmentState,
+    showAlignButton: Boolean,
+    hasWordTiming: Boolean,
+    onAlign: () -> Unit,
+    onCancelAlign: () -> Unit,
 ) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 14.dp),
@@ -329,6 +352,32 @@ private fun HeaderRow(
         if (showSearchToggle) {
             TextButton(onClick = onToggleSearch) {
                 Text(if (showSearch) "Hide search" else "Find another version")
+            }
+        }
+        if (showAlignButton) {
+            when (alignmentState) {
+                is DesktopLyricsAlignmentState.Aligning -> {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                        Text("Aligning…", style = MaterialTheme.typography.labelMedium)
+                        TextButton(onClick = onCancelAlign) { Text("Cancel") }
+                    }
+                }
+                else -> {
+                    TextButton(onClick = onAlign) {
+                        Text(
+                            when {
+                                alignmentState is DesktopLyricsAlignmentState.Error -> "Retry align"
+                                hasWordTiming -> "Re-align"
+                                else -> "Align"
+                            },
+                        )
+                    }
+                }
             }
         }
         if (showTranslationToggle) {
@@ -475,6 +524,7 @@ private fun SearchPanel(
     state: DesktopLyricsSearchState,
     onSearch: () -> Unit,
     onSelect: (LyricsProviderSearchResult) -> Unit,
+    onTriggerProvider: (String) -> Unit,
 ) {
     BoxWithConstraints(
         Modifier
@@ -521,7 +571,7 @@ private fun SearchPanel(
                     Row(
                         Modifier.weight(1f).heightIn(max = 118.dp).horizontalScroll(providerScroll),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) { state.results.forEach { result -> ProviderResultCard(result, onSelect) } }
+                    ) { state.results.forEach { result -> ProviderResultCard(result, onSelect, onTriggerProvider) } }
                     IconButton(
                         onClick = { scope.launch { providerScroll.animateScrollBy(cardStepPx) } },
                         enabled = providerScroll.value < providerScroll.maxValue,
@@ -533,14 +583,23 @@ private fun SearchPanel(
 }
 
 @Composable
-private fun ProviderResultCard(result: LyricsProviderSearchResult, onSelect: (LyricsProviderSearchResult) -> Unit) {
+private fun ProviderResultCard(
+    result: LyricsProviderSearchResult,
+    onSelect: (LyricsProviderSearchResult) -> Unit,
+    onTriggerProvider: (String) -> Unit,
+) {
     Card(Modifier.width(170.dp)) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(result.providerName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 when (result.status) {
                     LyricsProviderSearchStatus.SEARCHING -> "Searching…"
-                    LyricsProviderSearchStatus.FOUND -> if (result.document?.synchronized == true) "Found · synced" else "Found · plain"
+                    LyricsProviderSearchStatus.ON_DEMAND -> "On demand"
+                    LyricsProviderSearchStatus.FOUND -> when {
+                        result.quality == LyricsMatchQuality.LOW -> "Found · low match"
+                        result.document?.synchronized == true -> "Found · synced"
+                        else -> "Found · plain"
+                    }
                     LyricsProviderSearchStatus.NO_MATCH -> "No match"
                     LyricsProviderSearchStatus.TIMED_OUT -> "Timed out"
                     LyricsProviderSearchStatus.FAILED -> result.failureMessage?.takeIf { it.isNotBlank() } ?: "Provider failed"
@@ -548,10 +607,20 @@ private fun ProviderResultCard(result: LyricsProviderSearchResult, onSelect: (Ly
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                color = if (result.status == LyricsProviderSearchStatus.FOUND) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                color = if (result.status == LyricsProviderSearchStatus.FOUND && result.quality != LyricsMatchQuality.LOW) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
             )
-            TextButton(onClick = { onSelect(result) }, enabled = result.document != null) {
-                Text("Use lyrics")
+            if (result.status == LyricsProviderSearchStatus.ON_DEMAND) {
+                TextButton(onClick = { onTriggerProvider(result.providerId) }) {
+                    Text("Search now")
+                }
+            } else {
+                TextButton(onClick = { onSelect(result) }, enabled = result.document != null) {
+                    Text("Use lyrics")
+                }
             }
         }
     }

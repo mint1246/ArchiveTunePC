@@ -11,7 +11,10 @@ use ort::{inputs, session::Session, value::Tensor};
 use realfft::{RealFftPlanner, num_complex::Complex32};
 use serde_json::json;
 
+mod align;
 mod chords;
+mod link_score;
+mod lyrics_extract;
 mod model_runtime;
 mod playback;
 
@@ -41,9 +44,12 @@ fn run() -> Result<()> {
     match first.as_deref().and_then(|arg| arg.to_str()) {
         Some("play") => playback::run(args),
         Some("chords") => chords::run(args),
+        Some("lyrics-extract") => lyrics_extract::run(args),
+        Some("link-score") => link_score::run(args),
+        Some("align") => align::run(args),
         Some("stems") => run_separation(args),
         Some("--help") | Some("-h") => {
-            println!("archivetune-model-runner <stems|chords|play> [options]");
+            println!("archivetune-model-runner <stems|chords|lyrics-extract|link-score|align|play> [options]");
             Ok(())
         }
         // Compatibility with older desktop builds that launched the helper without a subcommand.
@@ -59,10 +65,10 @@ fn run_separation(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> 
 
     model_runtime::init_onnx_runtime()?;
 
-    emit(json!({ "type": "loading", "backend": "directml" }));
+    emit(json!({ "type": "loading", "backend": "auto" }));
     let load_started = Instant::now();
-    let mut session = model_runtime::load_directml_session(&args.model)?;
-    emit(json!({ "type": "loaded", "milliseconds": load_started.elapsed().as_millis() }));
+    let (mut session, backend) = model_runtime::load_gpu_or_cpu_session(&args.model, 4, true)?;
+    emit(json!({ "type": "loaded", "backend": backend, "milliseconds": load_started.elapsed().as_millis() }));
 
     let (original_len, outer_mean, outer_std) = stereo_wav_normalization(&args.input)?;
     let duration_seconds = original_len as f64 / SAMPLE_RATE as f64;

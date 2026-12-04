@@ -390,6 +390,89 @@ class DesktopLyricsPresenterTest {
         assertEquals("C", ready.track.events.single().name)
         presenter.close()
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `align upgrades plain lyrics to word-synced timeline and cancels on track change`() = runTest {
+        var alignCalls = 0
+        var cancelled = false
+        val playback = FakePlaybackController()
+        val client = JvmLyricsClient(listOf(NamedLyricsProvider("web-ai", "Web Search + AI", JvmLyricsProvider { "Line one\nLine two" })))
+        val presenter = DesktopLyricsPresenter(
+            playback = playback,
+            lyricsClient = client,
+            scope = this,
+            lyricsAligner = { item, lines ->
+                alignCalls++
+                if (item.metadata.id == "track-cancel") {
+                    try {
+                        delay(Long.MAX_VALUE)
+                        Result.failure(IllegalStateException("unreachable"))
+                    } finally {
+                        cancelled = true
+                    }
+                } else {
+                    assertEquals(listOf("Line one", "Line two"), lines)
+                    Result.success(
+                        LyricsTimeline(
+                            lines = listOf(
+                                TimedLyricLine(
+                                    text = "Line one",
+                                    startTimeMs = 1_000L,
+                                    endTimeMs = 2_500L,
+                                    words = listOf(
+                                        TimedWord("Line", 1_000L, 1_600L),
+                                        TimedWord("one", 1_650L, 2_500L),
+                                    ),
+                                ),
+                                TimedLyricLine(
+                                    text = "Line two",
+                                    startTimeMs = 2_600L,
+                                    endTimeMs = 4_000L,
+                                    words = listOf(
+                                        TimedWord("Line", 2_600L, 3_200L),
+                                        TimedWord("two", 3_250L, 4_000L),
+                                    ),
+                                ),
+                            ),
+                            synchronized = true,
+                        ),
+                    )
+                }
+            },
+        )
+
+        val first = PlaybackItem(PlaybackMetadata(id = "track-1", title = "Song", artists = listOf(PlaybackArtist(name = "Artist"))))
+        val second = PlaybackItem(PlaybackMetadata(id = "track-cancel", title = "Song 2", artists = listOf(PlaybackArtist(name = "Artist"))))
+        val third = PlaybackItem(PlaybackMetadata(id = "track-3", title = "Song 3", artists = listOf(PlaybackArtist(name = "Artist"))))
+
+        playback.state.value = PlaybackSnapshot(queue = listOf(first, second, third), currentIndex = 0)
+        advanceUntilIdle()
+        assertTrue(presenter.canAlign)
+        assertTrue(!(presenter.state.value as DesktopLyricsState.Ready).timeline.synchronized)
+
+        presenter.alignCurrentLyrics()
+        advanceUntilIdle()
+
+        val aligned = presenter.state.value as DesktopLyricsState.Ready
+        assertEquals(1, alignCalls)
+        assertEquals("Web Search + AI · Aligned", aligned.providerName)
+        assertTrue(aligned.timeline.synchronized)
+        assertEquals(2, aligned.timeline.lines[0].words.size)
+        assertTrue(presenter.alignmentState.value is DesktopLyricsAlignmentState.Ready)
+
+        // Switching track mid-alignment cancels in-flight alignment cleanly
+        playback.state.value = PlaybackSnapshot(queue = listOf(first, second, third), currentIndex = 1)
+        advanceUntilIdle()
+        presenter.alignCurrentLyrics()
+        runCurrent()
+        assertTrue(presenter.alignmentState.value is DesktopLyricsAlignmentState.Aligning)
+
+        playback.state.value = PlaybackSnapshot(queue = listOf(first, second, third), currentIndex = 2)
+        runCurrent()
+        assertTrue(cancelled)
+        assertTrue(presenter.alignmentState.value is DesktopLyricsAlignmentState.Idle)
+        presenter.close()
+    }
 }
 
 private class FakePlaybackController : PlaybackController {

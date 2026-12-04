@@ -15,11 +15,19 @@ class DesktopModelRuntimeTest {
             )
         val stems = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.STEMS), DesktopModels.STEMS)
         val chords = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.CHORDS), DesktopModels.CHORDS)
+        val lyricsExtractor = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.LYRICS_EXTRACTOR), DesktopModels.LYRICS_EXTRACTOR)
+        val linkScorer = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.LINK_SCORER), DesktopModels.LINK_SCORER)
+        val aligner = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.ALIGNER_ZIPA), DesktopModels.ALIGNER_ZIPA)
+        val renikud = validateDesktopModelManifest(parseDesktopModelManifest(root, DesktopModels.G2P_RENIKUD), DesktopModels.G2P_RENIKUD)
 
         assertEquals(DesktopModels.STEMS.file, stems.file)
         assertEquals(DesktopModels.CHORDS.file, chords.file)
         assertEquals(DesktopModels.CHORDS.assets.size, chords.assets.size)
         assertEquals(23_896L, chords.assets.getValue("cqtPlan").size)
+        assertEquals(DesktopModels.LYRICS_EXTRACTOR.file, lyricsExtractor.file)
+        assertEquals(DesktopModels.LINK_SCORER.file, linkScorer.file)
+        assertEquals(DesktopModels.ALIGNER_ZIPA.file, aligner.file)
+        assertEquals(DesktopModels.G2P_RENIKUD.file, renikud.file)
     }
 
     @Test

@@ -32,6 +32,7 @@ kotlin {
 
 dependencies {
     implementation(project(":desktop-backend"))
+    implementation(project(":curl-impersonate"))
     implementation(project(":desktop-sponsorblock"))
     implementation(project(":desktop-stems"))
     implementation(project(":desktop-spotify-import"))

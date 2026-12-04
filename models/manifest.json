@@ -120,6 +120,52 @@
           "sha256": "4b5c88848ec1bc339b3948fd145c34087d35be896978fc507a5784a2fd8716fe"
         }
       }
+    },
+    "lyricsExtractor": {
+      "version": "mmbert-lyrics-line-v4-nbits8",
+      "file": "mmbert-lyrics-line-v4-nbits8.onnx",
+      "size": 143352066,
+      "sha256": "70e96cf296e358b12efe8598e5ed751a4deb000d17452f9519e87bbf808e9b0f",
+      "backend": "webgpu-cpu",
+      "format": "onnx",
+      "assets": {
+        "tokenizer": {
+          "file": "mmbert-lyrics-v2.tokenizer.json",
+          "size": 34363188,
+          "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f"
+        }
+      }
+    },
+    "lyricsLinkScorer": {
+      "version": "mini-jev-link-v1",
+      "file": "mini-jev-link-v1.onnx",
+      "size": 3282089,
+      "sha256": "22620917f12eccb0b3a5193ad901d15412e48d5212bbc8b752520c4c6babd5a6",
+      "backend": "cpu",
+      "format": "onnx"
+    },
+    "lyricsAligner": {
+      "version": "zipa-dual-v3-nbits8",
+      "file": "zipa-dual-v3-nbits8.onnx",
+      "size": 82308832,
+      "sha256": "b1870ed37cc084634abfb93cddc79c04dd77f120f727b4c89c7cc5acdc95ae29",
+      "backend": "webgpu-cpu",
+      "format": "onnx",
+      "assets": {
+        "tokens": {
+          "file": "zipa-small-crctc-ns-700k.tokens.txt",
+          "size": 769,
+          "sha256": "f8e042a0c9130532b22d03ec7cae2f75a23fbec70c450c31a8efb51787b2b8fe"
+        }
+      }
+    },
+    "hebrewG2p": {
+      "version": "renikud-onnx-v1",
+      "file": "renikud-onnx-v1.onnx",
+      "size": 20620594,
+      "sha256": "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca",
+      "backend": "cpu",
+      "format": "onnx"
     }
   }
 }

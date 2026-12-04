@@ -13,6 +13,7 @@ data class TimedLyricLine(
     val translation: String? = null,
     val romanization: String? = null,
     val words: List<TimedWord> = emptyList(),
+    val isBackground: Boolean = false,
 )
 
 /** One word within a synced lyric line, for word-by-word highlighting. */

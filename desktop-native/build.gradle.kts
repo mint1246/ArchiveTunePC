@@ -12,6 +12,7 @@ plugins {
 group = "moe.rukamori.archivetune"
 val desktopAppProject = evaluationDependsOn(":desktopApp")
 val desktopAudioAnalysisProject = evaluationDependsOn(":desktop-audio-analysis")
+val curlImpersonateProject = evaluationDependsOn(":curl-impersonate")
 version = desktopAppProject.version
 val nativeQuickBuild = providers.gradleProperty("nativeQuickBuild").map(String::toBoolean).getOrElse(false)
 val windowsPackageVersion = version.toString().let { value ->
@@ -240,6 +241,22 @@ val stageNativeAudioAnalysis = tasks.register<Copy>("stageNativeAudioAnalysis") 
     mustRunAfter("packageGraalvmNative")
 }
 
+val stageNativeCurlImpersonate = tasks.register<Copy>("stageNativeCurlImpersonate") {
+    group = "distribution"
+    description = "Stages libcurl-impersonate and ArchiveTune's flat C bridge beside the GraalVM native executable."
+    onlyIf { (buildingForWindows || buildingForLinux) && hostArch == "x86_64" }
+    if (buildingForWindows) {
+        dependsOn(curlImpersonateProject.tasks.named("buildNativeWindows"))
+        from(curlImpersonateProject.layout.buildDirectory.dir("native/windows-x64"))
+        into(nativeOutputDir.map { it.dir("native/windows-x64/curl-impersonate") })
+    } else if (buildingForLinux) {
+        dependsOn(curlImpersonateProject.tasks.named("buildNativeLinux"))
+        from(curlImpersonateProject.layout.buildDirectory.dir("native/linux-x64"))
+        into(nativeOutputDir.map { it.dir("native/linux-x64/curl-impersonate") })
+    }
+    mustRunAfter("packageGraalvmNative")
+}
+
 /*
  * Experimental desktop resolver sidecars for the GraalVM native distribution.
  * The runtime probes `<executable parent>/resolver` (and `../resolver`), so the
@@ -379,6 +396,9 @@ val nativeStageTasks: List<TaskProvider<*>> = buildList {
     }
     // The yt-dlp and Bun sidecars exist for Windows and Linux x86_64 alike.
     add(stageNativeResolverSidecars)
+    if ((buildingForWindows || buildingForLinux) && hostArch == "x86_64") {
+        add(stageNativeCurlImpersonate)
+    }
 }
 
 tasks.matching { it.name == "packageGraalvmNative" }.configureEach {

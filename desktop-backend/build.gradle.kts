@@ -11,9 +11,12 @@ dependencies {
     api(project(":core"))
     api(project(":chords-sdk"))
     api(project(":playback-core"))
+    implementation(project(":curl-impersonate"))
+    implementation(project(":desktop-model-runtime"))
     implementation(project(":spotifycore"))
     implementation(project(":stream-resolver"))
     implementation(project(":morideobfuscator:jvm"))
+    implementation(libs.jsoup)
     implementation(libs.okhttp)
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.okhttp)
@@ -29,6 +32,12 @@ dependencies {
     implementation(libs.json)
     testImplementation(libs.junit)
     testImplementation(kotlin("test"))
+}
+
+tasks.test {
+    System.getProperty("archivetune.webAi.liveTest")?.let {
+        systemProperty("archivetune.webAi.liveTest", it)
+    }
 }
 
 // Developer-only classpath export for measuring resolver JVMs without Gradle startup/daemon RSS.

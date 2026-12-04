@@ -64,8 +64,7 @@ object CharTimelineBuilder {
         for ((lineIndex, line) in timeline.lines.withIndex()) {
             val lineStart = line.startTimeMs ?: continue
             val lineEnd = line.endTimeMs ?: continue
-            val isDuetOpposite = line.text.trimStart().startsWith("(") ||
-                line.words.isNotEmpty() && line.words.first().startTimeMs <= lineStart
+            val isDuetOpposite = line.isBackground || line.text.trimStart().startsWith("(")
             // The provider's own line text is authoritative: it preserves the source's
             // exact whitespace (words may carry trailing spaces in the parser output).
             val displayText = line.text

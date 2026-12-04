@@ -6,9 +6,12 @@ import moe.rukamori.archivetune.desktopauth.ArchiveTuneSessionVerifier
 import moe.rukamori.archivetune.desktopauth.DesktopSessionManager
 import moe.rukamori.archivetune.desktopauth.secureSessionStore
 import moe.rukamori.archivetune.desktopauth.ManagedChromiumLoginSource
+import moe.rukamori.archivetune.curlimpersonate.CurlImpersonateClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsClient
 import moe.rukamori.archivetune.lyrics.BuiltInLyricsProviders
+import moe.rukamori.archivetune.lyrics.DuckDuckGoLyricsSearchClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsTranslationCache
+import moe.rukamori.archivetune.lyrics.WebAiLyricsExtractor
 import moe.rukamori.archivetune.desktop.lyrics.DesktopLyricsPresenter
 import moe.rukamori.archivetune.desktop.library.DesktopLibrary
 import moe.rukamori.archivetune.desktop.library.DesktopLibraryFolderStore
@@ -165,6 +168,26 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         streamSourceResolver.resolve(item, cacheResolvedRemote = cacheAllowed, reportFailure = false)
     }
     private val queueStore = PlaybackQueueStore(runtime.paths.data.resolve("persistent-queue.json"))
+    private val curlImpersonateClient = lazy { CurlImpersonateClient(maxPoolSize = 4) }
+    private val webAiLyricsExtractor by lazy {
+        WebAiLyricsExtractor(
+            searchClient = DuckDuckGoLyricsSearchClient(clientProvider = { curlImpersonateClient.value }),
+            cacheDirectory = runtime.paths.cache,
+            classifier = WebAiLyricsExtractor.createRunnerClassifier(
+                modelDirectory = DesktopStemStorage.modelsDirectory(runtime.paths),
+                cacheDirectory = runtime.paths.cache,
+                manifestUrl = DesktopBuildInfo.MODEL_MANIFEST_URL,
+            ),
+            linkScorer = WebAiLyricsExtractor.createRunnerLinkScorer(
+                modelDirectory = DesktopStemStorage.modelsDirectory(runtime.paths),
+                cacheDirectory = runtime.paths.cache,
+                manifestUrl = DesktopBuildInfo.MODEL_MANIFEST_URL,
+            ),
+            onDiagnostic = { message, error ->
+                runtime.logger.log(java.util.logging.Level.FINE, message, error)
+            },
+        )
+    }
     private val lyricsScope = lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
     private val neuralChordAnalyzer = DesktopNeuralChordAnalyzer(
         cacheDirectory = runtime.paths.cache,
@@ -175,6 +198,17 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         },
         onFailure = { item, error ->
             runtime.logger.log(java.util.logging.Level.FINE, "Local neural chord analysis unavailable for " + item.metadata.id, error)
+        },
+    )
+    private val lyricsAligner = DesktopLyricsAligner(
+        cacheDirectory = runtime.paths.cache,
+        modelDirectory = DesktopStemStorage.modelsDirectory(runtime.paths),
+        manifestUrl = DesktopBuildInfo.MODEL_MANIFEST_URL,
+        decodeInput = { item, output, sampleRate, channels ->
+            playback.decodeAnalysisInput(item, output, sampleRate, channels)
+        },
+        onFailure = { item, error ->
+            runtime.logger.log(java.util.logging.Level.FINE, "Local lyrics alignment unavailable for " + item.metadata.id, error)
         },
     )
     val paxsenixCredentialService = DesktopPaxsenixCredentialService(
@@ -205,6 +239,7 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
             localChordAnalyzer = neuralChordAnalyzer::analyze,
             lyricsTranslator = lyricsTranslationService,
             translationTargetLanguage = { settings.snapshot().lyricsTranslationTargetLanguage },
+            lyricsAligner = lyricsAligner::align,
             externalPlaybackState = remotePlaybackOverride,
         )
     }
@@ -765,13 +800,20 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         homeStore.close()
         albumIndex.close()
         stems.close()
+        if (curlImpersonateClient.isInitialized()) curlImpersonateClient.value.close()
         playback.close()
         streamSourceResolver.close()
         backend.bindSessionProvider(null)
     }
 
     private fun configuredLyricsClient(): JvmLyricsClient {
-        val allProviders = BuiltInLyricsProviders.defaults
+        val allProviders = BuiltInLyricsProviders.defaults.map { provider ->
+            if (provider.id == BuiltInLyricsProviders.WEB_AI) {
+                BuiltInLyricsProviders.webAiProvider(webAiLyricsExtractor)
+            } else {
+                provider
+            }
+        }
         val defaults = if (paxsenixCredentialService.hasApiKey()) {
             allProviders
         } else {

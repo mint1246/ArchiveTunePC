@@ -21,6 +21,7 @@ import moe.rukamori.archivetune.chords.ChordUnavailableException
 import moe.rukamori.archivetune.chords.SongsterrChordClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsClient
 import moe.rukamori.archivetune.lyrics.LyricsDocument
+import moe.rukamori.archivetune.lyrics.LyricsMatchQuality
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchResult
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchStatus
 import moe.rukamori.archivetune.lyrics.LyricsRequest
@@ -64,6 +65,13 @@ sealed interface DesktopLyricsTranslationState {
     data class Error(val itemId: String, val message: String) : DesktopLyricsTranslationState
 }
 
+sealed interface DesktopLyricsAlignmentState {
+    data object Idle : DesktopLyricsAlignmentState
+    data class Aligning(val itemId: String) : DesktopLyricsAlignmentState
+    data class Ready(val itemId: String) : DesktopLyricsAlignmentState
+    data class Error(val itemId: String, val message: String) : DesktopLyricsAlignmentState
+}
+
 /**
  * Bridges the real playback StateFlow to JvmLyricsClient. collectLatest cancels a pending provider
  * request immediately when the track changes. Cache entries are documents from real providers only.
@@ -78,9 +86,11 @@ class DesktopLyricsPresenter(
     private val localChordAnalyzer: (suspend (PlaybackItem, ChordRequest) -> Result<ChordTrack>)? = null,
     private val lyricsTranslator: DesktopLyricsTranslator? = null,
     private val translationTargetLanguage: () -> String = { "en" },
+    private val lyricsAligner: (suspend (PlaybackItem, List<String>) -> Result<LyricsTimeline>)? = null,
     private val externalPlaybackState: StateFlow<PlaybackSnapshot?> = MutableStateFlow(null),
 ) : AutoCloseable {
     val canTranslate: Boolean get() = lyricsTranslator != null
+    val canAlign: Boolean get() = lyricsAligner != null
     @Volatile private var lyricsClient: JvmLyricsClient = lyricsClient
 
     private val cache = object : LinkedHashMap<String, LyricsDocument>(cacheSize, 0.75f, true) {
@@ -92,6 +102,8 @@ class DesktopLyricsPresenter(
     val searchState: StateFlow<DesktopLyricsSearchState> = _searchState.asStateFlow()
     private val _translationState = MutableStateFlow<DesktopLyricsTranslationState>(DesktopLyricsTranslationState.Idle)
     val translationState: StateFlow<DesktopLyricsTranslationState> = _translationState.asStateFlow()
+    private val _alignmentState = MutableStateFlow<DesktopLyricsAlignmentState>(DesktopLyricsAlignmentState.Idle)
+    val alignmentState: StateFlow<DesktopLyricsAlignmentState> = _alignmentState.asStateFlow()
     private val chordCache = object : LinkedHashMap<String, ChordTrack>(cacheSize, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChordTrack>?) = size > cacheSize
     }
@@ -106,10 +118,12 @@ class DesktopLyricsPresenter(
     private var searchJob: Job? = null
     private var chordJob: Job? = null
     private var translationJob: Job? = null
+    private var alignmentJob: Job? = null
     private var selectedDocument: LyricsDocument? = null
     private val loadGeneration = AtomicLong()
     private val chordGeneration = AtomicLong()
     private val translationGeneration = AtomicLong()
+    private val alignmentGeneration = AtomicLong()
     private val active = MutableStateFlow(initiallyActive)
     private fun currentPlaybackSnapshot(): PlaybackSnapshot = externalPlaybackState.value ?: playback.state.value
     private val itemJob: Job = scope.launch {
@@ -124,6 +138,7 @@ class DesktopLyricsPresenter(
                     chordJob?.cancel()
                     chordGeneration.incrementAndGet()
                     cancelTranslation()
+                    cancelAlignment()
                     if (_chordState.value is DesktopChordState.Loading) _chordState.value = DesktopChordState.Idle
                     return@collectLatest
                 }
@@ -133,6 +148,7 @@ class DesktopLyricsPresenter(
                     searchJob?.cancel()
                     chordJob?.cancel()
                     cancelTranslation()
+                    cancelAlignment()
                     selectedDocument = null
                     _state.value = DesktopLyricsState.Idle
                     _searchState.value = DesktopLyricsSearchState()
@@ -145,6 +161,7 @@ class DesktopLyricsPresenter(
                     searchJob?.cancel()
                     chordJob?.cancel()
                     cancelTranslation()
+                    cancelAlignment()
                     selectedDocument = null
                     _state.value = DesktopLyricsState.Idle
                     _searchState.value = DesktopLyricsSearchState(item.metadata.id)
@@ -159,6 +176,7 @@ class DesktopLyricsPresenter(
                 }
                 searchJob?.cancel()
                 cancelTranslation()
+                cancelAlignment()
                 selectedDocument = null
                 _searchState.value = DesktopLyricsSearchState(item.metadata.id, item.toLyricsRequestOrNull())
                 load(item, _positionMs.value, loadGeneration.incrementAndGet())
@@ -203,7 +221,7 @@ class DesktopLyricsPresenter(
         }
 
         val results = try {
-            lyricsClient.searchLyrics(request)
+            lyricsClient.searchLyricsWithQualityGate(request)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -218,12 +236,23 @@ class DesktopLyricsPresenter(
             results = results,
             message = if (results.none { it.document != null }) "No provider found lyrics for this search" else null,
         )
-        val document = results.asSequence()
-            .mapNotNull(LyricsProviderSearchResult::document)
-            .firstOrNull { LyricsTimelineParser.parse(it).lines.isNotEmpty() }
+        val aiIds = lyricsClient.providers.filter { it.aiFallbackOnly }.mapTo(hashSetOf()) { it.id }
+        val renderable = results.filter { res ->
+            res.document?.let { LyricsTimelineParser.parse(it).lines.isNotEmpty() } == true
+        }
+        val bestResult =
+            renderable.firstOrNull {
+                it.providerId !in aiIds &&
+                    (it.quality == LyricsMatchQuality.HIGH || it.quality == LyricsMatchQuality.MEDIUM || it.quality == null)
+            }
+                ?: renderable.firstOrNull { it.providerId in aiIds }
+                ?: renderable.firstOrNull()
+        val document = bestResult?.document
         if (document != null) {
             synchronized(cache) { cache[id] = document }
-            showDocument(id, document, positionMs)
+            if (showDocument(id, document, positionMs) && bestResult.providerId in aiIds && !document.synchronized && canAlign) {
+                alignCurrentLyrics()
+            }
         } else if (results.any { it.document != null }) {
             _state.value = DesktopLyricsState.Error(id, "Lyrics were returned but could not be rendered")
         } else if (results.any { it.status == LyricsProviderSearchStatus.FAILED || it.status == LyricsProviderSearchStatus.TIMED_OUT }) {
@@ -265,6 +294,7 @@ class DesktopLyricsPresenter(
         searchJob?.cancel()
         searchJob = null
         cancelTranslation()
+        cancelAlignment()
         retry()
     }
 
@@ -396,12 +426,59 @@ class DesktopLyricsPresenter(
         }
     }
 
+    /** Runs a single on-demand provider (such as Web Search + AI) whenever the user selects it. */
+    fun runProviderOnDemand(providerId: String) {
+        if (!active.value) return
+        val item = currentPlaybackSnapshot().currentItem ?: return
+        val itemId = item.metadata.id
+        val request = _searchState.value.request ?: item.toLyricsRequestOrNull() ?: return
+        val provider = lyricsClient.providers.firstOrNull { it.id == providerId } ?: return
+        searchJob?.cancel()
+
+        val initialResults = _searchState.value.results.toMutableList()
+        val existingIndex = initialResults.indexOfFirst { it.providerId == providerId }
+        val searchingEntry = LyricsProviderSearchResult(provider.id, provider.name, LyricsProviderSearchStatus.SEARCHING)
+        if (existingIndex >= 0) {
+            initialResults[existingIndex] = searchingEntry
+        } else {
+            initialResults += searchingEntry
+        }
+        _searchState.value = _searchState.value.copy(itemId = itemId, request = request, results = initialResults, message = null)
+
+        searchJob = scope.launch {
+            val result = try {
+                lyricsClient.searchLyrics(request, listOf(providerId)).single()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                LyricsProviderSearchResult(
+                    provider.id,
+                    provider.name,
+                    LyricsProviderSearchStatus.FAILED,
+                    failureMessage = failure.message?.takeIf(String::isNotBlank),
+                )
+            }
+            if (currentPlaybackSnapshot().currentItem?.metadata?.id != itemId) return@launch
+            val current = _searchState.value
+            val updated = current.results.toMutableList()
+            val idx = updated.indexOfFirst { it.providerId == providerId }
+            if (idx >= 0) updated[idx] = result else updated += result
+            _searchState.value = current.copy(results = updated)
+            if (result.document != null) {
+                if (select(result) && result.providerId == providerId && !result.document!!.synchronized && canAlign) {
+                    alignCurrentLyrics()
+                }
+            }
+        }
+    }
+
     fun select(result: LyricsProviderSearchResult): Boolean {
         if (!active.value) return false
         val item = currentPlaybackSnapshot().currentItem ?: return false
         val document = result.document ?: return false
         loadGeneration.incrementAndGet()
         cancelTranslation()
+        cancelAlignment()
         val rendered = showDocument(item.metadata.id, document, _positionMs.value)
         if (rendered) synchronized(cache) { cache[item.metadata.id] = document }
         return rendered
@@ -455,6 +532,73 @@ class DesktopLyricsPresenter(
         _translationState.value = DesktopLyricsTranslationState.Idle
     }
 
+    /**
+     * Runs local forced alignment (`zipa-small` + `renikud` / `espeak-ng`) on the currently
+     * displayed lyric lines to produce word-by-word synced karaoke timing.
+     */
+    fun alignCurrentLyrics() {
+        if (!active.value) return
+        val aligner = lyricsAligner ?: return
+        val snapshot = currentPlaybackSnapshot()
+        val item = snapshot.currentItem ?: return
+        if (item.metadata.isPodcast) return
+        val current = _state.value as? DesktopLyricsState.Ready ?: return
+        if (current.itemId != item.metadata.id) return
+        val sourceLines = current.timeline.lines
+        if (sourceLines.isEmpty()) return
+        if ((_alignmentState.value as? DesktopLyricsAlignmentState.Aligning)?.itemId == current.itemId) return
+
+        alignmentJob?.cancel()
+        val generation = alignmentGeneration.incrementAndGet()
+        _alignmentState.value = DesktopLyricsAlignmentState.Aligning(current.itemId)
+        alignmentJob = scope.launch {
+            val result = try {
+                aligner(item, sourceLines.map(TimedLyricLine::text))
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            }
+            if (generation != alignmentGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != current.itemId) {
+                return@launch
+            }
+            result.fold(
+                onSuccess = { aligned ->
+                    val mergedLines =
+                        aligned.lines.mapIndexed { idx, line ->
+                            val original = sourceLines.getOrNull(idx)
+                            line.copy(
+                                translation = line.translation ?: original?.translation,
+                                romanization = line.romanization ?: original?.romanization,
+                            )
+                        }
+                    val mergedTimeline = LyricsTimeline(lines = mergedLines, synchronized = true)
+                    val baseProvider = current.providerName.removeSuffix(" · Aligned")
+                    _state.value = DesktopLyricsState.Ready(
+                        itemId = current.itemId,
+                        providerName = "$baseProvider · Aligned",
+                        timeline = mergedTimeline,
+                        activeLineIndex = mergedTimeline.activeLineIndex(_positionMs.value),
+                    )
+                    _alignmentState.value = DesktopLyricsAlignmentState.Ready(current.itemId)
+                },
+                onFailure = { failure ->
+                    _alignmentState.value = DesktopLyricsAlignmentState.Error(
+                        current.itemId,
+                        failure.message?.takeIf(String::isNotBlank) ?: "Lyrics could not be aligned",
+                    )
+                },
+            )
+        }
+    }
+
+    fun cancelAlignment() {
+        alignmentGeneration.incrementAndGet()
+        alignmentJob?.cancel()
+        alignmentJob = null
+        _alignmentState.value = DesktopLyricsAlignmentState.Idle
+    }
+
     /** Seeks the current track to a timed lyric line. Unsynchronised lines are intentionally inert. */
     fun seekToLine(index: Int) {
         val ready = _state.value as? DesktopLyricsState.Ready ?: return
@@ -482,6 +626,7 @@ class DesktopLyricsPresenter(
         searchJob?.cancel()
         chordJob?.cancel()
         cancelTranslation()
+        cancelAlignment()
         itemJob.cancel()
         positionJob.cancel()
     }

@@ -34,12 +34,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         .map(|value| value.as_str().unwrap_or_default().to_owned())
         .collect::<Vec<_>>();
 
-    emit(json!({ "type": "loading", "backend": "directml", "task": "chords" }));
+    emit(json!({ "type": "loading", "backend": "auto", "task": "chords" }));
     model_runtime::init_onnx_runtime()?;
     let load_started = Instant::now();
-    let mut session = model_runtime::load_directml_session(&args.model)?;
+    let (mut session, backend) = model_runtime::load_gpu_or_cpu_session(&args.model, 4, true)?;
     emit(json!({
         "type": "loaded",
+        "backend": backend,
         "task": "chords",
         "milliseconds": load_started.elapsed().as_millis(),
     }));
