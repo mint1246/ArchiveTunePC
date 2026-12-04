@@ -38,6 +38,12 @@ val buildNativeWindows = tasks.register<Exec>("buildNativeWindows") {
     inputs.files(script, source, header)
     outputs.dir(windowsOutputDir)
 
+    // PowerShell 7 (pwsh) sets PSModulePath to incompatible PS7 paths; if Gradle is invoked
+    // indirectly under pwsh (e.g., pwsh -> cmd.exe -> gradlew.bat), Windows PowerShell 5.1
+    // inherits it and fails to load built-in module functions. Clearing it lets powershell.exe
+    // reconstruct its own default module path.
+    environment.keys.removeIf { it.equals("PSModulePath", ignoreCase = true) }
+
     commandLine(
         "powershell.exe",
         "-NoProfile",

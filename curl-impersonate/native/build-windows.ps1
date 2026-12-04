@@ -24,7 +24,17 @@ if (-not (Test-Path -LiteralPath $ArchivePath)) {
     Move-Item -LiteralPath $Part -Destination $ArchivePath -Force
 }
 
-$ActualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [System.IO.File]::OpenRead($ArchivePath)
+    try {
+        $ActualSha = ([System.BitConverter]::ToString($sha256.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
+} finally {
+    $sha256.Dispose()
+}
 if ($ActualSha -ne $ExpectedSha256) {
     Remove-Item -LiteralPath $ArchivePath -Force -ErrorAction SilentlyContinue
     throw "SHA-256 mismatch for $ArchiveName : expected $ExpectedSha256, got $ActualSha"
