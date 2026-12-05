@@ -270,8 +270,9 @@ fun main() {
                 exitApplication()
             }
 
-            // GNOME/Wayland can map a translucent XWayland AWT window without painting it.
-            // Prefer a standard opaque window on Linux until transparent Compose surfaces are verified.
+            // Custom window chrome is an opaque rectangle, so keep transparent=false on every OS.
+            // On Windows, transparent=true forces DirectComposition premultiplied-alpha swapchains
+            // and disables DWM flip-model optimizations, substantially raising GPU bandwidth.
             val linuxWindow = System.getProperty("os.name").startsWith("Linux", ignoreCase = true)
             Window(
                 onCloseRequest = ::closeApplication,
@@ -279,7 +280,7 @@ fun main() {
                 title = "ArchiveTune",
                 icon = painterResource("icons/archivetune.png"),
                 undecorated = !linuxWindow,
-                transparent = !linuxWindow,
+                transparent = false,
                 resizable = true,
             ) {
                 val frameDensity = LocalDensity.current
@@ -376,6 +377,14 @@ fun main() {
                         else local.currentItem?.metadata?.artworkUri
                     }.distinctUntilChanged()
                 }.collectAsState(musicServices.playback.state.value.currentItem?.metadata?.artworkUri)
+                val dynamicBackdropPlaying by remember(musicServices, deviceRemote) {
+                    combine(
+                        musicServices.playback.state,
+                        deviceRemote.activeRemoteDevice,
+                    ) { local, remote ->
+                        remote?.playback?.isPlaying ?: local.isPlaying
+                    }.distinctUntilChanged()
+                }.collectAsState(musicServices.playback.state.value.isPlaying)
                 val lyricsContent: @Composable (Modifier, Boolean) -> Unit = remember {
                     { modifier, useShellDynamicBackdrop ->
                         moe.rukamori.archivetune.desktop.ui.DesktopLyricsView(
@@ -396,6 +405,7 @@ fun main() {
                             queueVisible = showQueue,
                             modifier = modifier,
                             useShellDynamicBackdrop = useShellDynamicBackdrop,
+                            windowActive = !windowState.isMinimized,
                         )
                     }
                 }
@@ -443,6 +453,7 @@ fun main() {
                         initialThemePreference = latestTheme,
                         initialAccentSeedArgb = latestAccentSeedArgb,
                         dynamicArtworkUri = dynamicArtworkUri,
+                        dynamicBackdropActive = dynamicBackdropPlaying && !windowState.isMinimized,
                         beatPulse = beatPulseProvider,
                         windowDragModifier = windowDragModifier,
                         windowControls = windowControls,

@@ -165,6 +165,7 @@ fun ArchiveTuneDesktopApp(
     initialThemePreference: DesktopThemePreference,
     initialAccentSeedArgb: Long? = null,
     dynamicArtworkUri: String? = null,
+    dynamicBackdropActive: Boolean = true,
     beatPulse: () -> Float = { 0f },
     onShellStateChanged: (DesktopDestination, DesktopThemePreference, Long?) -> Unit,
     windowDragModifier: Modifier = Modifier,
@@ -201,6 +202,7 @@ fun ArchiveTuneDesktopApp(
             if (dynamicActive) {
                 DynamicAppBackdrop(
                     artworkUri = dynamicArtworkUri,
+                    isPlaying = dynamicBackdropActive,
                     beatPulse = beatPulse,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -424,6 +426,7 @@ private enum class DesktopNavigationLayout { EXPANDED, RAIL, COMPACT }
 @Composable
 private fun DynamicAppBackdrop(
     artworkUri: String?,
+    isPlaying: Boolean = true,
     beatPulse: () -> Float = { 0f },
     modifier: Modifier = Modifier,
 ) {
@@ -439,6 +442,7 @@ private fun DynamicAppBackdrop(
         ) { artwork ->
             VibrantLyricsBackground(
                 artworkUri = artwork,
+                isPlaying = isPlaying,
                 modifier = Modifier.fillMaxSize(),
                 beatPulse = beatPulse,
             )

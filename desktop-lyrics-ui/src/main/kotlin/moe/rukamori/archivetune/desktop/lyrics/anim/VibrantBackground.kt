@@ -25,23 +25,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.asComposeShader
+import androidx.compose.ui.graphics.nativeCanvas
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.IRect
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.RuntimeEffect
@@ -56,8 +58,85 @@ private const val BLUR_SIZE = 128
 /** Gaussian sigma that (with the multi-stage downscale) matches Kawarp's 8-pass Kawase blur. */
 private const val BLUR_SIGMA = 10f
 
-/** Keep the ambient shader at 60 fps even on high-refresh desktop displays. */
-private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L
+/**
+ * Maximum side length for evaluating the domain-warp shader.
+ *
+ * The input texture is already a sigma-10 blurred 128x128 colour field and the simplex noise
+ * warp frequencies are < 1 cycle across the viewport, so running the fragment shader at 256px
+ * and bilinear-upscaling on the GPU is visually indistinguishable while cutting shader pixel
+ * work by ~100-180x on 1440p/4K/ultrawide displays.
+ */
+internal const val WARP_RENDER_MAX_DIM = 256
+
+/** Slow ambient flow (`time * 0.05`) needs at most 30 fps; beat pulses still update on demand. */
+private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 30L
+private const val FRAME_PACING_MARGIN_MS = 4L
+private const val FRAME_JITTER_TOLERANCE_NANOS = 2_000_000L
+
+/** Compute aspect-preserving low-res render bounds for the Kawarp shader. */
+internal fun kawarpRenderSize(widthPx: Float, heightPx: Float): Pair<Int, Int> {
+    val w = widthPx.coerceAtLeast(1f)
+    val h = heightPx.coerceAtLeast(1f)
+    val maxSide = maxOf(w, h)
+    if (maxSide <= WARP_RENDER_MAX_DIM) {
+        return w.roundToInt().coerceAtLeast(1) to h.roundToInt().coerceAtLeast(1)
+    }
+    val scale = WARP_RENDER_MAX_DIM / maxSide
+    return (w * scale).roundToInt().coerceIn(1, WARP_RENDER_MAX_DIM) to
+        (h * scale).roundToInt().coerceIn(1, WARP_RENDER_MAX_DIM)
+}
+
+/**
+ * Evaluates the Kawarp domain-warp shader in a compact offscreen GPU target via Skia's
+ * ImageFilter DAG and bilinear-upscales it to fill [widthPx] x [heightPx].
+ */
+internal fun drawKawarpBackground(
+    canvas: Canvas,
+    effect: RuntimeEffect,
+    childShader: Shader,
+    widthPx: Float,
+    heightPx: Float,
+    time: Float,
+    saturation: Float,
+    beatPulse: Float,
+    paint: Paint,
+) {
+    val (lowW, lowH) = kawarpRenderSize(widthPx, heightPx)
+    RuntimeShaderBuilder(effect).use { builder ->
+        builder.uniform("time", time)
+        builder.uniform("resolution", lowW.toFloat(), lowH.toFloat())
+        builder.uniform("saturation", saturation)
+        builder.uniform("beatPulse", beatPulse.coerceIn(0f, 1f))
+        builder.child("content", childShader)
+        builder.makeShader(null).use { skiaShader ->
+            if (lowW.toFloat() >= widthPx && lowH.toFloat() >= heightPx) {
+                paint.shader = skiaShader
+                try {
+                    canvas.drawRect(Rect.makeWH(widthPx, heightPx), paint)
+                } finally {
+                    paint.shader = null
+                }
+            } else {
+                ImageFilter.makeShader(skiaShader, true, IRect.makeWH(lowW, lowH)).use { shaderFilter ->
+                    val sx = widthPx / lowW.toFloat()
+                    val sy = heightPx / lowH.toFloat()
+                    ImageFilter.makeMatrixTransform(
+                        Matrix33.makeScale(sx, sy),
+                        SamplingMode.LINEAR,
+                        shaderFilter,
+                    ).use { upscaleFilter ->
+                        paint.imageFilter = upscaleFilter
+                        try {
+                            canvas.drawRect(Rect.makeWH(widthPx, heightPx), paint)
+                        } finally {
+                            paint.imageFilter = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** The domain-warp SkSL source (exposed for the compile smoke test). */
 internal fun kawarpShaderSource(): String = """
@@ -205,7 +284,7 @@ fun VibrantLyricsBackground(
     var effect by remember { mutableStateOf<RuntimeEffect?>(null) }
     var childShader by remember { mutableStateOf<Shader?>(null) }
     var time by remember { mutableFloatStateOf(0f) }
-    val playing by rememberUpdatedState(isPlaying)
+    val drawPaint = remember { Paint().apply { isAntiAlias = false } }
 
     // Compile the shader once.
     LaunchedEffect(Unit) {
@@ -236,27 +315,36 @@ fun VibrantLyricsBackground(
 
     DisposableEffect(Unit) {
         onDispose {
+            drawPaint.close()
             childShader?.close()
             effect?.close()
         }
     }
 
-    // Advance the warp clock. Paused playback freezes the flow instead of burning
-    // a full-screen RuntimeShader rebuild every frame.
-    LaunchedEffect(Unit) {
-        var lastRendered = 0L
+    // Advance the warp clock only while playing. Exiting when paused removes our
+    // BroadcastFrameClock awaiter completely so Skiko stops repainting idle frames, and
+    // sleeping between ticks prevents high-refresh monitors from waking Compose every vsync.
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        var lastWallNanos = 0L
         while (true) {
+            if (lastWallNanos != 0L) {
+                val elapsedWall = System.nanoTime() - lastWallNanos
+                val waitMs = ((BACKGROUND_FRAME_INTERVAL_NANOS - elapsedWall) / 1_000_000L) - FRAME_PACING_MARGIN_MS
+                if (waitMs > 0L) delay(waitMs)
+            }
             withFrameNanos { now ->
-                if (lastRendered == 0L) {
-                    lastRendered = now
-                    return@withFrameNanos
-                }
-
-                if (!playing) {
-                    lastRendered = now
-                } else if (now - lastRendered >= BACKGROUND_FRAME_INTERVAL_NANOS) {
-                    time += ((now - lastRendered) / 1e9f).toFloat()
-                    lastRendered = now
+                if (lastFrameNanos == 0L) {
+                    lastFrameNanos = now
+                    lastWallNanos = System.nanoTime()
+                } else {
+                    val deltaNanos = (now - lastFrameNanos).coerceAtLeast(0L)
+                    if (deltaNanos >= BACKGROUND_FRAME_INTERVAL_NANOS - FRAME_JITTER_TOLERANCE_NANOS) {
+                        time += (deltaNanos / 1e9f).toFloat().coerceAtMost(0.25f)
+                        lastFrameNanos = now
+                        lastWallNanos = System.nanoTime()
+                    }
                 }
             }
         }
@@ -269,17 +357,18 @@ fun VibrantLyricsBackground(
             .drawBehind {
                 val e = effect
                 val child = childShader
-                if (e != null && child != null && size.width > 0 && size.height > 0) {
-                    RuntimeShaderBuilder(e).use { builder ->
-                        builder.uniform("time", time)
-                        builder.uniform("resolution", size.width.toFloat(), size.height.toFloat())
-                        builder.uniform("saturation", 3.75f)
-                        builder.uniform("beatPulse", beatPulse().coerceIn(0f, 1f))
-                        builder.child("content", child)
-                        builder.makeShader(null).use { skiaShader ->
-                            drawRect(brush = ShaderBrush(skiaShader.asComposeShader()))
-                        }
-                    }
+                if (e != null && child != null && size.width > 0f && size.height > 0f) {
+                    drawKawarpBackground(
+                        canvas = drawContext.canvas.nativeCanvas,
+                        effect = e,
+                        childShader = child,
+                        widthPx = size.width,
+                        heightPx = size.height,
+                        time = time,
+                        saturation = 3.75f,
+                        beatPulse = beatPulse(),
+                        paint = drawPaint,
+                    )
                 } else {
                     // Fallback gradient when there is no artwork yet.
                     drawRect(

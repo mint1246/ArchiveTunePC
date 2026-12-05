@@ -2745,6 +2745,7 @@ internal fun DesktopLyricsView(
     queueVisible: Boolean = false,
     modifier: Modifier = Modifier,
     useShellDynamicBackdrop: Boolean = false,
+    windowActive: Boolean = true,
 ) {
     val localSnapshot by services.playback.state.collectAsState()
     val canvasState by services.canvas.state.collectAsState()
@@ -2857,6 +2858,7 @@ internal fun DesktopLyricsView(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     drawBackground = !useShellDynamicBackdrop,
                     seekEnabled = remoteActive || !guestInParty || partyState.canSeek,
+                    windowActive = windowActive,
                     onSeek = { positionMs ->
                         scope.launch {
                             if (remoteActive) {

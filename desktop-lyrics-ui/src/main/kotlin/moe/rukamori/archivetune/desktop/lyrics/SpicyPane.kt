@@ -21,7 +21,6 @@
  */
 package moe.rukamori.archivetune.desktop.lyrics
 
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring as composeSpring
 import androidx.compose.foundation.Canvas
@@ -50,17 +49,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -83,20 +81,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.sin
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.lyrics.anim.CubicSpline
 import moe.rukamori.archivetune.desktop.lyrics.anim.Spring
 import org.jetbrains.skia.BlendMode
+import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.Paint as SkiaPaint
 import org.jetbrains.skia.Point
 import org.jetbrains.skia.Rect as SkiaRect
 import org.jetbrains.skia.Shader
+import org.jetbrains.skia.Surface
 import java.util.regex.Pattern
 
 /* ---------------------------------------------------------------------------------- */
@@ -201,7 +205,28 @@ private fun alphaFor(distance: Float): Float = (1f / (1f + distance * 0.8f)).coe
 private fun scaleFor(distance: Float): Float = (1.05f - distance * 0.06f).coerceIn(0.97f, 1.05f)
 
 /** Subtle spatial blur, quantised to whole-line distance so it is not re-applied per frame. */
-private fun blurPxFor(dist: Int): Float = (1.15f * dist).coerceIn(0f, 3.5f)
+internal fun blurBucketFor(dist: Int): Int = dist.coerceIn(0, 3)
+
+internal fun blurPxFor(dist: Int): Float = (1.15f * blurBucketFor(dist)).coerceIn(0f, 3.5f)
+
+/** Compose Skia BlurEffect radius -> Gaussian sigma conversion. */
+internal fun blurRadiusToSigma(radiusPx: Float): Float =
+    if (radiusPx > 0f) radiusPx * 0.57735f + 0.5f else 0f
+
+/** Cap lyric animation loops at 60 fps so high-refresh monitors (100/144/240 Hz) don't over-render. */
+private const val LYRICS_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L
+private const val LYRICS_FRAME_PACING_MARGIN_MS = 4L
+
+private suspend fun awaitPacedFrame(lastWallNanos: Long): Long {
+    if (lastWallNanos != 0L) {
+        val elapsedWall = System.nanoTime() - lastWallNanos
+        val waitMs = ((LYRICS_FRAME_INTERVAL_NANOS - elapsedWall) / 1_000_000L) - LYRICS_FRAME_PACING_MARGIN_MS
+        if (waitMs > 0L) delay(waitMs)
+    }
+    var frameNanos = 0L
+    withFrameNanos { now -> frameNanos = now }
+    return frameNanos
+}
 
 /** SpicyLyrics spring tuning for the active word's glyph motion. */
 private const val SCALE_FREQ = 0.88
@@ -705,6 +730,9 @@ private class NativeTextEffects : AutoCloseable {
         isAntiAlias = true
         blendMode = BlendMode.DST_IN
     }
+    private var cachedGlowFilter: ImageFilter? = null
+    private var cachedGlowSigma: Float = Float.NaN
+    private var cachedGlowArgb: Int = 0
 
     fun drawBrightSweep(
         canvas: org.jetbrains.skia.Canvas,
@@ -759,21 +787,159 @@ private class NativeTextEffects : AutoCloseable {
         drawSource: () -> Unit,
     ) {
         if (sigma <= 0f || (argb ushr 24) == 0) return
-        ImageFilter.makeDropShadowOnly(0f, 0f, sigma, sigma, argb).use { glow ->
-            layerPaint.imageFilter = glow
-            canvas.saveLayer(bounds, layerPaint)
-            try {
-                drawSource()
-            } finally {
-                canvas.restore()
-                layerPaint.imageFilter = null
+        val quantizedSigma = (sigma * 2f).roundToInt() / 2f
+        val quantizedAlpha = ((argb ushr 24) and 0xFC)
+        val quantizedArgb = (quantizedAlpha shl 24) or (argb and 0x00FFFFFF)
+        if (quantizedAlpha == 0) return
+        val glow = if (
+            cachedGlowFilter != null &&
+            cachedGlowSigma == quantizedSigma &&
+            cachedGlowArgb == quantizedArgb
+        ) {
+            cachedGlowFilter!!
+        } else {
+            cachedGlowFilter?.close()
+            ImageFilter.makeDropShadowOnly(0f, 0f, quantizedSigma, quantizedSigma, quantizedArgb).also {
+                cachedGlowFilter = it
+                cachedGlowSigma = quantizedSigma
+                cachedGlowArgb = quantizedArgb
             }
+        }
+        layerPaint.imageFilter = glow
+        canvas.saveLayer(bounds, layerPaint)
+        try {
+            drawSource()
+        } finally {
+            canvas.restore()
+            layerPaint.imageFilter = null
         }
     }
 
     override fun close() {
+        cachedGlowFilter?.close()
+        cachedGlowFilter = null
         layerPaint.close()
         maskPaint.close()
+    }
+}
+
+/**
+ * Tight-bounds blurred image snapshot for an inactive lyric line.
+ *
+ * Applying `Modifier.blur()` to every visible full-width lyric line forces Skia to allocate
+ * 8-14 full-window-width GPU layers (~3360px wide on ultrawide monitors) and run a 2-pass
+ * Gaussian blur on every single frame (60-100x/sec). Inactive lines only have 3 discrete blur
+ * buckets and static text, so rasterising the tight ink bounds ONCE per (line, bucket) lets
+ * every frame draw a single textured quad with zero per-frame GPU blur passes.
+ */
+internal class BlurredLineSnapshot(
+    val image: Image,
+    val drawOffsetX: Float,
+    val drawOffsetY: Float,
+) : AutoCloseable {
+    override fun close() {
+        image.close()
+    }
+}
+
+internal class BlurredLineCache(
+    private val maxEntries: Int = 32,
+) : AutoCloseable {
+    private data class Key(val lineIndex: Int, val blurBucket: Int)
+
+    private val entries = object : LinkedHashMap<Key, BlurredLineSnapshot>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, BlurredLineSnapshot>?): Boolean {
+            if (size > maxEntries) {
+                eldest?.value?.close()
+                return true
+            }
+            return false
+        }
+    }
+
+    val size: Int get() = entries.size
+
+    fun getOrCreate(
+        lineIndex: Int,
+        blurBucket: Int,
+        sigma: Float,
+        containerWidthPx: Float,
+        textLayout: TextLayoutResult,
+        translationLayout: TextLayoutResult?,
+        translationTopGapPx: Float,
+    ): BlurredLineSnapshot? {
+        if (blurBucket <= 0 || sigma <= 0f || textLayout.lineCount <= 0) return null
+        val key = Key(lineIndex, blurBucket)
+        entries[key]?.let { return it }
+
+        val mainOffsetX = ((containerWidthPx - textLayout.size.width) / 2f).coerceAtLeast(0f)
+        var minLeft = Float.POSITIVE_INFINITY
+        var maxRight = Float.NEGATIVE_INFINITY
+        for (i in 0 until textLayout.lineCount) {
+            minLeft = minOf(minLeft, mainOffsetX + textLayout.getLineLeft(i))
+            maxRight = maxOf(maxRight, mainOffsetX + textLayout.getLineRight(i))
+        }
+        val translationOffsetX = if (translationLayout != null) {
+            ((containerWidthPx - translationLayout.size.width) / 2f).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        if (translationLayout != null && translationLayout.lineCount > 0) {
+            for (i in 0 until translationLayout.lineCount) {
+                minLeft = minOf(minLeft, translationOffsetX + translationLayout.getLineLeft(i))
+                maxRight = maxOf(maxRight, translationOffsetX + translationLayout.getLineRight(i))
+            }
+        }
+        if (!minLeft.isFinite() || !maxRight.isFinite() || maxRight <= minLeft) return null
+
+        val contentHeight = textLayout.size.height.toFloat() + if (translationLayout != null) {
+            translationTopGapPx + translationLayout.size.height.toFloat()
+        } else {
+            0f
+        }
+        val pad = ceil(sigma * 3f).toInt().coerceAtLeast(2)
+        val originX = kotlin.math.floor(minLeft).toFloat() - pad
+        val originY = -pad.toFloat()
+        val width = (ceil(maxRight - minLeft).toInt() + pad * 2).coerceIn(1, 4096)
+        val height = (ceil(contentHeight).toInt() + pad * 2).coerceIn(1, 2048)
+
+        val image = Surface.makeRasterN32Premul(width, height).use { surface ->
+            val skiaCanvas = surface.canvas
+            ImageFilter.makeBlur(sigma, sigma, FilterTileMode.DECAL, null, null).use { blur ->
+                SkiaPaint().use { paint ->
+                    paint.imageFilter = blur
+                    skiaCanvas.saveLayer(SkiaRect.makeWH(width.toFloat(), height.toFloat()), paint)
+                    try {
+                        skiaCanvas.save()
+                        skiaCanvas.translate(mainOffsetX - originX, -originY)
+                        textLayout.multiParagraph.paint(skiaCanvas.asComposeCanvas())
+                        skiaCanvas.restore()
+
+                        if (translationLayout != null) {
+                            skiaCanvas.save()
+                            skiaCanvas.translate(
+                                translationOffsetX - originX,
+                                textLayout.size.height.toFloat() + translationTopGapPx - originY,
+                            )
+                            translationLayout.multiParagraph.paint(skiaCanvas.asComposeCanvas())
+                            skiaCanvas.restore()
+                        }
+                    } finally {
+                        skiaCanvas.restore()
+                        paint.imageFilter = null
+                    }
+                }
+            }
+            surface.makeImageSnapshot()
+        }
+        val snapshot = BlurredLineSnapshot(image = image, drawOffsetX = originX, drawOffsetY = originY)
+        entries[key] = snapshot
+        return snapshot
+    }
+
+    override fun close() {
+        entries.values.forEach { it.close() }
+        entries.clear()
     }
 }
 
@@ -836,6 +1002,7 @@ fun SpicyLyricsView(
     modifier: Modifier = Modifier,
     onSeek: (Long) -> Unit = {},
     isPlaying: Boolean = true,
+    windowActive: Boolean = true,
 ) {
     LyricScene(
         lyrics = lyrics,
@@ -843,6 +1010,7 @@ fun SpicyLyricsView(
         modifier = modifier.fillMaxSize(),
         onSeek = onSeek,
         isPlaying = isPlaying,
+        windowActive = windowActive,
     )
 }
 
@@ -857,6 +1025,7 @@ private fun LyricScene(
     modifier: Modifier,
     onSeek: (Long) -> Unit,
     isPlaying: Boolean,
+    windowActive: Boolean,
 ) {
     val density = LocalDensity.current
     val sceneItems = remember(lyrics) { buildLyricsSceneItems(lyrics) }
@@ -880,15 +1049,111 @@ private fun LyricScene(
 
     val anchorSpring = remember(lyrics) { Spring(0.0, ANCHOR_FREQ, ANCHOR_DAMPING) }
 
-    LaunchedEffect(lyrics, sceneItems, isPlaying) {
+    LaunchedEffect(lyrics, sceneItems, isPlaying, windowActive) {
+        if (!windowActive) return@LaunchedEffect
+
         var lastFrame = 0L
+        var lastWallNanos = 0L
         var anchorWasInterlude = false
-        // Reused every frame so overlap tracking does not allocate a collection at 60/120 Hz.
+        // Reused every frame so overlap tracking does not allocate a collection at 60 Hz.
         val activeVocalMembership = BooleanArray(lyrics.lines.size)
         val animatedVocalMembership = BooleanArray(lyrics.lines.size)
-        // Latest position sample from the player; the backend provides controlled timing samples.
-        // times per second). Between samples we dead-reckon at wall-clock rate so the
-        // sweep/bounce animate smoothly instead of freezing and jumping per sample.
+
+        fun applyPositionAndStepAnchor(interpolatedPos: Long, dt: Double) {
+            var activeMembershipChanged = false
+            var animatedMembershipChanged = false
+            lyrics.lines.forEachIndexed { index, line ->
+                val active = isVocalLineActiveAt(interpolatedPos, line)
+                if (activeVocalMembership[index] != active) {
+                    activeVocalMembership[index] = active
+                    activeMembershipChanged = true
+                }
+
+                val animated = shouldKeepAnimatedLineAt(interpolatedPos, line)
+                if (animatedVocalMembership[index] != animated) {
+                    animatedVocalMembership[index] = animated
+                    animatedMembershipChanged = true
+                }
+            }
+            if (activeMembershipChanged) {
+                activeVocalLineIndicesState.value = buildSet {
+                    activeVocalMembership.forEachIndexed { index, active ->
+                        if (active) add(index)
+                    }
+                }
+            }
+            if (animatedMembershipChanged) {
+                animatedVocalLineIndicesState.value = buildSet {
+                    animatedVocalMembership.forEachIndexed { index, animated ->
+                        if (animated) add(index)
+                    }
+                }
+            }
+
+            val newActiveScene = activeSceneIndexAt(interpolatedPos, sceneItems)
+            if (newActiveScene >= 0 && newActiveScene != activeSceneIndexState.intValue) {
+                activeSceneIndexState.intValue = newActiveScene
+            }
+
+            val anchorTargetScene = when (val activeItem = sceneItems.getOrNull(newActiveScene)) {
+                is LyricsSceneItem.Interlude -> {
+                    activeVocalLineIndexState.intValue = activeItem.nextLineIndex
+                    anchorWasInterlude = true
+                    newActiveScene
+                }
+                is LyricsSceneItem.Vocal -> {
+                    val activeLine = activeItem.lineIndex
+                    activeVocalLineIndexState.intValue = activeLine
+                    val anchorLine = pinnedScrollAnchorLine(
+                        previousAnchorLine = scrollAnchorLineState.intValue,
+                        activeLine = activeLine,
+                        forceReset = anchorWasInterlude,
+                    )
+                    scrollAnchorLineState.intValue = anchorLine
+                    anchorWasInterlude = false
+                    vocalSceneIndices.getOrNull(anchorLine)?.takeIf { it >= 0 }
+                        ?: newActiveScene
+                }
+                null -> 0
+            }
+
+            anchorSpring.setGoal(anchorTargetScene.toDouble())
+            if (anchorSpring.canSleep()) {
+                anchorSpring.setGoal(anchorTargetScene.toDouble(), snap = true)
+                anchorState.floatValue = anchorTargetScene.toFloat()
+            } else {
+                anchorState.floatValue = anchorSpring.step(dt).toFloat()
+            }
+
+            positionState.longValue = interpolatedPos
+        }
+
+        if (!isPlaying) {
+            // While paused, never keep BroadcastFrameClock spinning at monitor refresh rate.
+            // Apply the current position, let the scroll anchor finish settling if needed,
+            // then suspend until a seek changes positionMsState.
+            var settledPos = positionMsState.value.coerceAtLeast(0L)
+            applyPositionAndStepAnchor(settledPos, 0.0167)
+            while (true) {
+                while (!anchorSpring.canSleep()) {
+                    val now = awaitPacedFrame(lastWallNanos)
+                    val dt = if (lastFrame == 0L) 0.0167 else ((now - lastFrame) / 1e9).coerceIn(0.0, 0.1)
+                    lastFrame = now
+                    lastWallNanos = System.nanoTime()
+                    val latestPos = positionMsState.value.coerceAtLeast(0L)
+                    settledPos = latestPos
+                    applyPositionAndStepAnchor(settledPos, dt)
+                }
+                val nextPos = positionMsState.first { it.coerceAtLeast(0L) != settledPos }.coerceAtLeast(0L)
+                settledPos = nextPos
+                lastFrame = 0L
+                lastWallNanos = 0L
+                applyPositionAndStepAnchor(settledPos, 0.0167)
+            }
+        }
+
+        // Latest position sample from the player; between samples we dead-reckon at wall-clock
+        // rate so the sweep/bounce animate smoothly instead of freezing and jumping per sample.
         var samplePos = positionMsState.value
         var sampleNanos = System.nanoTime()
         var smoothPosMs = samplePos.toDouble()
@@ -900,109 +1165,30 @@ private fun LyricScene(
             }
         }
         try {
-            // Player position samples are not perfectly phase-locked to the Compose
-            // frame clock. Never snap the visual clock to each new sample: doing that
-            // creates a tiny backward/forward step every sample and makes word handoffs
-            // look choppy even at a perfect 60/120 Hz render rate.
             while (true) {
-                // One loop, always running. The position feed and active-line tracking
-                // must never stall (that would freeze lyric sync during a buffer or
-                // seek). Playback time itself is frozen while paused, but the visual
-                // anchor can still settle after a seek or line change.
-                withFrameNanos { now ->
-                    val dt = if (lastFrame == 0L) 0.0167
-                    else ((now - lastFrame) / 1e9).coerceIn(0.0, 0.1)
-                    lastFrame = now
+                val now = awaitPacedFrame(lastWallNanos)
+                val dt = if (lastFrame == 0L) 0.0167 else ((now - lastFrame) / 1e9).coerceIn(0.0, 0.1)
+                lastFrame = now
+                lastWallNanos = System.nanoTime()
 
-                    val elapsedSinceSample = ((System.nanoTime() - sampleNanos) / 1_000_000.0)
-                        .coerceIn(0.0, 750.0)
-                    val predictedPos = samplePos.toDouble() + if (isPlaying) elapsedSinceSample else 0.0
+                val elapsedSinceSample = ((lastWallNanos - sampleNanos) / 1_000_000.0)
+                    .coerceIn(0.0, 750.0)
+                val predictedPos = samplePos.toDouble() + elapsedSinceSample
 
-                    if (!haveSmoothClock) {
-                        smoothPosMs = predictedPos
-                        haveSmoothClock = true
-                    } else if (isPlaying) {
-                        // Free-run at playback speed, then gently phase-lock to the latest
-                        // backend sample. Small sample jitter is absorbed instead of drawn.
-                        val freeRun = smoothPosMs + dt * 1000.0
-                        val error = predictedPos - freeRun
-                        smoothPosMs = if (kotlin.math.abs(error) > 220.0) {
-                            // Real seek/discontinuity: don't spend seconds easing to it.
-                            predictedPos
-                        } else {
-                            val correction = 1.0 - kotlin.math.exp(-dt * 10.0)
-                            freeRun + error * correction
-                        }
+                if (!haveSmoothClock) {
+                    smoothPosMs = predictedPos
+                    haveSmoothClock = true
+                } else {
+                    val freeRun = smoothPosMs + dt * 1000.0
+                    val error = predictedPos - freeRun
+                    smoothPosMs = if (abs(error) > 220.0) {
+                        predictedPos
                     } else {
-                        // Paused position should converge immediately and stay still.
-                        smoothPosMs = predictedPos
+                        val correction = 1.0 - kotlin.math.exp(-dt * 10.0)
+                        freeRun + error * correction
                     }
-                    val interpolatedPos = smoothPosMs.toLong().coerceAtLeast(0L)
-
-                    var activeMembershipChanged = false
-                    var animatedMembershipChanged = false
-                    lyrics.lines.forEachIndexed { index, line ->
-                        val active = isVocalLineActiveAt(interpolatedPos, line)
-                        if (activeVocalMembership[index] != active) {
-                            activeVocalMembership[index] = active
-                            activeMembershipChanged = true
-                        }
-
-                        val animated = shouldKeepAnimatedLineAt(interpolatedPos, line)
-                        if (animatedVocalMembership[index] != animated) {
-                            animatedVocalMembership[index] = animated
-                            animatedMembershipChanged = true
-                        }
-                    }
-                    if (activeMembershipChanged) {
-                        activeVocalLineIndicesState.value = buildSet {
-                            activeVocalMembership.forEachIndexed { index, active ->
-                                if (active) add(index)
-                            }
-                        }
-                    }
-                    if (animatedMembershipChanged) {
-                        animatedVocalLineIndicesState.value = buildSet {
-                            animatedVocalMembership.forEachIndexed { index, animated ->
-                                if (animated) add(index)
-                            }
-                        }
-                    }
-
-                    val newActiveScene = activeSceneIndexAt(interpolatedPos, sceneItems)
-                    if (newActiveScene >= 0 && newActiveScene != activeSceneIndexState.intValue) {
-                        activeSceneIndexState.intValue = newActiveScene
-                    }
-
-                    val anchorTargetScene = when (val activeItem = sceneItems.getOrNull(newActiveScene)) {
-                        is LyricsSceneItem.Interlude -> {
-                            // During a real instrumental gap the dots become the focal scene item.
-                            // Prewarm the lyric that will arrive after them while they animate.
-                            activeVocalLineIndexState.intValue = activeItem.nextLineIndex
-                            anchorWasInterlude = true
-                            newActiveScene
-                        }
-                        is LyricsSceneItem.Vocal -> {
-                            val activeLine = activeItem.lineIndex
-                            activeVocalLineIndexState.intValue = activeLine
-                            val anchorLine = pinnedScrollAnchorLine(
-                                previousAnchorLine = scrollAnchorLineState.intValue,
-                                activeLine = activeLine,
-                                forceReset = anchorWasInterlude,
-                            )
-                            scrollAnchorLineState.intValue = anchorLine
-                            anchorWasInterlude = false
-                            vocalSceneIndices.getOrNull(anchorLine)?.takeIf { it >= 0 }
-                                ?: newActiveScene
-                        }
-                        null -> 0
-                    }
-
-                    anchorSpring.setGoal(anchorTargetScene.toDouble())
-                    anchorState.floatValue = anchorSpring.step(dt).toFloat()
-
-                    positionState.longValue = interpolatedPos
                 }
+                applyPositionAndStepAnchor(smoothPosMs.toLong().coerceAtLeast(0L), dt)
             }
         } finally { observer.cancel() }
     }
@@ -1049,6 +1235,12 @@ private fun LyricScene(
         val textMeasurer = rememberTextMeasurer()
         val geometryCache = remember(lyrics, textStyle, contentWidthPx) {
             LineGeometryCache(textMeasurer, textStyle, contentWidthPx)
+        }
+        val blurredLineCache = remember(lyrics, textStyle, translationStyle, contentWidthPx, density.density) {
+            BlurredLineCache()
+        }
+        DisposableEffect(blurredLineCache) {
+            onDispose { blurredLineCache.close() }
         }
         LaunchedEffect(lyrics, textStyle, contentWidthPx, geometryCache) {
             val all = lyrics.lines
@@ -1102,14 +1294,17 @@ private fun LyricScene(
                                 translationStyle = translationStyle,
                                 contentWidthPx = contentWidthPx,
                                 geometryCache = geometryCache,
+                                blurredLineCache = blurredLineCache,
                                 onSeek = onSeek,
                                 isPlaying = isPlaying,
+                                windowActive = windowActive,
                             )
                         }
                         is LyricsSceneItem.Interlude -> InterludeDots(
                             interlude = item,
                             positionState = positionState,
                             isPlaying = isPlaying,
+                            windowActive = windowActive,
                             isActive = sceneIndex == activeSceneIndexState.value,
                         )
                     }
@@ -1184,6 +1379,7 @@ private fun InterludeDots(
     interlude: LyricsSceneItem.Interlude,
     positionState: State<Long>,
     isPlaying: Boolean,
+    windowActive: Boolean,
     isActive: Boolean,
 ) {
     if (!isActive) {
@@ -1211,45 +1407,52 @@ private fun InterludeDots(
     val runtime = remember(interlude) { InterludeFrameRuntime(positionState.value) }
     val drawTick = remember(interlude) { mutableIntStateOf(0) }
 
-    LaunchedEffect(interlude, isPlaying) {
-        var lastFrame = 0L
-        while (true) {
-            withFrameNanos { now ->
-                val elapsedNanos = if (lastFrame == 0L) 16_666_667L else now - lastFrame
-                val dt = (elapsedNanos / 1e9).coerceIn(0.001, 0.10)
-                lastFrame = now
+    LaunchedEffect(interlude, isPlaying, windowActive) {
+        fun updateDotsAt(pos: Long, dt: Double, snap: Boolean) {
+            runtime.positionMs = pos
+            val hiding = pos >= interlude.endMs - INTERLUDE_PREHIDE_MS
+            groupScale.setGoal(if (hiding) 0.0 else 1.0, snap = snap)
+            advanceSpring(groupScale, dt, !snap)
 
-                val pos = positionState.value
-                val positionChanged = pos != runtime.positionMs
-                runtime.positionMs = pos
-                val snap = !isPlaying
-
-                val hiding = pos >= interlude.endMs - INTERLUDE_PREHIDE_MS
-                groupScale.setGoal(if (hiding) 0.0 else 1.0, snap = snap)
-                advanceSpring(groupScale, dt, isPlaying)
-
-                dots.forEachIndexed { index, animation ->
-                    val (startMs, endMs) = dotTimes[index]
-                    val state = wordStateAt(pos, startMs, endMs)
-                    val progress = progressOf(pos, startMs, endMs)
-                    val curveProgress = when (state) {
-                        WordState.NOT_SUNG -> 0f
-                        WordState.ACTIVE -> progress
-                        WordState.SUNG -> 1f
-                    }
-
-                    animation.scale.setGoal(dotScaleCurve(curveProgress).toDouble(), snap = snap)
-                    animation.yOffset.setGoal(dotYOffsetCurve(curveProgress).toDouble(), snap = snap)
-                    animation.glow.setGoal(dotGlowCurve(curveProgress).toDouble(), snap = snap)
-                    animation.opacity.setGoal(dotOpacityCurve(curveProgress).toDouble(), snap = snap)
-                    advanceSpring(animation.scale, dt, isPlaying)
-                    advanceSpring(animation.yOffset, dt, isPlaying)
-                    advanceSpring(animation.glow, dt, isPlaying)
-                    advanceSpring(animation.opacity, dt, isPlaying)
+            dots.forEachIndexed { index, animation ->
+                val (startMs, endMs) = dotTimes[index]
+                val state = wordStateAt(pos, startMs, endMs)
+                val progress = progressOf(pos, startMs, endMs)
+                val curveProgress = when (state) {
+                    WordState.NOT_SUNG -> 0f
+                    WordState.ACTIVE -> progress
+                    WordState.SUNG -> 1f
                 }
 
-                if (isPlaying || positionChanged) drawTick.intValue++
+                animation.scale.setGoal(dotScaleCurve(curveProgress).toDouble(), snap = snap)
+                animation.yOffset.setGoal(dotYOffsetCurve(curveProgress).toDouble(), snap = snap)
+                animation.glow.setGoal(dotGlowCurve(curveProgress).toDouble(), snap = snap)
+                animation.opacity.setGoal(dotOpacityCurve(curveProgress).toDouble(), snap = snap)
+                advanceSpring(animation.scale, dt, !snap)
+                advanceSpring(animation.yOffset, dt, !snap)
+                advanceSpring(animation.glow, dt, !snap)
+                advanceSpring(animation.opacity, dt, !snap)
             }
+            drawTick.intValue++
+        }
+
+        if (!windowActive) return@LaunchedEffect
+        if (!isPlaying) {
+            snapshotFlow { positionState.value }.collect { pos ->
+                updateDotsAt(pos, 0.0167, snap = true)
+            }
+            return@LaunchedEffect
+        }
+
+        var lastFrame = 0L
+        var lastWallNanos = 0L
+        while (true) {
+            val now = awaitPacedFrame(lastWallNanos)
+            val elapsedNanos = if (lastFrame == 0L) 16_666_667L else now - lastFrame
+            val dt = (elapsedNanos / 1e9).coerceIn(0.001, 0.10)
+            lastFrame = now
+            lastWallNanos = System.nanoTime()
+            updateDotsAt(positionState.value, dt, snap = false)
         }
     }
 
@@ -1307,8 +1510,10 @@ private fun LyricLineContent(
     translationStyle: TextStyle,
     contentWidthPx: Int,
     geometryCache: LineGeometryCache?,
+    blurredLineCache: BlurredLineCache,
     onSeek: (Long) -> Unit,
     isPlaying: Boolean,
+    windowActive: Boolean,
 ) {
     // Focus changes only at lyric boundaries, so these animations run for the handful
     // of affected lines rather than recomposing the whole lyric scene every playback frame.
@@ -1323,11 +1528,14 @@ private fun LyricLineContent(
         animationSpec = composeSpring(dampingRatio = 0.88f, stiffness = 180f),
         label = "lyricLineScale",
     )
-    val animatedBlur by animateDpAsState(
-        targetValue = blurPxFor(focusDistance).dp,
-        animationSpec = composeSpring(dampingRatio = 1f, stiffness = 220f),
-        label = "lyricLineBlur",
-    )
+    val density = LocalDensity.current
+    val blurBucket = blurBucketFor(focusDistance)
+    val blurSigma = remember(blurBucket, density.density) {
+        blurRadiusToSigma(with(density) { blurPxFor(blurBucket).dp.toPx() })
+    }
+    val translationTopGapPx = with(density) { 2.dp.toPx() }
+    var textLayout by remember(line.text, textStyle, contentWidthPx) { mutableStateOf<TextLayoutResult?>(null) }
+    var translationLayout by remember(line.translation, translationStyle, contentWidthPx) { mutableStateOf<TextLayoutResult?>(null) }
 
     Column(
         modifier = Modifier
@@ -1339,9 +1547,38 @@ private fun LyricLineContent(
                 scaleX = animatedScale
                 scaleY = animatedScale
             }
-            .blur(radius = animatedBlur, edgeTreatment = BlurredEdgeTreatment.Rectangle)
             .clickable(onClick = { onSeek(line.startMs) })
-            .padding(vertical = 2.dp),
+            .padding(vertical = 2.dp)
+            .drawWithContent {
+                val layout = textLayout
+                val transLayout = translationLayout
+                val readyForCachedBlur =
+                    !useAnimatedRenderer &&
+                        blurBucket > 0 &&
+                        blurSigma > 0f &&
+                        layout != null &&
+                        (line.translation == null || transLayout != null)
+                if (readyForCachedBlur) {
+                    val snapshot = blurredLineCache.getOrCreate(
+                        lineIndex = lineIndex,
+                        blurBucket = blurBucket,
+                        sigma = blurSigma,
+                        containerWidthPx = size.width,
+                        textLayout = layout!!,
+                        translationLayout = transLayout,
+                        translationTopGapPx = translationTopGapPx,
+                    )
+                    if (snapshot != null) {
+                        drawContext.canvas.nativeCanvas.drawImage(
+                            snapshot.image,
+                            snapshot.drawOffsetX,
+                            snapshot.drawOffsetY,
+                        )
+                        return@drawWithContent
+                    }
+                }
+                drawContent()
+            },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (useAnimatedRenderer) {
@@ -1353,6 +1590,7 @@ private fun LyricLineContent(
                 textStyle = textStyle,
                 contentWidthPx = contentWidthPx,
                 isPlaying = isPlaying,
+                windowActive = windowActive,
                 geometryCache = geometryCache,
             )
         } else {
@@ -1361,6 +1599,7 @@ private fun LyricLineContent(
                 style = textStyle,
                 softWrap = true,
                 textAlign = TextAlign.Center,
+                onTextLayout = { textLayout = it },
             )
         }
         line.translation?.let { translation ->
@@ -1369,6 +1608,7 @@ private fun LyricLineContent(
                 style = translationStyle,
                 softWrap = true,
                 textAlign = TextAlign.Center,
+                onTextLayout = { translationLayout = it },
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
@@ -1408,6 +1648,7 @@ private fun ActiveLineText(
     textStyle: TextStyle,
     contentWidthPx: Int,
     isPlaying: Boolean,
+    windowActive: Boolean,
     geometryCache: LineGeometryCache?,
 ) {
     val fallbackMeasurer = rememberTextMeasurer()
@@ -1447,136 +1688,135 @@ private fun ActiveLineText(
     val runtime = remember(line) { InlineFrameRuntime(positionState.value) }
     val drawTick = remember(line) { mutableIntStateOf(0) }
 
-    LaunchedEffect(line, isPlaying, geometry) {
-        var lastFrame = 0L
-        while (true) {
-            withFrameNanos { now ->
-                val elapsedNanos = if (lastFrame == 0L) 16_666_667L else now - lastFrame
-                val dt = (elapsedNanos / 1e9).coerceIn(0.001, 0.10)
-                lastFrame = now
+    LaunchedEffect(line, isPlaying, windowActive, geometry) {
+        fun stepLineSprings(pos: Long, dt: Double, playing: Boolean) {
+            runtime.positionMs = pos
+            animations.forEachIndexed { wordIndex, animation ->
+                val word = line.words[wordIndex]
+                val endMs = geometry.wordAnimationEndMs[wordIndex]
+                val state = wordStateAt(pos, word.startMs, endMs)
+                val p = progressOf(pos, word.startMs, endMs)
+                val farFromWord = !playing || pos < word.startMs - FAR_WORD_SNAP_MS || pos > endMs + FAR_WORD_SNAP_MS
 
-                val pos = positionState.value
-                val positionChanged = pos != runtime.positionMs
-                runtime.positionMs = pos
-
-                animations.forEachIndexed { wordIndex, animation ->
-                    val word = line.words[wordIndex]
-                    val endMs = geometry.wordAnimationEndMs[wordIndex]
-                    val state = wordStateAt(pos, word.startMs, endMs)
-                    val p = progressOf(pos, word.startMs, endMs)
-                    val farFromWord = pos < word.startMs - FAR_WORD_SNAP_MS || pos > endMs + FAR_WORD_SNAP_MS
-
-                    val wordScaleTarget = when (state) {
-                        WordState.NOT_SUNG -> wordScaleCurve(0f)
-                        WordState.ACTIVE -> wordScaleCurve(p)
-                        WordState.SUNG -> wordScaleCurve(1f)
-                    }
-                    val wordYTarget = when (state) {
-                        WordState.NOT_SUNG -> wordYOffsetCurve(0f)
-                        WordState.ACTIVE -> wordYOffsetCurve(p)
-                        WordState.SUNG -> wordYOffsetCurve(1f)
-                    }
-                    val wordGlowTarget = when (state) {
-                        WordState.NOT_SUNG -> glowCurve(0f)
-                        WordState.ACTIVE -> glowCurve(p)
-                        WordState.SUNG -> glowCurve(1f)
-                    }
-
-                    animation.scale.setGoal(wordScaleTarget.toDouble(), snap = farFromWord)
-                    animation.yOffset.setGoal((wordYTarget * fontPx).toDouble(), snap = farFromWord)
-                    animation.glow.setGoal(wordGlowTarget.toDouble(), snap = farFromWord)
-                    if (!farFromWord) {
-                        advanceSpring(animation.scale, dt, isPlaying)
-                        advanceSpring(animation.yOffset, dt, isPlaying)
-                        advanceSpring(animation.glow, dt, isPlaying)
-                    }
-
-                    if (!geometry.wordLetterCapable[wordIndex]) return@forEachIndexed
-
-                    val letterSprings = animation.letters
-                    val wordLetters = timedLetters[wordIndex]
-                    val emphasis = emphasisProfiles[wordIndex]
-                    val activeLetterIndex = if (state == WordState.ACTIVE) {
-                        wordLetters.indexOfFirst { pos >= it.startMs && pos < it.endMs }
-                    } else -1
-                    val activeLetterProgress = if (activeLetterIndex >= 0) {
-                        val letter = wordLetters[activeLetterIndex]
-                        progressOf(pos, letter.startMs, letter.endMs)
-                    } else 0f
-
-                    val activeScale = emphasizedLetterScale(
-                        letterScaleCurve(activeLetterProgress),
-                        emphasis,
-                    )
-                    val activeY = letterYOffsetCurve(activeLetterProgress) * emphasis.yMultiplier
-                    val activeGlow = (glowCurve(activeLetterProgress) * emphasis.glowMultiplier)
-                        .coerceAtMost(1.25f)
-                    val restScale = letterScaleCurve(0f)
-                    val restY = letterYOffsetCurve(0f)
-                    val restGlow = glowCurve(0f)
-                    val sungScale = letterScaleCurve(1f)
-                    val sungY = letterYOffsetCurve(1f)
-                    val sungGlow = glowCurve(1f)
-                    val noActiveSungGlow = glowCurve(SUNG_LETTER_GLOW_PROGRESS)
-
-                    letterSprings.forEachIndexed { letterIndex, spring ->
-                        val letter = wordLetters[letterIndex]
-                        val letterState = wordStateAt(pos, letter.startMs, letter.endMs)
-
-                        var targetScale = restScale
-                        var targetY = restY
-                        var targetGlow = restGlow
-
-                        when (state) {
-                            WordState.NOT_SUNG -> Unit
-                            WordState.SUNG -> {
-                                targetScale = sungScale
-                                targetY = sungY
-                                targetGlow = sungGlow
-                            }
-                            WordState.ACTIVE -> {
-                                if (activeLetterIndex >= 0) {
-                                    val distance = abs(letterIndex - activeLetterIndex)
-                                    val falloff = (
-                                        1f / (1f + distance.toDouble().pow(emphasis.falloffExponent))
-                                    ).toFloat()
-                                    val glowFalloff = 1f / (1f + distance * 0.9f)
-                                    targetScale = restScale + (activeScale - restScale) * falloff
-                                    targetY = restY + (activeY - restY) * falloff
-                                    targetGlow = restGlow + (activeGlow - restGlow) * glowFalloff
-                                }
-                                // This override is present in SpicyLyrics: future letters
-                                // do not start moving just because the neighbouring one is active.
-                                if (letterState == WordState.NOT_SUNG) {
-                                    targetScale = restScale
-                                    targetY = restY
-                                    targetGlow = restGlow
-                                } else if (letterState == WordState.SUNG && activeLetterIndex < 0) {
-                                    targetGlow = noActiveSungGlow
-                                }
-                            }
-                        }
-
-                        spring.scale.setGoal(targetScale.toDouble(), snap = farFromWord)
-                        spring.yOffset.setGoal(targetY.toDouble(), snap = farFromWord)
-                        spring.glow.setGoal(targetGlow.toDouble(), snap = farFromWord)
-                        if (!farFromWord) {
-                            advanceSpring(spring.scale, dt, isPlaying)
-                            advanceSpring(spring.yOffset, dt, isPlaying)
-                            advanceSpring(spring.glow, dt, isPlaying)
-                        }
-                    }
+                val wordScaleTarget = when (state) {
+                    WordState.NOT_SUNG -> wordScaleCurve(0f)
+                    WordState.ACTIVE -> wordScaleCurve(p)
+                    WordState.SUNG -> wordScaleCurve(1f)
+                }
+                val wordYTarget = when (state) {
+                    WordState.NOT_SUNG -> wordYOffsetCurve(0f)
+                    WordState.ACTIVE -> wordYOffsetCurve(p)
+                    WordState.SUNG -> wordYOffsetCurve(1f)
+                }
+                val wordGlowTarget = when (state) {
+                    WordState.NOT_SUNG -> glowCurve(0f)
+                    WordState.ACTIVE -> glowCurve(p)
+                    WordState.SUNG -> glowCurve(1f)
                 }
 
-                // While playing, draw invalidation happens AFTER every spring has
-                // advanced. When paused the springs intentionally do not advance, so
-                // repeatedly invalidating the exact same frame only recreates Skia
-                // gradient/shadow state for no visual change. A paused seek still
-                // redraws immediately because the player position changed.
-                if (isPlaying || positionChanged) {
-                    drawTick.intValue++
+                animation.scale.setGoal(wordScaleTarget.toDouble(), snap = farFromWord)
+                animation.yOffset.setGoal((wordYTarget * fontPx).toDouble(), snap = farFromWord)
+                animation.glow.setGoal(wordGlowTarget.toDouble(), snap = farFromWord)
+                if (!farFromWord) {
+                    advanceSpring(animation.scale, dt, playing)
+                    advanceSpring(animation.yOffset, dt, playing)
+                    advanceSpring(animation.glow, dt, playing)
+                }
+
+                if (!geometry.wordLetterCapable[wordIndex]) return@forEachIndexed
+
+                val letterSprings = animation.letters
+                val wordLetters = timedLetters[wordIndex]
+                val emphasis = emphasisProfiles[wordIndex]
+                val activeLetterIndex = if (state == WordState.ACTIVE) {
+                    wordLetters.indexOfFirst { pos >= it.startMs && pos < it.endMs }
+                } else -1
+                val activeLetterProgress = if (activeLetterIndex >= 0) {
+                    val letter = wordLetters[activeLetterIndex]
+                    progressOf(pos, letter.startMs, letter.endMs)
+                } else 0f
+
+                val activeScale = emphasizedLetterScale(
+                    letterScaleCurve(activeLetterProgress),
+                    emphasis,
+                )
+                val activeY = letterYOffsetCurve(activeLetterProgress) * emphasis.yMultiplier
+                val activeGlow = (glowCurve(activeLetterProgress) * emphasis.glowMultiplier)
+                    .coerceAtMost(1.25f)
+                val restScale = letterScaleCurve(0f)
+                val restY = letterYOffsetCurve(0f)
+                val restGlow = glowCurve(0f)
+                val sungScale = letterScaleCurve(1f)
+                val sungY = letterYOffsetCurve(1f)
+                val sungGlow = glowCurve(1f)
+                val noActiveSungGlow = glowCurve(SUNG_LETTER_GLOW_PROGRESS)
+
+                letterSprings.forEachIndexed { letterIndex, spring ->
+                    val letter = wordLetters[letterIndex]
+                    val letterState = wordStateAt(pos, letter.startMs, letter.endMs)
+
+                    var targetScale = restScale
+                    var targetY = restY
+                    var targetGlow = restGlow
+
+                    when (state) {
+                        WordState.NOT_SUNG -> Unit
+                        WordState.SUNG -> {
+                            targetScale = sungScale
+                            targetY = sungY
+                            targetGlow = sungGlow
+                        }
+                        WordState.ACTIVE -> {
+                            if (activeLetterIndex >= 0) {
+                                val distance = abs(letterIndex - activeLetterIndex)
+                                val falloff = (
+                                    1f / (1f + distance.toDouble().pow(emphasis.falloffExponent))
+                                ).toFloat()
+                                val glowFalloff = 1f / (1f + distance * 0.9f)
+                                targetScale = restScale + (activeScale - restScale) * falloff
+                                targetY = restY + (activeY - restY) * falloff
+                                targetGlow = restGlow + (activeGlow - restGlow) * glowFalloff
+                            }
+                            if (letterState == WordState.NOT_SUNG) {
+                                targetScale = restScale
+                                targetY = restY
+                                targetGlow = restGlow
+                            } else if (letterState == WordState.SUNG && activeLetterIndex < 0) {
+                                targetGlow = noActiveSungGlow
+                            }
+                        }
+                    }
+
+                    spring.scale.setGoal(targetScale.toDouble(), snap = farFromWord)
+                    spring.yOffset.setGoal(targetY.toDouble(), snap = farFromWord)
+                    spring.glow.setGoal(targetGlow.toDouble(), snap = farFromWord)
+                    if (!farFromWord) {
+                        advanceSpring(spring.scale, dt, playing)
+                        advanceSpring(spring.yOffset, dt, playing)
+                        advanceSpring(spring.glow, dt, playing)
+                    }
                 }
             }
+            drawTick.intValue++
+        }
+
+        if (!windowActive) return@LaunchedEffect
+        if (!isPlaying) {
+            snapshotFlow { positionState.value }.collect { pos ->
+                stepLineSprings(pos, 0.0167, playing = false)
+            }
+            return@LaunchedEffect
+        }
+
+        var lastFrame = 0L
+        var lastWallNanos = 0L
+        while (true) {
+            val now = awaitPacedFrame(lastWallNanos)
+            val elapsedNanos = if (lastFrame == 0L) 16_666_667L else now - lastFrame
+            val dt = (elapsedNanos / 1e9).coerceIn(0.001, 0.10)
+            lastFrame = now
+            lastWallNanos = System.nanoTime()
+            stepLineSprings(positionState.value, dt, playing = true)
         }
     }
 
@@ -1760,6 +2000,61 @@ private fun DrawScope.drawAnimatedLine(
                             positionMs >= lt.letter.startMs && positionMs < lt.letter.endMs
                         }
 
+                        // Batch all glowing letters into ONE word-level saveLayer + drop-shadow
+                        // blur pass instead of allocating a separate 16-sigma GPU blur layer for
+                        // every letter in the word (6-12x fewer render-target switches per frame).
+                        var maxLetterGlow = 0f
+                        for (letterIndex in letters.indices) {
+                            val g = animation.letters[letterIndex].glow.snapshotPosition().toFloat()
+                            if (g > maxLetterGlow) maxLetterGlow = g
+                        }
+                        if (maxLetterGlow > 0.01f) {
+                            val pad = 28f
+                            val wordGlowBounds = SkiaRect(
+                                lineOffsetX + left - pad,
+                                wordTop - pad,
+                                lineOffsetX + right + pad,
+                                wordBottom + pad,
+                            )
+                            clipRect(
+                                wordGlowBounds.left,
+                                wordGlowBounds.top,
+                                wordGlowBounds.right,
+                                wordGlowBounds.bottom,
+                            ) {
+                                nativeTextEffects.drawGlow(
+                                    canvas = native,
+                                    bounds = wordGlowBounds,
+                                    sigma = 4f + 12f * maxLetterGlow,
+                                    argb = whiteArgb((maxLetterGlow * 0.82f).coerceIn(0f, 0.92f)),
+                                ) {
+                                    val glowThreshold = (maxLetterGlow * 0.25f).coerceAtLeast(0.08f)
+                                    letters.forEachIndexed { letterIndex, letterText ->
+                                        val spring = animation.letters[letterIndex]
+                                        if (spring.glow.snapshotPosition().toFloat() < glowThreshold) {
+                                            return@forEachIndexed
+                                        }
+                                        val bandLeft = lineOffsetX + letterText.box.left
+                                        val bandRight = lineOffsetX + letterText.box.right
+                                        val bandCenterX = (bandLeft + bandRight) / 2f
+                                        val bandCenterY = (letterText.box.top + letterText.box.bottom) / 2f
+                                        val letterScale = spring.scale.snapshotPosition().toFloat()
+                                        native.save()
+                                        native.translate(bandCenterX, bandCenterY)
+                                        native.scale(letterScale, letterScale)
+                                        native.translate(
+                                            -bandCenterX,
+                                            -bandCenterY + spring.yOffset.snapshotPosition().toFloat() * 2f,
+                                        )
+                                        clipRect(bandLeft, letterText.box.top, bandRight, letterText.box.bottom) {
+                                            drawText(geometry.brightLayout, topLeft = topLeft)
+                                        }
+                                        native.restore()
+                                    }
+                                }
+                            }
+                        }
+
                         letters.forEachIndexed letterLoop@ { letterIndex, letterText ->
                             val spring = animation.letters[letterIndex]
                             val timed = letterText.letter
@@ -1775,7 +2070,6 @@ private fun DrawScope.drawAnimatedLine(
                             val bandRight = lineOffsetX + letterText.box.right
                             val bandCenterX = (bandLeft + bandRight) / 2f
                             val bandCenterY = (letterText.box.top + letterText.box.bottom) / 2f
-                            val letterGlow = spring.glow.snapshotPosition().toFloat()
                             val letterScale = spring.scale.snapshotPosition().toFloat()
 
                             native.save()
@@ -1792,7 +2086,7 @@ private fun DrawScope.drawAnimatedLine(
                                 bottom = letterText.box.bottom,
                                 t = t,
                                 rtl = letterText.rtl,
-                                glow = letterGlow,
+                                glow = 0f,
                             )
                             native.restore()
                         }

@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.collectLatest
@@ -178,12 +179,18 @@ fun DesktopBeatSyncHost(
     val shouldRender = active && controller.visualsEnabled && controller.hasBeatData && controller.playbackRunning
     LaunchedEffect(controller, shouldRender) {
         if (!shouldRender) return@LaunchedEffect
-        var lastRenderedNanos = 0L
+        var lastRenderedWallNanos = 0L
         while (true) {
-            withFrameNanos { frameNanos ->
-                if (lastRenderedNanos == 0L || frameNanos - lastRenderedNanos >= BEAT_VISUAL_FRAME_INTERVAL_NANOS) {
-                    controller.renderFrame(System.nanoTime())
-                    lastRenderedNanos = frameNanos
+            if (lastRenderedWallNanos != 0L) {
+                val elapsed = System.nanoTime() - lastRenderedWallNanos
+                val waitMs = ((BEAT_VISUAL_FRAME_INTERVAL_NANOS - elapsed) / 1_000_000L) - BEAT_FRAME_PACING_MARGIN_MS
+                if (waitMs > 0L) delay(waitMs)
+            }
+            withFrameNanos {
+                val now = System.nanoTime()
+                if (lastRenderedWallNanos == 0L || now - lastRenderedWallNanos >= BEAT_VISUAL_FRAME_INTERVAL_NANOS - BEAT_FRAME_JITTER_TOLERANCE_NANOS) {
+                    controller.renderFrame(now)
+                    lastRenderedWallNanos = now
                 }
             }
         }
@@ -281,3 +288,5 @@ private const val ATTACK_FRACTION = 0.13f
 private const val DECAY_FRACTION = 0.52f
 private const val MIN_BEAT_INTERVAL_SECONDS = 0.05f
 private const val BEAT_VISUAL_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L
+private const val BEAT_FRAME_PACING_MARGIN_MS = 4L
+private const val BEAT_FRAME_JITTER_TOLERANCE_NANOS = 2_000_000L

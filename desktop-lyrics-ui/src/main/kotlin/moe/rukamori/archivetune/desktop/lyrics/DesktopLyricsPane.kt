@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.desktop.lyrics.anim.VibrantLyricsBackground
 import moe.rukamori.archivetune.chords.ChordTrackSource
@@ -70,6 +73,13 @@ import moe.rukamori.archivetune.lyrics.LyricsMatchQuality
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchResult
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchStatus
 import moe.rukamori.archivetune.lyrics.LyricsRequest
+import moe.rukamori.archivetune.playback.api.PlaybackItem
+
+private data class LyricsPlaybackUiState(
+    val currentItem: PlaybackItem?,
+    val isPlaying: Boolean,
+    val pitchSemitones: Float,
+)
 
 /**
  * Public entry point. Loads either the new SpicyLyrics-style render or the legacy
@@ -82,6 +92,7 @@ fun DesktopLyricsPane(
     drawBackground: Boolean = true,
     seekEnabled: Boolean = true,
     onSeek: ((Long) -> Unit)? = null,
+    windowActive: Boolean = true,
 ) {
     DisposableEffect(presenter) {
         presenter.setActive(true)
@@ -93,7 +104,36 @@ fun DesktopLyricsPane(
     val chordState by presenter.chordState.collectAsState()
     val translationState by presenter.translationState.collectAsState()
     val alignmentState by presenter.alignmentState.collectAsState()
-    val playback by presenter.playbackState.collectAsState()
+    val initialPlayback = remember(presenter) {
+        presenter.playbackState.value.let { snapshot ->
+            LyricsPlaybackUiState(
+                currentItem = snapshot.currentItem,
+                isPlaying = snapshot.isPlaying,
+                pitchSemitones = snapshot.pitchSemitones,
+            )
+        }
+    }
+    val playback by remember(presenter) {
+        presenter.playbackState
+            .map { snapshot ->
+                LyricsPlaybackUiState(
+                    currentItem = snapshot.currentItem,
+                    isPlaying = snapshot.isPlaying,
+                    pitchSemitones = snapshot.pitchSemitones,
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialPlayback)
+    val latestSeekEnabled by rememberUpdatedState(seekEnabled)
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    val handleSeek = remember(presenter) {
+        { positionMs: Long ->
+            if (latestSeekEnabled) {
+                val callback = latestOnSeek
+                if (callback != null) callback(positionMs) else presenter.seekToMs(positionMs)
+            }
+        }
+    }
     var showSearch by remember(searchState.itemId) { mutableStateOf(false) }
     var showChords by remember(searchState.itemId) { mutableStateOf(false) }
     var showTranslation by remember(searchState.itemId) { mutableStateOf(false) }
@@ -123,7 +163,7 @@ fun DesktopLyricsPane(
 
     Box(modifier.fillMaxSize()) {
         if (drawBackground) {
-            VibrantLyricsBackground(artworkUri = artwork, isPlaying = playback.isPlaying)
+            VibrantLyricsBackground(artworkUri = artwork, isPlaying = playback.isPlaying && windowActive)
         }
         Column(Modifier.fillMaxSize()) {
             HeaderRow(
@@ -268,22 +308,15 @@ fun DesktopLyricsPane(
                                         lyrics = built,
                                         positionMsState = presenter.positionMsFlow,
                                         modifier = Modifier.fillMaxSize(),
-                                        onSeek = {
-                                            if (seekEnabled) {
-                                                if (onSeek != null) onSeek(it) else presenter.seekToMs(it)
-                                            }
-                                        },
+                                        onSeek = handleSeek,
                                         isPlaying = playback.isPlaying,
+                                        windowActive = windowActive,
                                     )
                                 } else {
                                     SimpleLyricsView(
                                         timeline = translatedTimeline,
                                         modifier = Modifier.fillMaxSize(),
-                                        onSeek = {
-                                            if (seekEnabled) {
-                                                if (onSeek != null) onSeek(it) else presenter.seekToMs(it)
-                                            }
-                                        },
+                                        onSeek = handleSeek,
                                     )
                                 }
                             }

@@ -495,4 +495,39 @@ class SpicyPaneGlyphTest {
         assertEquals(1, pinnedScrollAnchorLine(previousAnchorLine = 3, activeLine = 1))
         assertEquals(4, pinnedScrollAnchorLine(previousAnchorLine = 2, activeLine = 4, forceReset = true))
     }
+
+    @Test
+    fun blurredLineCacheUsesTightBoundsAndBoundedLru() {
+        assertEquals(0, blurBucketFor(0))
+        assertEquals(1, blurBucketFor(1))
+        assertEquals(3, blurBucketFor(10))
+        assertEquals(0f, blurRadiusToSigma(0f))
+        assertTrue(blurRadiusToSigma(2f) > 1f)
+
+        val shortLayout = measure("Hello", maxWidth = 3360)
+        val translationLayout = measure("World", maxWidth = 3360)
+        val cache = BlurredLineCache(maxEntries = 2)
+        try {
+            assertEquals(
+                null,
+                cache.getOrCreate(0, 0, 0f, 3360f, shortLayout, null, 2f),
+                "distance-0 lines should not allocate a blurred snapshot",
+            )
+            val first = cache.getOrCreate(0, 1, blurRadiusToSigma(1.5f), 3360f, shortLayout, translationLayout, 2f)
+            assertTrue(first != null, "expected tight blurred snapshot")
+            assertTrue(
+                first.image.width < 600,
+                "expected tight snapshot width instead of 3360px container width, got ${first.image.width}",
+            )
+            val cached = cache.getOrCreate(0, 1, blurRadiusToSigma(1.5f), 3360f, shortLayout, translationLayout, 2f)
+            assertTrue(first === cached, "expected cache hit to reuse existing Skia Image")
+
+            cache.getOrCreate(1, 2, blurRadiusToSigma(2.5f), 3360f, shortLayout, null, 2f)
+            cache.getOrCreate(2, 3, blurRadiusToSigma(3.5f), 3360f, shortLayout, null, 2f)
+            assertEquals(2, cache.size, "LRU cache must stay bounded to maxEntries")
+        } finally {
+            cache.close()
+            assertEquals(0, cache.size)
+        }
+    }
 }
