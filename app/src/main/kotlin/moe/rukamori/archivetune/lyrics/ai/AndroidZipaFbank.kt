@@ -158,7 +158,9 @@ object AndroidZipaFbank {
                 val endF = (startF + chunk).coerceAtMost(numFrames)
                 async(Dispatchers.Default) {
                     if (startF < endF) {
-                        computeKaldiFbankRange(audio, features, startF, endF, onCheckActive)
+                        AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                            computeKaldiFbankRange(audio, features, startF, endF, onCheckActive)
+                        }
                     }
                 }
             }.awaitAll()

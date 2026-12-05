@@ -203,6 +203,73 @@ class AndroidOnnxRuntime(
     }
 
     /**
+     * Fast ARM64 XNNPACK/MLAS CPU session for quantized (`MatMulNBits`) dynamic-shape models
+     * (mmBERT line extractor and ZIPA dual-vocal aligner). On mobile GPUs (e.g. Adreno 740),
+     * Dawn WebGPU is 2.6x-3.6x slower on quantized dynamic-shape transformers and blocks the
+     * shared Vulkan queue used by SurfaceFlinger/HWUI, causing multi-second system-wide jank.
+     * Capping threads at [maxThreads] leaves half the cores free for 120 Hz UI/audio.
+     */
+    fun createQuantizedCpuSession(
+        model: File,
+        contract: AndroidOnnxModelContract? = null,
+        maxThreads: Int = 4,
+    ): AndroidOnnxSession {
+        require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
+        val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        val environment = OrtEnvironment.getEnvironment()
+        val available = OrtEnvironment.getAvailableProviders()
+        val availableNames = available.map(OrtProvider::name).toSet()
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, maxThreads.coerceAtLeast(2))
+        val started = System.nanoTime()
+        val options = OrtSession.SessionOptions()
+        try {
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            options.setMemoryPatternOptimization(true)
+            options.setCPUArenaAllocator(true)
+            options.setInterOpNumThreads(1)
+            options.setIntraOpNumThreads(threads)
+            options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
+            val hasXnnpack = OrtProvider.XNNPACK in available
+            if (hasXnnpack) {
+                runCatching {
+                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+            }
+            val session = environment.createSession(model.absolutePath, options)
+            val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
+            val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
+            if (missingInputs.isNotEmpty() || missingOutputs.isNotEmpty()) {
+                session.close()
+                error("Unexpected ONNX graph contract; missing inputs=$missingInputs outputs=$missingOutputs")
+            }
+            val durationMs = elapsedMs(started)
+            val selected = AndroidOnnxProvider.XNNPACK
+            val attempt =
+                AndroidOnnxProviderAttempt(
+                    provider = selected,
+                    available = hasXnnpack,
+                    selected = true,
+                    message = "loaded quantized CPU (${if (hasXnnpack) "XNNPACK+MLAS" else "MLAS"}, threads=$threads, BASIC_OPT)",
+                    durationMs = durationMs,
+                )
+            val diagnostics =
+                AndroidOnnxDiagnostics(
+                    ortVersion = environment.version,
+                    abi = abi.ifBlank { "unknown" },
+                    availableProviders = availableNames,
+                    attempts = listOf(attempt),
+                    selectedProvider = selected,
+                    sessionCreateMs = durationMs,
+                )
+            _diagnostics.value = diagnostics
+            Timber.tag(LOG_TAG).i("quantized CPU session ready in %d ms: %s", durationMs, diagnostics.summary())
+            return AndroidOnnxSession(session, diagnostics)
+        } finally {
+            options.close()
+        }
+    }
+
+    /**
      * Lightweight CPU/XNNPACK session for small auxiliary models (e.g. Mini-Jev link scorer and
      * ReNikud Hebrew G2P) where GPU shader compilation would cost more than the entire inference.
      */
@@ -216,6 +283,7 @@ class AndroidOnnxRuntime(
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val options = OrtSession.SessionOptions()
         try {
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             options.setMemoryPatternOptimization(true)
             options.setCPUArenaAllocator(true)
             options.setInterOpNumThreads(1)
@@ -320,7 +388,7 @@ class AndroidOnnxRuntime(
             AndroidOnnxProvider.XNNPACK ->
                 options.addXnnpack(
                     mapOf(
-                        "intra_op_num_threads" to Runtime.getRuntime().availableProcessors().coerceAtLeast(1).toString(),
+                        "intra_op_num_threads" to Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
                     ),
                 )
         }

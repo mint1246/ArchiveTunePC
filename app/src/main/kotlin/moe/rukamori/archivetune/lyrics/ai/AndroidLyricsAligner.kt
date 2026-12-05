@@ -20,13 +20,18 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.ContentMetadata
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -99,6 +104,8 @@ class AndroidLyricsAligner
                 .followRedirects(true)
                 .build()
         private val alignMutex = Mutex()
+        private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private var idleEvictJob: Job? = null
 
         @Volatile private var zipaSession: AndroidOnnxSession? = null
         @Volatile private var renikudG2p: AndroidRenikudG2p? = null
@@ -123,6 +130,8 @@ class AndroidLyricsAligner
         ): Result<String> =
             try {
                 alignMutex.withLock {
+                    idleEvictJob?.cancel()
+                    try {
                     val totalStarted = System.nanoTime()
                     val plainLines = extractAlignableLines(rawLyrics)
                     if (plainLines.isEmpty()) {
@@ -175,10 +184,19 @@ class AndroidLyricsAligner
 
                     _state.value = AndroidLyricsAlignmentState.Aligning(mediaId, "Loading ONNX model…", 0.36f)
                     val loadStarted = System.nanoTime()
-                    val activeZipa = withContext(Dispatchers.Default) { ensureZipaSession(zipaBundle.model) }
+                    val activeZipa =
+                        withContext(Dispatchers.Default) {
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                ensureZipaSession(zipaBundle.model)
+                            }
+                        }
                     val activeRenikud =
                         if (renikudBundle != null) {
-                            withContext(Dispatchers.Default) { ensureRenikud(renikudBundle.model) }
+                            withContext(Dispatchers.Default) {
+                                AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                    ensureRenikud(renikudBundle.model)
+                                }
+                            }
                         } else {
                             null
                         }
@@ -189,7 +207,9 @@ class AndroidLyricsAligner
                     val audioStarted = System.nanoTime()
                     val audio =
                         withContext(Dispatchers.IO) {
-                            decodeTrackAudio16kMono(mediaId, mediaItem)
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                decodeTrackAudio16kMono(mediaId, mediaItem)
+                            }
                         }
                     val audioMs = elapsedMs(audioStarted)
                     currentCoroutineContext().ensureActive()
@@ -200,7 +220,9 @@ class AndroidLyricsAligner
                     val g2pStarted = System.nanoTime()
                     val (wordRecords, flatTokens) =
                         withContext(Dispatchers.Default) {
-                            phonemizeLines(plainLines, activeRenikud, tokenToId)
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                phonemizeLines(plainLines, activeRenikud, tokenToId)
+                            }
                         }
                     val g2pMs = elapsedMs(g2pStarted)
                     check(flatTokens.isNotEmpty()) { "Phonemization produced no alignable IPA tokens" }
@@ -209,10 +231,13 @@ class AndroidLyricsAligner
                     _state.value = AndroidLyricsAlignmentState.Aligning(mediaId, "Extracting vocal features…", 0.58f)
                     val fbankStarted = System.nanoTime()
                     val coroutineCtx = currentCoroutineContext()
+                    val fbankWorkers = Runtime.getRuntime().availableProcessors().coerceIn(1, 3)
                     val fbank =
                         withContext(Dispatchers.Default) {
-                            AndroidZipaFbank.applyVocalHighpass100hzInPlace(audio)
-                            AndroidZipaFbank.computeKaldiFbankParallel(audio) { coroutineCtx.ensureActive() }
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                AndroidZipaFbank.applyVocalHighpass100hzInPlace(audio)
+                            }
+                            AndroidZipaFbank.computeKaldiFbankParallel(audio, workers = fbankWorkers) { coroutineCtx.ensureActive() }
                         }
                     val fbankMs = elapsedMs(fbankStarted)
                     val totalFbankFrames = fbank.size / AndroidZipaFbank.NUM_BINS
@@ -223,13 +248,15 @@ class AndroidLyricsAligner
                     val zipaStarted = System.nanoTime()
                     val zipaOut =
                         withContext(Dispatchers.Default) {
-                            AndroidCtcDualVocalAligner.runZipaWindowed(activeZipa, fbank, totalFbankFrames) { winFrac ->
-                                _state.value =
-                                    AndroidLyricsAlignmentState.Aligning(
-                                        mediaId = mediaId,
-                                        stage = "Aligning vocals (${(winFrac * 100).toInt()}%)…",
-                                        progress = 0.65f + winFrac * 0.25f,
-                                    )
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                AndroidCtcDualVocalAligner.runZipaWindowed(activeZipa, fbank, totalFbankFrames) { winFrac ->
+                                    _state.value =
+                                        AndroidLyricsAlignmentState.Aligning(
+                                            mediaId = mediaId,
+                                            stage = "Aligning vocals (${(winFrac * 100).toInt()}%)…",
+                                            progress = 0.65f + winFrac * 0.25f,
+                                        )
+                                }
                             }
                         }
                     val zipaMs = elapsedMs(zipaStarted)
@@ -241,19 +268,21 @@ class AndroidLyricsAligner
                     val frameMs = durationMs.toDouble() / zipaOut.totalOutFrames.toDouble()
                     val ttml =
                         withContext(Dispatchers.Default) {
-                            val alignedLines =
-                                AndroidCtcDualVocalAligner.alignLinesWithDualVocal(
-                                    lines = plainLines,
-                                    wordRecords = wordRecords,
-                                    flatTokens = flatTokens,
-                                    logProbs = zipaOut.logProbs,
-                                    logProbsBg = zipaOut.logProbsBg,
-                                    totalOutFrames = zipaOut.totalOutFrames,
-                                    vocabSize = zipaOut.vocabSize,
-                                    frameMs = frameMs,
-                                    durationMs = durationMs,
-                                )
-                            AndroidCtcDualVocalAligner.formatAlignedLinesAsTtml(alignedLines, durationMs)
+                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                                val alignedLines =
+                                    AndroidCtcDualVocalAligner.alignLinesWithDualVocal(
+                                        lines = plainLines,
+                                        wordRecords = wordRecords,
+                                        flatTokens = flatTokens,
+                                        logProbs = zipaOut.logProbs,
+                                        logProbsBg = zipaOut.logProbsBg,
+                                        totalOutFrames = zipaOut.totalOutFrames,
+                                        vocabSize = zipaOut.vocabSize,
+                                        frameMs = frameMs,
+                                        durationMs = durationMs,
+                                    )
+                                AndroidCtcDualVocalAligner.formatAlignedLinesAsTtml(alignedLines, durationMs)
+                            }
                         }
                     val parsedDoc = TTMLParser.parseDocument(ttml).getOrThrow()
                     val viterbiMs = elapsedMs(viterbiStarted)
@@ -280,6 +309,9 @@ class AndroidLyricsAligner
                     )
                     _state.value = AndroidLyricsAlignmentState.Idle
                     Result.success(ttml)
+                    } finally {
+                        scheduleIdleEviction()
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 resetStateIfFor(mediaId)
@@ -370,17 +402,31 @@ class AndroidLyricsAligner
         private fun ensureZipaSession(modelFile: File): AndroidOnnxSession {
             zipaSession?.let { return it }
             val created =
-                runtime.createAcceleratedSession(
+                runtime.createQuantizedCpuSession(
                     model = modelFile,
                     contract =
                         AndroidOnnxModelContract(
                             expectedInputs = setOf("x", "x_lens"),
                             expectedOutputs = setOf("log_probs", "log_probs_len"),
                         ),
-                    enableArenaAndThreads = true,
+                    maxThreads = 4,
                 )
             zipaSession = created
             return created
+        }
+
+        private fun scheduleIdleEviction() {
+            idleEvictJob?.cancel()
+            idleEvictJob =
+                idleScope.launch {
+                    delay(IDLE_EVICT_DELAY_MS)
+                    alignMutex.withLock {
+                        runCatching { zipaSession?.close() }
+                        runCatching { renikudG2p?.close() }
+                        zipaSession = null
+                        renikudG2p = null
+                    }
+                }
         }
 
         private fun ensureRenikud(modelFile: File): AndroidRenikudG2p {
@@ -948,6 +994,8 @@ class AndroidLyricsAligner
         }
 
         override fun close() {
+            idleEvictJob?.cancel()
+            idleEvictJob = null
             runCatching { zipaSession?.close() }
             runCatching { renikudG2p?.close() }
             zipaSession = null
@@ -956,6 +1004,7 @@ class AndroidLyricsAligner
 
         internal companion object {
             private const val LOG_TAG = "LyricsAligner"
+            private const val IDLE_EVICT_DELAY_MS = 90_000L
             private const val INV_SHORT_SCALE = 1f / 32768f
             private const val HALF_INV_SHORT_SCALE = 0.5f / 32768f
             private val WHITESPACE_REGEX = Regex("\\s+")

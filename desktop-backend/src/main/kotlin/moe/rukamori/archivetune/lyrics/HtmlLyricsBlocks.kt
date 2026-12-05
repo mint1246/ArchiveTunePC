@@ -274,9 +274,9 @@ object HtmlLyricsBlocks {
     }
 
     /**
-     * Splits a block into line-level windows of at most [maxLinesPerWindow] non-empty lines so
-     * token-classification models (512-token context) score every single line of long songs
-     * without middle-verse truncation.
+     * Splits a block into line-level windows bounded by both [maxLinesPerWindow] and
+     * [maxCharsPerWindow] so `mmbert-lyrics-line-v4` stays inside its high-recall operating
+     * window on long songs (even without `[Verse]`/`[Chorus]` headers) without dropping lines.
      */
     fun formatLineWindows(
         artist: String,
@@ -284,7 +284,8 @@ object HtmlLyricsBlocks {
         pageTitle: String,
         urlHost: String,
         block: HtmlTextBlock,
-        maxLinesPerWindow: Int = 22,
+        maxLinesPerWindow: Int = 8,
+        maxCharsPerWindow: Int = 360,
     ): List<String> {
         val nonEmptyLines = block.text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
         if (nonEmptyLines.isEmpty()) return emptyList()
@@ -301,9 +302,25 @@ object HtmlLyricsBlocks {
                 .append('\n')
             append("Block:\n")
         }
-        return nonEmptyLines.chunked(maxLinesPerWindow.coerceAtLeast(4)).map { chunk ->
-            header + chunk.joinToString("\n")
+        val lineCap = maxLinesPerWindow.coerceAtLeast(1)
+        val charCap = maxCharsPerWindow.coerceAtLeast(80)
+        val windows = mutableListOf<String>()
+        val cur = mutableListOf<String>()
+        var curChars = 0
+        for (line in nonEmptyLines) {
+            val add = line.length + if (cur.isNotEmpty()) 1 else 0
+            if (cur.isNotEmpty() && (cur.size >= lineCap || curChars + add > charCap)) {
+                windows += header + cur.joinToString("\n")
+                cur.clear()
+                curChars = 0
+            }
+            cur += line
+            curChars += if (cur.size > 1) line.length + 1 else line.length
         }
+        if (cur.isNotEmpty()) {
+            windows += header + cur.joinToString("\n")
+        }
+        return windows
     }
 
     private fun hasBlockChildren(element: Element): Boolean {

@@ -9,9 +9,15 @@ package moe.rukamori.archivetune.lyrics.ai
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import android.os.Process
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,105 +50,126 @@ fun interface LyricsBlockClassifier {
 
 /**
  * In-process Android mmBERT line/block lyrics classifier (`mmbert-lyrics-line-v4-nbits8.onnx` +
- * `mmbert-lyrics-v2.tokenizer.json`) running on Dawn WebGPU (with NNAPI/XNNPACK fallback),
+ * `mmbert-lyrics-v2.tokenizer.json`) running on ARM64 XNNPACK/MLAS CPU (avoiding Dawn WebGPU
+ * Vulkan compositor contention and ~3.6x slower quantized GPU dispatch),
  * exact 1-to-1 Kotlin port of `stem-worker/src/lyrics_extract.rs`.
  */
 class AndroidMmBertLyricsClassifier(
     private val modelStore: AndroidLyricsAiModelStore,
     private val runtime: AndroidOnnxRuntime,
-    private val maxLength: Int = 384,
+    private val maxLength: Int = 256,
     private val batchSize: Int = 4,
 ) : LyricsBlockClassifier, AutoCloseable {
     private val mutex = Mutex()
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var idleEvictJob: Job? = null
     @Volatile private var session: AndroidOnnxSession? = null
     @Volatile private var tokenizer: AndroidGemmaBpeTokenizer? = null
 
     override suspend fun classify(inputs: List<String>): List<BlockClassificationScore> {
         if (inputs.isEmpty()) return emptyList()
         return mutex.withLock {
-            val (activeSession, activeTokenizer) = ensureLoaded()
-            val env = OrtEnvironment.getEnvironment()
-            val results = ArrayList<BlockClassificationScore>(inputs.size)
-            for (chunk in inputs.chunked(batchSize.coerceAtLeast(1))) {
-                currentCoroutineContext().ensureActive()
-                val chunkScores =
+            idleEvictJob?.cancel()
+            try {
+                val (activeSession, activeTokenizer) = ensureLoaded()
+                val env = OrtEnvironment.getEnvironment()
+                // Tokenize all windows once and sort by token length so short windows aren't padded
+                // to the longest window in a batch, then restore original order.
+                val encodedIndexed =
                     withContext(Dispatchers.Default) {
-                        val encoded = chunk.map { activeTokenizer.encode(it, maxLength) }
-                        val bsz = encoded.size
-                        val seqLen = encoded.maxOfOrNull { it.ids.size } ?: 0
-                        if (seqLen == 0) {
-                            return@withContext List(bsz) {
-                                BlockClassificationScore(1.0, 0.0, 0.0, 0)
-                            }
+                        withReducedComputePriority {
+                            inputs.mapIndexed { idx, text -> idx to activeTokenizer.encode(text, maxLength) }
                         }
+                    }
+                val sorted = encodedIndexed.sortedBy { it.second.ids.size }
+                val out = arrayOfNulls<BlockClassificationScore>(inputs.size)
 
-                        val ids = LongArray(bsz * seqLen) { activeTokenizer.padId.toLong() }
-                        val mask = LongArray(bsz * seqLen)
-                        for (b in 0 until bsz) {
-                            val seq = encoded[b].ids
-                            val base = b * seqLen
-                            for (t in seq.indices) {
-                                ids[base + t] = seq[t].toLong()
-                                mask[base + t] = 1L
-                            }
-                        }
+                for (chunk in sorted.chunked(batchSize.coerceAtLeast(1))) {
+                    currentCoroutineContext().ensureActive()
+                    val chunkScores =
+                        withContext(Dispatchers.Default) {
+                            withReducedComputePriority {
+                                val bsz = chunk.size
+                                val seqLen = chunk.maxOfOrNull { it.second.ids.size } ?: 0
+                                if (seqLen == 0) {
+                                    return@withReducedComputePriority List(bsz) {
+                                        BlockClassificationScore(1.0, 0.0, 0.0, 0)
+                                    }
+                                }
 
-                        val shape = longArrayOf(bsz.toLong(), seqLen.toLong())
-                        OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape).use { idsTensor ->
-                            OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape).use { maskTensor ->
-                                activeSession.run(
-                                    mapOf(
-                                        "input_ids" to idsTensor,
-                                        "attention_mask" to maskTensor,
-                                    ),
-                                ).use { output ->
-                                    val outTensor = output.get("logits").orElseThrow() as OnnxTensor
-                                    val outShape = outTensor.info.shape
-                                    val fb = outTensor.floatBuffer
-                                    val totalElems = fb.remaining()
-                                    val logits = FloatArray(totalElems)
-                                    fb.get(logits)
+                                val ids = LongArray(bsz * seqLen) { activeTokenizer.padId.toLong() }
+                                val mask = LongArray(bsz * seqLen)
+                                for (b in 0 until bsz) {
+                                    val seq = chunk[b].second.ids
+                                    val base = b * seqLen
+                                    for (t in seq.indices) {
+                                        ids[base + t] = seq[t].toLong()
+                                        mask[base + t] = 1L
+                                    }
+                                }
 
-                                    when {
-                                        outShape.size == 2 && outShape[0].toInt() == bsz && outShape[1].toInt() == NUM_LABELS -> {
-                                            List(bsz) { b ->
-                                                val base = b * NUM_LABELS
-                                                val probs = softmax3(logits[base], logits[base + 1], logits[base + 2])
-                                                BlockClassificationScore(
-                                                    notLyrics = probs[0].toDouble(),
-                                                    originalLyrics = probs[1].toDouble(),
-                                                    altLyrics = probs[2].toDouble(),
-                                                    label = argmax3(probs),
-                                                )
+                                val shape = longArrayOf(bsz.toLong(), seqLen.toLong())
+                                OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape).use { idsTensor ->
+                                    OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape).use { maskTensor ->
+                                        activeSession.run(
+                                            mapOf(
+                                                "input_ids" to idsTensor,
+                                                "attention_mask" to maskTensor,
+                                            ),
+                                        ).use { output ->
+                                            val outTensor = output.get("logits").orElseThrow() as OnnxTensor
+                                            val outShape = outTensor.info.shape
+                                            val fb = outTensor.floatBuffer
+                                            val totalElems = fb.remaining()
+                                            val logits = FloatArray(totalElems)
+                                            fb.get(logits)
+
+                                            when {
+                                                outShape.size == 2 && outShape[0].toInt() == bsz && outShape[1].toInt() == NUM_LABELS -> {
+                                                    List(bsz) { b ->
+                                                        val base = b * NUM_LABELS
+                                                        val probs = softmax3(logits[base], logits[base + 1], logits[base + 2])
+                                                        BlockClassificationScore(
+                                                            notLyrics = probs[0].toDouble(),
+                                                            originalLyrics = probs[1].toDouble(),
+                                                            altLyrics = probs[2].toDouble(),
+                                                            label = argmax3(probs),
+                                                        )
+                                                    }
+                                                }
+                                                outShape.size == 3 &&
+                                                    outShape[0].toInt() == bsz &&
+                                                    outShape[1].toInt() == seqLen &&
+                                                    outShape[2].toInt() == NUM_LABELS -> {
+                                                    List(bsz) { b ->
+                                                        val (origIdx, enc) = chunk[b]
+                                                        val rowStart = b * seqLen * NUM_LABELS
+                                                        val rowLogits = logits.copyOfRange(rowStart, rowStart + seqLen * NUM_LABELS)
+                                                        val tokMask = IntArray(seqLen) { t -> if (t < enc.ids.size) 1 else 0 }
+                                                        poolLineTokenLogits(
+                                                            text = inputs[origIdx],
+                                                            startByteOffsets = enc.startByteOffsets,
+                                                            endByteOffsets = enc.endByteOffsets,
+                                                            attentionMask = tokMask,
+                                                            tokenLogits = rowLogits,
+                                                        )
+                                                    }
+                                                }
+                                                else -> error("Unexpected mmBERT logits shape: ${outShape.contentToString()}")
                                             }
                                         }
-                                        outShape.size == 3 &&
-                                            outShape[0].toInt() == bsz &&
-                                            outShape[1].toInt() == seqLen &&
-                                            outShape[2].toInt() == NUM_LABELS -> {
-                                            List(bsz) { b ->
-                                                val enc = encoded[b]
-                                                val rowStart = b * seqLen * NUM_LABELS
-                                                val rowLogits = logits.copyOfRange(rowStart, rowStart + seqLen * NUM_LABELS)
-                                                val tokMask = IntArray(seqLen) { t -> if (t < enc.ids.size) 1 else 0 }
-                                                poolLineTokenLogits(
-                                                    text = chunk[b],
-                                                    startByteOffsets = enc.startByteOffsets,
-                                                    endByteOffsets = enc.endByteOffsets,
-                                                    attentionMask = tokMask,
-                                                    tokenLogits = rowLogits,
-                                                )
-                                            }
-                                        }
-                                        else -> error("Unexpected mmBERT logits shape: ${outShape.contentToString()}")
                                     }
                                 }
                             }
                         }
+                    for (b in chunk.indices) {
+                        out[chunk[b].first] = chunkScores[b]
                     }
-                results += chunkScores
+                }
+                List(inputs.size) { i -> out[i] ?: BlockClassificationScore(1.0, 0.0, 0.0, 0) }
+            } finally {
+                scheduleIdleEviction()
             }
-            results
         }
     }
 
@@ -155,24 +182,43 @@ class AndroidMmBertLyricsClassifier(
         val bundle = modelStore.ensureBundle(AndroidLyricsAiModels.LYRICS_EXTRACTOR)
         currentCoroutineContext().ensureActive()
         val loadedTok = existingTokenizer ?: withContext(Dispatchers.IO) {
-            AndroidGemmaBpeTokenizer.fromFile(bundle.asset("tokenizer"))
+            withReducedComputePriority {
+                AndroidGemmaBpeTokenizer.fromFile(bundle.asset("tokenizer"))
+            }
         }.also { tokenizer = it }
         currentCoroutineContext().ensureActive()
         val loadedSession = existingSession ?: withContext(Dispatchers.Default) {
-            runtime.createAcceleratedSession(
-                model = bundle.model,
-                contract =
-                    AndroidOnnxModelContract(
-                        expectedInputs = setOf("input_ids", "attention_mask"),
-                        expectedOutputs = setOf("logits"),
-                    ),
-                enableArenaAndThreads = true,
-            )
+            withReducedComputePriority {
+                runtime.createQuantizedCpuSession(
+                    model = bundle.model,
+                    contract =
+                        AndroidOnnxModelContract(
+                            expectedInputs = setOf("input_ids", "attention_mask"),
+                            expectedOutputs = setOf("logits"),
+                        ),
+                    maxThreads = 4,
+                )
+            }
         }.also { session = it }
         return loadedSession to loadedTok
     }
 
+    private fun scheduleIdleEviction() {
+        idleEvictJob?.cancel()
+        idleEvictJob =
+            idleScope.launch {
+                delay(IDLE_EVICT_DELAY_MS)
+                mutex.withLock {
+                    runCatching { session?.close() }
+                    session = null
+                    tokenizer = null
+                }
+            }
+    }
+
     override fun close() {
+        idleEvictJob?.cancel()
+        idleEvictJob = null
         runCatching { session?.close() }
         session = null
         tokenizer = null
@@ -181,6 +227,21 @@ class AndroidMmBertLyricsClassifier(
     companion object {
         private const val NUM_LABELS = 3
         private const val BLOCK_MARKER = "Block:\n"
+        private const val IDLE_EVICT_DELAY_MS = 90_000L
+
+        internal inline fun <T> withReducedComputePriority(block: () -> T): T {
+            val prev = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+            if (prev != null && prev < Process.THREAD_PRIORITY_DEFAULT + 4) {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT + 4) }
+            }
+            return try {
+                block()
+            } finally {
+                if (prev != null) {
+                    runCatching { Process.setThreadPriority(prev) }
+                }
+            }
+        }
 
         internal fun softmax3(a: Float, b: Float, c: Float): FloatArray {
             val m = maxOf(a, b, c)

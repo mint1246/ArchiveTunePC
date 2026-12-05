@@ -56,7 +56,7 @@ data class ZipaWindowedOutput(
 object AndroidCtcDualVocalAligner {
     const val WINDOW_FRAMES = 1000 // 10.0 s at 10ms/frame
     const val OVERLAP_FRAMES = 200 // 2.0 s overlap
-    const val DEFAULT_BATCH_SIZE = 4
+    const val DEFAULT_BATCH_SIZE = 2 // optimal per-window throughput on ARM64 XNNPACK with frequent UI/cancel yields
     private const val NEG_INF_THRESHOLD = -1e30f
 
     fun stripNonSungSectionTags(line: String): String? {

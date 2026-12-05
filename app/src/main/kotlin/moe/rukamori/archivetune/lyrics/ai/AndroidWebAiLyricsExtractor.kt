@@ -304,8 +304,10 @@ class AndroidWebAiLyricsExtractor(
 
     private fun cacheDir(): File = File(cacheDirectory, "web-ai-lyrics")
 
+    private fun cacheVersionTag(): String = "$modelVersion+$CACHE_WINDOW_TAG"
+
     private fun cacheFile(artist: String, title: String): File {
-        val rawKey = "${artist.lowercase()}\u0000${title.lowercase()}\u0000$modelVersion"
+        val rawKey = "${artist.lowercase()}\u0000${title.lowercase()}\u0000${cacheVersionTag()}"
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(rawKey.toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -318,7 +320,7 @@ class AndroidWebAiLyricsExtractor(
         if (!file.isFile) return null
         return runCatching {
             val json = JSONObject(file.readText(Charsets.UTF_8))
-            if (json.optString("modelVersion") != modelVersion) return@runCatching null
+            if (json.optString("modelVersion") != cacheVersionTag()) return@runCatching null
             json.optString("lyrics").takeIf(String::isNotBlank)
         }.getOrNull()
     }
@@ -328,7 +330,7 @@ class AndroidWebAiLyricsExtractor(
             val file = cacheFile(artist, title)
             file.parentFile?.mkdirs()
             val payload = JSONObject()
-                .put("modelVersion", modelVersion)
+                .put("modelVersion", cacheVersionTag())
                 .put("sourceUrl", sourceUrl)
                 .put("lyrics", lyrics)
             val part = File(file.parentFile, ".${file.name}.${System.nanoTime()}.part")
@@ -345,5 +347,6 @@ class AndroidWebAiLyricsExtractor(
 
     private companion object {
         const val LOG_TAG = "WebAiLyrics"
+        const val CACHE_WINDOW_TAG = "win8c360"
     }
 }

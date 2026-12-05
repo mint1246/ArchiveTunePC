@@ -358,4 +358,40 @@ class AndroidWebAiLyricsAndAlignTest {
         }
         assertTrue("Full-song CTC Viterbi should be fast (<1500ms on JVM, got ${elapsedMs}ms)", elapsedMs < 1500L)
     }
+
+    @Test
+    fun formatLineWindows_boundsLinesAndCharsForMmbertV4() {
+        val longLines = (1..24).map { i -> "Line $i with a typical rap verse length of about fifty characters" }
+        val block =
+            HtmlTextBlock(
+                index = 0,
+                text = longLines.joinToString("\n"),
+                prevHeading = "-",
+                tag = "div",
+                lineCount = longLines.size,
+                avgLineWidth = 58.0,
+                linkRatio = 0.0,
+                dupLineRatio = 0.0,
+                charCount = longLines.sumOf { it.length + 1 },
+            )
+        val windows =
+            AndroidHtmlLyricsBlocks.formatLineWindows(
+                artist = "Yuvi",
+                title = "מיניוואן",
+                pageTitle = "Yuvi – Minivan Lyrics",
+                urlHost = "genius.com",
+                block = block,
+            )
+        assertTrue("Expected multiple char-bounded windows, got ${windows.size}", windows.size >= 4)
+        val reconstructed = mutableListOf<String>()
+        for (w in windows) {
+            val body = w.substringAfter("Block:\n")
+            val wLines = body.lines()
+            assertTrue("Window exceeded 8 lines: ${wLines.size}", wLines.size <= 8)
+            assertTrue("Window exceeded 360 chars: ${body.length}", body.length <= 360)
+            reconstructed += wLines
+        }
+        assertEquals(longLines, reconstructed)
+        assertEquals(2, AndroidCtcDualVocalAligner.DEFAULT_BATCH_SIZE)
+    }
 }

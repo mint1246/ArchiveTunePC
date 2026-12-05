@@ -419,14 +419,54 @@ class WebAiLyricsPipelineTest {
                 val world = extractor.fetchLyrics(worldReq)
                 println("=== LIVE EXTRACTED (אני כנראה לא אשנה את העולם, total ${System.currentTimeMillis() - t3}ms) ===\n${world.take(400)}\n")
 
+                val minivanReq = LyricsRequest(title = "מיניוואן", artist = "Yuvi", durationSeconds = 175)
+                val t4 = System.currentTimeMillis()
+                val minivan = extractor.fetchLyrics(minivanReq)
+                val minivanLines = minivan.lineSequence().filter { it.isNotBlank() }.count()
+                println("=== LIVE EXTRACTED (Yuvi - מיניוואן, lines=$minivanLines, total ${System.currentTimeMillis() - t4}ms) ===\n${minivan.take(400)}\n")
+
                 assertTrue("Expected non-empty extracted lyrics for Kanye West - Can U Be", kanye.length >= 60)
                 assertTrue("Expected real lyrics for שחר הלל ושירו - לבד במדבר, got: $shahar", shahar.length >= 60 && !shahar.contains("חד גדיא"))
                 assertTrue("Expected real lyrics for קורדרוי - אתה כבר לא המלך, got: $king", king.contains("שיקרת") || king.contains("המלך"))
                 assertTrue("Expected real lyrics for Corduroy - אני כנראה לא אשנה את העולם, got: $world", world.contains("אני כנראה לא אשנה את העולם"))
                 assertFalse("Should not leak neighboring album track lyrics", world.contains("פגי התאבדה הלילה"))
+                assertTrue("Expected full Yuvi - מיניוואן lyrics (>=55 lines), got $minivanLines lines", minivanLines >= 55)
             }
         } finally {
             tmpCache.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun formatLineWindows_enforcesLineAndCharBudgetsForMmbertV4() {
+        val longLines = (1..24).map { i -> "Line $i with a typical rap verse length of about fifty characters" }
+        val block = HtmlTextBlock(
+            index = 0,
+            text = longLines.joinToString("\n"),
+            prevHeading = "-",
+            tag = "div",
+            lineCount = longLines.size,
+            avgLineWidth = 58.0,
+            linkRatio = 0.0,
+            dupLineRatio = 0.0,
+            charCount = longLines.sumOf { it.length + 1 },
+        )
+        val windows = HtmlLyricsBlocks.formatLineWindows(
+            artist = "Yuvi",
+            title = "מיניוואן",
+            pageTitle = "Yuvi – Minivan Lyrics",
+            urlHost = "genius.com",
+            block = block,
+        )
+        assertTrue("Expected multiple char-bounded windows, got ${windows.size}", windows.size >= 4)
+        val reconstructed = mutableListOf<String>()
+        for (w in windows) {
+            val body = w.substringAfter("Block:\n")
+            val wLines = body.lines()
+            assertTrue("Window exceeded 8 lines: ${wLines.size}", wLines.size <= 8)
+            assertTrue("Window exceeded 360 chars: ${body.length}", body.length <= 360)
+            reconstructed += wLines
+        }
+        assertEquals(longLines, reconstructed)
     }
 }

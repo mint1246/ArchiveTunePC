@@ -304,7 +304,9 @@ class AndroidGemmaBpeTokenizer private constructor(
         internal fun fromReader(reader: Reader): AndroidGemmaBpeTokenizer {
             val scanner = StreamingJsonScanner(reader)
             val vocab = HashMap<String, Int>(300_000, 0.75f)
-            val rawMergePairs = ArrayList<Long>(600_000)
+            // Primitive growing LongArray avoids ~600K boxed java.lang.Long allocations (~24 MB GC churn).
+            var rawMergePairs = LongArray(600_000)
+            var rawMergeCount = 0
 
             scanner.expect('{')
             while (!scanner.tryConsume('}')) {
@@ -352,7 +354,10 @@ class AndroidGemmaBpeTokenizer private constructor(
                                     val lid = vocab[left]
                                     val rid = vocab[right]
                                     if (lid != null && rid != null) {
-                                        rawMergePairs.add(packPair(lid, rid))
+                                        if (rawMergeCount == rawMergePairs.size) {
+                                            rawMergePairs = rawMergePairs.copyOf(rawMergePairs.size + (rawMergePairs.size ushr 1))
+                                        }
+                                        rawMergePairs[rawMergeCount++] = packPair(lid, rid)
                                     }
                                     scanner.tryConsume(',')
                                 }
@@ -369,12 +374,12 @@ class AndroidGemmaBpeTokenizer private constructor(
 
             // Build primitive open-addressing hash table for merges (load factor <= 0.6)
             var tableSize = 16
-            val minNeeded = ((rawMergePairs.size * 10L) / 6L).toInt().coerceAtLeast(16)
+            val minNeeded = ((rawMergeCount * 10L) / 6L).toInt().coerceAtLeast(16)
             while (tableSize < minNeeded) tableSize = tableSize shl 1
             val mask = tableSize - 1
             val keys = LongArray(tableSize) { EMPTY_KEY }
             val ranks = IntArray(tableSize) { Int.MAX_VALUE }
-            for (rank in 0 until rawMergePairs.size) {
+            for (rank in 0 until rawMergeCount) {
                 val key = rawMergePairs[rank]
                 var slot = mix64(key).toInt() and mask
                 while (keys[slot] != EMPTY_KEY && keys[slot] != key) {

@@ -372,8 +372,10 @@ class WebAiLyricsExtractor(
 
     private fun cacheDir(): Path = cacheDirectory.resolve("web-ai-lyrics")
 
+    private fun cacheVersionTag(): String = "$modelVersion+$CACHE_WINDOW_TAG"
+
     private fun cacheFile(request: LyricsRequest): Path {
-        val rawKey = "${request.artist.lowercase()}\u0000${request.title.lowercase()}\u0000$modelVersion"
+        val rawKey = "${request.artist.lowercase()}\u0000${request.title.lowercase()}\u0000${cacheVersionTag()}"
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(rawKey.toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
@@ -386,7 +388,7 @@ class WebAiLyricsExtractor(
         if (!Files.isRegularFile(path)) return null
         return runCatching {
             val json = JSONObject(Files.readString(path, StandardCharsets.UTF_8))
-            if (json.optString("modelVersion") != modelVersion) return@runCatching null
+            if (json.optString("modelVersion") != cacheVersionTag()) return@runCatching null
             json.optString("lyrics").takeIf(String::isNotBlank)
         }.getOrNull()
     }
@@ -396,7 +398,7 @@ class WebAiLyricsExtractor(
             val path = cacheFile(request)
             Files.createDirectories(path.parent)
             val payload = JSONObject()
-                .put("modelVersion", modelVersion)
+                .put("modelVersion", cacheVersionTag())
                 .put("sourceUrl", sourceUrl)
                 .put("lyrics", lyrics)
             val part = path.resolveSibling(".${path.fileName}.part")
@@ -408,6 +410,7 @@ class WebAiLyricsExtractor(
     }
 
     companion object {
+        private const val CACHE_WINDOW_TAG = "win8c360"
         /**
          * Creates a [LyricsBlockClassifier] backed by ArchiveTune's shared `archivetune-model-runner`
          * (`lyrics-extract` subcommand) and lazy-downloaded/verified [DesktopModels.LYRICS_EXTRACTOR].

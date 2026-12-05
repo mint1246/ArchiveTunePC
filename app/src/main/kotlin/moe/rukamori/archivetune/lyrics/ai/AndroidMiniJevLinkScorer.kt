@@ -10,9 +10,14 @@ package moe.rukamori.archivetune.lyrics.ai
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -49,6 +54,8 @@ class AndroidMiniJevLinkScorer(
     private val runtime: AndroidOnnxRuntime,
 ) : LyricsLinkScorer, AutoCloseable {
     private val mutex = Mutex()
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var idleEvictJob: Job? = null
     @Volatile private var session: OrtSession? = null
 
     override suspend fun score(
@@ -60,51 +67,58 @@ class AndroidMiniJevLinkScorer(
     ): List<LinkDecisionScore> {
         if (links.isEmpty()) return emptyList()
         return mutex.withLock {
-            val activeSession = ensureSession()
-            currentCoroutineContext().ensureActive()
-            withContext(Dispatchers.Default) {
-                val n = links.size
-                val batchBytes = LongArray(n * MAX_BYTES)
-                val batchFeats = FloatArray(n * NUM_STRUCT_FEATS)
-                for (i in 0 until n) {
-                    val (bytes, feats) = encodeExample(
-                        artist = artist,
-                        title = title,
-                        pageTitle = pageTitle,
-                        pageUrl = pageUrl,
-                        linkText = links[i].text,
-                        linkUrl = links[i].href,
-                    )
-                    bytes.copyInto(batchBytes, destinationOffset = i * MAX_BYTES)
-                    feats.copyInto(batchFeats, destinationOffset = i * NUM_STRUCT_FEATS)
-                }
+            idleEvictJob?.cancel()
+            try {
+                val activeSession = ensureSession()
+                currentCoroutineContext().ensureActive()
+                withContext(Dispatchers.Default) {
+                    AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                        val n = links.size
+                        val batchBytes = LongArray(n * MAX_BYTES)
+                        val batchFeats = FloatArray(n * NUM_STRUCT_FEATS)
+                        for (i in 0 until n) {
+                            val (bytes, feats) = encodeExample(
+                                artist = artist,
+                                title = title,
+                                pageTitle = pageTitle,
+                                pageUrl = pageUrl,
+                                linkText = links[i].text,
+                                linkUrl = links[i].href,
+                            )
+                            bytes.copyInto(batchBytes, destinationOffset = i * MAX_BYTES)
+                            feats.copyInto(batchFeats, destinationOffset = i * NUM_STRUCT_FEATS)
+                        }
 
-                val env = OrtEnvironment.getEnvironment()
-                OnnxTensor.createTensor(env, LongBuffer.wrap(batchBytes), longArrayOf(n.toLong(), MAX_BYTES.toLong())).use { byteTensor ->
-                    OnnxTensor.createTensor(env, FloatBuffer.wrap(batchFeats), longArrayOf(n.toLong(), NUM_STRUCT_FEATS.toLong())).use { featTensor ->
-                        activeSession.run(
-                            mapOf(
-                                "byte_ids" to byteTensor,
-                                "struct_feats" to featTensor,
-                            ),
-                        ).use { result ->
-                            val outTensor = result.get("logits").orElseThrow() as OnnxTensor
-                            val logitsBuf = outTensor.floatBuffer
-                            val logits = FloatArray(n * 3)
-                            logitsBuf.get(logits)
-                            List(n) { i ->
-                                val base = i * 3
-                                val (p0, p1, p2) = softmax3(logits[base], logits[base + 1], logits[base + 2])
-                                val label = when {
-                                    p2 >= p1 && p2 >= p0 -> 2
-                                    p1 >= p0 -> 1
-                                    else -> 0
+                        val env = OrtEnvironment.getEnvironment()
+                        OnnxTensor.createTensor(env, LongBuffer.wrap(batchBytes), longArrayOf(n.toLong(), MAX_BYTES.toLong())).use { byteTensor ->
+                            OnnxTensor.createTensor(env, FloatBuffer.wrap(batchFeats), longArrayOf(n.toLong(), NUM_STRUCT_FEATS.toLong())).use { featTensor ->
+                                activeSession.run(
+                                    mapOf(
+                                        "byte_ids" to byteTensor,
+                                        "struct_feats" to featTensor,
+                                    ),
+                                ).use { result ->
+                                    val outTensor = result.get("logits").orElseThrow() as OnnxTensor
+                                    val logitsBuf = outTensor.floatBuffer
+                                    val logits = FloatArray(n * 3)
+                                    logitsBuf.get(logits)
+                                    List(n) { i ->
+                                        val base = i * 3
+                                        val (p0, p1, p2) = softmax3(logits[base], logits[base + 1], logits[base + 2])
+                                        val label = when {
+                                            p2 >= p1 && p2 >= p0 -> 2
+                                            p1 >= p0 -> 1
+                                            else -> 0
+                                        }
+                                        LinkDecisionScore(pSkip = p0, pContainer = p1, pSong = p2, label = label)
+                                    }
                                 }
-                                LinkDecisionScore(pSkip = p0, pContainer = p1, pSong = p2, label = label)
                             }
                         }
                     }
                 }
+            } finally {
+                scheduleIdleEviction()
             }
         }
     }
@@ -114,25 +128,42 @@ class AndroidMiniJevLinkScorer(
         val bundle = modelStore.ensureBundle(AndroidLyricsAiModels.LINK_SCORER)
         val created =
             withContext(Dispatchers.Default) {
-                runtime.createFastCpuSession(
-                    model = bundle.model,
-                    contract =
-                        AndroidOnnxModelContract(
-                            expectedInputs = setOf("byte_ids", "struct_feats"),
-                            expectedOutputs = setOf("logits"),
-                        ),
-                )
+                AndroidMmBertLyricsClassifier.withReducedComputePriority {
+                    runtime.createFastCpuSession(
+                        model = bundle.model,
+                        contract =
+                            AndroidOnnxModelContract(
+                                expectedInputs = setOf("byte_ids", "struct_feats"),
+                                expectedOutputs = setOf("logits"),
+                            ),
+                    )
+                }
             }
         session = created
         return created
     }
 
+    private fun scheduleIdleEviction() {
+        idleEvictJob?.cancel()
+        idleEvictJob =
+            idleScope.launch {
+                delay(IDLE_EVICT_DELAY_MS)
+                mutex.withLock {
+                    runCatching { session?.close() }
+                    session = null
+                }
+            }
+    }
+
     override fun close() {
+        idleEvictJob?.cancel()
+        idleEvictJob = null
         runCatching { session?.close() }
         session = null
     }
 
     companion object {
+        private const val IDLE_EVICT_DELAY_MS = 90_000L
         const val MAX_BYTES = 256
         const val NUM_STRUCT_FEATS = 16
         private const val PAD_ID = 0L
