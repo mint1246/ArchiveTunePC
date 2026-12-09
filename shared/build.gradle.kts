@@ -110,7 +110,7 @@ val generateSharedBuildInfo = tasks.register("generateSharedBuildInfo") {
             package moe.rukamori.archivetune.shared
 
             internal object SharedBuildInfo {
-                const val VERSION = "16.1.0"
+                const val VERSION = "16.2.0"
                 const val COMMIT_SHA = "$sharedBuildCommitSha"
                 const val GITHUB_RELEASES_REPOSITORY = "mint1246/ArchiveTunePC"
             }
