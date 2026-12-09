@@ -712,7 +712,12 @@ private fun LibraryShortcut(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
+    val dark =
+        if (MaterialTheme.colorScheme.surface.alpha < 0.99f) {
+            MaterialTheme.colorScheme.onSurface.luminance() > .5f
+        } else {
+            MaterialTheme.colorScheme.surface.luminance() < .5f
+        }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(

@@ -65,4 +65,30 @@ class DesktopUpdateCoordinatorTest {
         assertFalse(shouldStageDesktopGitHubRelease(release, "16.1.0", lastInstalledMsiSha256 = msiSha))
         assertFalse(shouldStageDesktopGitHubRelease(release, "16.2.0", currentCommitSha = "67fb803"))
     }
+
+    @Test
+    fun `detects running Linux AppImage path and builds safe atomic handoff script`() {
+        val dir = java.nio.file.Files.createTempDirectory("archivetune-appimage-test-")
+        val appImage = dir.resolve("ArchiveTune-16.1.0-graal-x86_64.AppImage")
+        java.nio.file.Files.writeString(appImage, "fake-appimage")
+
+        val resolved = assertNotNull(resolveRunningAppImage(appImage.toString()))
+        assertEquals(appImage.toRealPath(), resolved.targetFile)
+        assertTrue(resolved.isWritableTarget())
+        assertEquals(null, resolveRunningAppImage(null))
+        assertEquals(null, resolveRunningAppImage("   "))
+        assertEquals(null, resolveRunningAppImage(dir.resolve("missing.AppImage").toString()))
+
+        assertEquals(
+            "'/home/mint/Mint'\\''s Apps/ArchiveTune.AppImage'",
+            posixSingleQuoted("/home/mint/Mint's Apps/ArchiveTune.AppImage"),
+        )
+        val staged = dir.resolve("staged/ArchiveTune-16.2.0.AppImage")
+        val targetWithQuote = dir.resolve("Mint's Apps/ArchiveTune.AppImage")
+        val script = linuxAppImageHandoffScript(staged, targetWithQuote, targetWithQuote, pid = 4242L)
+        assertTrue(script.contains("PID=4242"))
+        assertTrue(script.contains("TARGET=${posixSingleQuoted(targetWithQuote.toAbsolutePath().toString())}"))
+        assertTrue(script.contains("mv -f -- \"\$TMP_TARGET\" \"\$TARGET\""))
+        assertTrue(script.contains("unset APPIMAGE APPDIR ARGV0 OWD"))
+    }
 }

@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AppBarHeight
+import moe.rukamori.archivetune.ui.theme.isLightThemeSurface
+import moe.rukamori.archivetune.ui.theme.opaqueContrastingColorFor
 import moe.rukamori.archivetune.ui.utils.YtimgResizePolicy
 import moe.rukamori.archivetune.ui.utils.fadingEdge
 import moe.rukamori.archivetune.ui.utils.resize
@@ -84,14 +86,23 @@ public fun MediaDetailHero(
     additionalPrimaryActions: (@Composable RowScope.(Color) -> Unit)? = null,
     isToggleAddEnabled: Boolean = true,
 ) {
-    val surfaceColor = MaterialTheme.colorScheme.surface
+    val colorScheme = MaterialTheme.colorScheme
+    val surfaceColor = colorScheme.surface
     val menuState = LocalMenuState.current
+    val isLightSurface = colorScheme.isLightThemeSurface()
+    val heroScrimBase =
+        if (surfaceColor.alpha < 0.99f) {
+            if (isLightSurface) Color.White else Color.Black
+        } else {
+            surfaceColor
+        }
     val heroContentColor =
-        if (surfaceColor.luminance() > 0.5f) {
-            MaterialTheme.colorScheme.onSurface
+        if (isLightSurface) {
+            colorScheme.onSurface
         } else {
             Color.White
         }
+    val heroContrastingColor = colorScheme.opaqueContrastingColorFor(heroContentColor)
 
     Box(
         modifier =
@@ -139,7 +150,7 @@ public fun MediaDetailHero(
                             0f to Color.Black.copy(alpha = 0.42f),
                             0.18f to Color.Transparent,
                             0.42f to Color.Transparent,
-                            0.72f to surfaceColor.copy(alpha = 0.78f),
+                            0.72f to heroScrimBase.copy(alpha = 0.78f),
                             1f to surfaceColor,
                         ),
                     ),
@@ -212,7 +223,7 @@ public fun MediaDetailHero(
             MediaDetailPrimaryActions(
                 isAdded = isAdded,
                 contentColor = heroContentColor,
-                contrastingColor = surfaceColor,
+                contrastingColor = heroContrastingColor,
                 addContentDescription = addContentDescription,
                 removeContentDescription = removeContentDescription,
                 onShuffle = onShuffle,

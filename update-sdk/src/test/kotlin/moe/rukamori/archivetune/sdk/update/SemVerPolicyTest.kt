@@ -191,4 +191,30 @@ class SemVerPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun `linux AppImage R2 and GitHub staging uses running file hash and avoids downgrades`() {
+        val currentSha = "1".repeat(64)
+        val newSha = "2".repeat(64)
+
+        assertTrue(shouldStageLinuxAppImageUpdate("16.1.0", "16.1.0", newSha, currentSha))
+        assertFalse(shouldStageLinuxAppImageUpdate("16.1.0", "16.1.0", currentSha, currentSha))
+        assertFalse(shouldStageLinuxAppImageUpdate("16.0.9", "16.1.0", newSha, currentSha))
+        assertTrue(shouldStageLinuxAppImageUpdate("16.2.0", "16.1.0", newSha, null))
+        assertFalse(shouldStageLinuxAppImageUpdate("16.1.0", "16.1.0", newSha, null))
+
+        val ghRelease = UpdateReleaseRecord(
+            tagName = "v16.1.0-beta.44.063b4f6",
+            name = "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+            body = null,
+            publishedAt = "2026-12-08T12:00:00Z",
+            htmlUrl = "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.44.063b4f6",
+            sha256 = newSha,
+            prerelease = true,
+            commitSha = "063b4f6",
+        )
+        assertTrue(shouldStageLinuxGitHubAppImageRelease(ghRelease, "16.1.0", currentAppImageSha256 = currentSha, currentCommitSha = "67fb803"))
+        assertFalse(shouldStageLinuxGitHubAppImageRelease(ghRelease, "16.1.0", currentAppImageSha256 = newSha, currentCommitSha = "67fb803"))
+        assertFalse(shouldStageLinuxGitHubAppImageRelease(ghRelease, "16.1.0", currentAppImageSha256 = currentSha, currentCommitSha = "063b4f6"))
+    }
 }

@@ -79,8 +79,7 @@ internal fun DesktopWrappedHost(
         onSelectPeriod = { selectedPeriod = it },
         onPlaySong = ::playWrappedSong,
         onOpenArtist = { artistTargetId ->
-            browse.openArtist(artistTargetId, scope)
-            onClose()
+            browse.openArtist(artistTargetId, scope, onOpened = onClose)
         },
         onClose = onClose,
         isSoundtrackPlaying = isSoundtrackPlaying,

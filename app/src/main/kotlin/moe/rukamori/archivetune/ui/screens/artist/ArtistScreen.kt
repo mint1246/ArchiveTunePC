@@ -99,6 +99,8 @@ import moe.rukamori.archivetune.LocalPlayerAwareWindowInsets
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AppBarHeight
+import moe.rukamori.archivetune.ui.theme.isLightThemeSurface
+import moe.rukamori.archivetune.ui.theme.opaqueContrastingColorFor
 import moe.rukamori.archivetune.constants.CONTENT_TYPE_ALBUM
 import moe.rukamori.archivetune.constants.CONTENT_TYPE_ARTIST
 import moe.rukamori.archivetune.constants.CONTENT_TYPE_HEADER
@@ -223,13 +225,22 @@ fun ArtistScreen(
     }
 
     val systemBarsTopPadding = WindowInsets.systemBars.asPaddingValues().calculateTopPadding()
-    val surfaceColor = MaterialTheme.colorScheme.surface
+    val colorScheme = MaterialTheme.colorScheme
+    val surfaceColor = colorScheme.surface
+    val isLightSurface = colorScheme.isLightThemeSurface()
+    val heroScrimBase =
+        if (surfaceColor.alpha < 0.99f) {
+            if (isLightSurface) Color.White else Color.Black
+        } else {
+            surfaceColor
+        }
     val heroContentColor =
-        if (surfaceColor.luminance() > 0.5f) {
-            MaterialTheme.colorScheme.onSurface
+        if (isLightSurface) {
+            colorScheme.onSurface
         } else {
             Color.White
         }
+    val heroContrastingColor = colorScheme.opaqueContrastingColorFor(heroContentColor)
     val thumbnail = artistPage?.artist?.thumbnail ?: libraryArtist?.artist?.thumbnailUrl
 
     val transparentAppBar by remember {
@@ -433,7 +444,7 @@ fun ArtistScreen(
                                             0f to Color.Black.copy(alpha = 0.42f),
                                             0.18f to Color.Transparent,
                                             0.42f to Color.Transparent,
-                                            0.72f to surfaceColor.copy(alpha = 0.78f),
+                                            0.72f to heroScrimBase.copy(alpha = 0.78f),
                                             1f to surfaceColor,
                                         ),
                                     ),
@@ -505,7 +516,7 @@ fun ArtistScreen(
                                 isLocalArtist = libraryArtist?.artist?.isLocal == true,
                                 isSubscribed = isSubscribed,
                                 contentColor = heroContentColor,
-                                contrastingColor = surfaceColor,
+                                contrastingColor = heroContrastingColor,
                                 canShuffle =
                                     if (showLocal) {
                                         librarySongs.isNotEmpty()

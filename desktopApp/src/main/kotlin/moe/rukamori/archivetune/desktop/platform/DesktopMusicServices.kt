@@ -8,6 +8,7 @@ import moe.rukamori.archivetune.desktopauth.secureSessionStore
 import moe.rukamori.archivetune.desktopauth.ManagedChromiumLoginSource
 import moe.rukamori.archivetune.curlimpersonate.CurlImpersonateClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsClient
+import moe.rukamori.archivetune.lyrics.JvmLyricsDiskCache
 import moe.rukamori.archivetune.lyrics.BuiltInLyricsProviders
 import moe.rukamori.archivetune.lyrics.DuckDuckGoLyricsSearchClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsTranslationCache
@@ -214,6 +215,7 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
     val paxsenixCredentialService = DesktopPaxsenixCredentialService(
         secureSessionStore(runtime.paths.data.resolve("paxsenix-lyrics.dpapi")),
     )
+    val lyricsCache = JvmLyricsDiskCache(runtime.paths.cache.resolve("lyrics"))
     val lyricsTranslationService = DesktopLyricsTranslationService(
         settings,
         secureSessionStore(runtime.paths.data.resolve("lyrics-translation.dpapi")),
@@ -241,6 +243,8 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
             translationTargetLanguage = { settings.snapshot().lyricsTranslationTargetLanguage },
             lyricsAligner = lyricsAligner::align,
             externalPlaybackState = remotePlaybackOverride,
+            diskCache = lyricsCache,
+            cachedAlignedTimelineLookup = lyricsAligner::readCachedTimeline,
         )
     }
     val lyrics: DesktopLyricsPresenter
@@ -827,6 +831,15 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
     }
 
     fun hasPaxsenixApiKey(): Boolean = paxsenixCredentialService.hasApiKey()
+
+    fun cachedLyricsCount(): Int = lyricsCache.size()
+
+    fun clearLyricsCache() {
+        lyricsCache.clear()
+        if (lyricsPresenter.isInitialized()) {
+            lyricsPresenter.value.clearCache()
+        }
+    }
 
     fun updatePaxsenixApiKey(value: String?) {
         paxsenixCredentialService.setApiKey(value)

@@ -13,6 +13,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -62,6 +63,7 @@ import moe.rukamori.archivetune.desktop.social.SocialPresence
 import moe.rukamori.archivetune.desktop.social.SocialRealtimeEvent
 import moe.rukamori.archivetune.desktopauth.secureSessionStore
 import moe.rukamori.archivetune.desktop.state.DesktopDestination
+import moe.rukamori.archivetune.desktop.state.DesktopNavigator
 import moe.rukamori.archivetune.desktop.ui.ArchiveTuneDesktopApp
 import moe.rukamori.archivetune.desktop.ui.ArchiveTuneWindowChrome
 import moe.rukamori.archivetune.desktop.ui.DesktopBeatSyncController
@@ -75,8 +77,13 @@ import moe.rukamori.archivetune.desktop.settings.DesktopThemeMode
 import moe.rukamori.archivetune.desktop.settings.DesktopWindowPlacement
 import moe.rukamori.archivetune.windowsmedia.WindowsWorkingSetTrimmer
 import moe.rukamori.archivetune.linuxmedia.LinuxMemoryReclaimer
+import java.awt.AWTEvent
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
+import java.awt.Toolkit
+import java.awt.event.AWTEventListener
+import java.awt.event.MouseEvent
+import javax.swing.SwingUtilities
 import kotlin.math.max
 import kotlin.math.min
 
@@ -361,11 +368,12 @@ fun main() {
                         }
                     }
                 }
-                val browse = remember(musicServices) {
+                val navigator = remember { DesktopNavigator(latestDestination) }
+                val browse = remember(musicServices, navigator) {
                     moe.rukamori.archivetune.desktop.ui.DesktopBrowseController(
                         repository = musicServices.browseRepository,
                         podcasts = musicServices.podcastRepository,
-                        initialDestination = latestDestination,
+                        navigator = navigator,
                     )
                 }
                 val dynamicArtworkUri by remember(musicServices, deviceRemote) {
@@ -430,13 +438,42 @@ fun main() {
                         )
                     }
                 }
-                DisposableEffect(window) {
+                val currentImmersiveActive by rememberUpdatedState(showWrapped || showStems || showLyrics)
+                val dismissImmersiveAction = {
+                    showWrapped = false
+                    showLyrics = false
+                    showStems = false
+                }
+                val currentDismissImmersive by rememberUpdatedState(dismissImmersiveAction)
+                DisposableEffect(window, navigator) {
                     musicServices.attachWindowsMediaWindow(window)
                     val previousMinimum = window.minimumSize
                     val previousResizable = window.isResizable
                     window.minimumSize = Dimension(640, 480)
                     window.isResizable = true
+                    val mouseNavigationListener = AWTEventListener { event ->
+                        val mouseEvent = event as? MouseEvent ?: return@AWTEventListener
+                        if (mouseEvent.id != MouseEvent.MOUSE_PRESSED) return@AWTEventListener
+                        val source = mouseEvent.component ?: return@AWTEventListener
+                        if (source !== window && !SwingUtilities.isDescendingFrom(source, window)) return@AWTEventListener
+                        when (mouseEvent.button) {
+                            4 -> {
+                                if (currentImmersiveActive) {
+                                    currentDismissImmersive()
+                                } else {
+                                    navigator.navigateBack()
+                                }
+                            }
+                            5 -> {
+                                if (!currentImmersiveActive) {
+                                    navigator.navigateForward()
+                                }
+                            }
+                        }
+                    }
+                    Toolkit.getDefaultToolkit().addAWTEventListener(mouseNavigationListener, AWTEvent.MOUSE_EVENT_MASK)
                     onDispose {
+                        Toolkit.getDefaultToolkit().removeAWTEventListener(mouseNavigationListener)
                         window.minimumSize = previousMinimum
                         window.isResizable = previousResizable
                     }
@@ -455,6 +492,7 @@ fun main() {
                         dynamicArtworkUri = dynamicArtworkUri,
                         dynamicBackdropActive = dynamicBackdropPlaying && !windowState.isMinimized,
                         beatPulse = beatPulseProvider,
+                        navigator = navigator,
                         windowDragModifier = windowDragModifier,
                         windowControls = windowControls,
                         immersiveContent = when {
@@ -473,15 +511,9 @@ fun main() {
                             showStems -> "6-track stem mix"
                             else -> "Immersive now playing"
                         },
-                        onDismissImmersive = {
-                            showWrapped = false
-                            showLyrics = false
-                            showStems = false
-                        },
+                        onDismissImmersive = dismissImmersiveAction,
                         queueVisible = showQueue,
                         onDismissQueue = { showQueue = false },
-                        contentCanNavigateBack = browse.detail != null,
-                        onContentNavigateBack = browse::goBack,
                         notifications = notifications,
                         onDismissNotification = notificationCenter::dismiss,
                         chatContent = openChatFriend?.let { friend ->

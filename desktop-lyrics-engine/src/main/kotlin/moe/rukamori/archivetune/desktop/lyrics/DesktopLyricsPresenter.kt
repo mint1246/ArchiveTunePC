@@ -1,11 +1,14 @@
 package moe.rukamori.archivetune.desktop.lyrics
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +24,7 @@ import moe.rukamori.archivetune.chords.ChordUnavailableException
 import moe.rukamori.archivetune.chords.SongsterrChordClient
 import moe.rukamori.archivetune.lyrics.JvmLyricsClient
 import moe.rukamori.archivetune.lyrics.LyricsDocument
+import moe.rukamori.archivetune.lyrics.LyricsDocumentCache
 import moe.rukamori.archivetune.lyrics.LyricsMatchQuality
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchResult
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchStatus
@@ -88,6 +92,9 @@ class DesktopLyricsPresenter(
     private val translationTargetLanguage: () -> String = { "en" },
     private val lyricsAligner: (suspend (PlaybackItem, List<String>) -> Result<LyricsTimeline>)? = null,
     private val externalPlaybackState: StateFlow<PlaybackSnapshot?> = MutableStateFlow(null),
+    private val diskCache: LyricsDocumentCache? = null,
+    private val cachedAlignedTimelineLookup: ((PlaybackItem, List<String>) -> LyricsTimeline?)? = null,
+    private val diskCacheDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AutoCloseable {
     val canTranslate: Boolean get() = lyricsTranslator != null
     val canAlign: Boolean get() = lyricsAligner != null
@@ -206,7 +213,12 @@ class DesktopLyricsPresenter(
         }
     }
 
-    private suspend fun load(item: PlaybackItem, positionMs: Long, generation: Long) {
+    private suspend fun load(
+        item: PlaybackItem,
+        positionMs: Long,
+        generation: Long,
+        bypassCache: Boolean = false,
+    ) {
         val id = item.metadata.id
         if (generation != loadGeneration.get()) return
         _state.value = DesktopLyricsState.Loading(id)
@@ -215,9 +227,21 @@ class DesktopLyricsPresenter(
             if (generation == loadGeneration.get()) _state.value = DesktopLyricsState.Empty(id, "Lyrics need a song title and artist metadata")
             return
         }
-        synchronized(cache) { cache[id] }?.let { cached ->
-            if (generation == loadGeneration.get()) showDocument(id, cached, positionMs)
-            return
+        if (!bypassCache) {
+            val cached =
+                synchronized(cache) { cache[id] }
+                    ?: diskCache?.let { store ->
+                        withContext(diskCacheDispatcher) { store.get(id) }
+                    }?.also { fromDisk ->
+                        synchronized(cache) { cache[id] = fromDisk }
+                    }
+            if (cached != null) {
+                if (generation != loadGeneration.get()) return
+                if (showDocument(id, cached, positionMs) && !cached.synchronized) {
+                    restoreCachedAlignmentIfPresent(item, generation)
+                }
+                return
+            }
         }
 
         val results = try {
@@ -250,8 +274,15 @@ class DesktopLyricsPresenter(
         val document = bestResult?.document
         if (document != null) {
             synchronized(cache) { cache[id] = document }
-            if (showDocument(id, document, positionMs) && bestResult.providerId in aiIds && !document.synchronized && canAlign) {
-                alignCurrentLyrics()
+            diskCache?.let { store ->
+                withContext(diskCacheDispatcher) { store.put(id, document) }
+            }
+            if (generation != loadGeneration.get()) return
+            if (showDocument(id, document, positionMs)) {
+                val restoredAligned = !document.synchronized && restoreCachedAlignmentIfPresent(item, generation)
+                if (!restoredAligned && bestResult.providerId in aiIds && !document.synchronized && canAlign) {
+                    alignCurrentLyrics()
+                }
             }
         } else if (results.any { it.document != null }) {
             _state.value = DesktopLyricsState.Error(id, "Lyrics were returned but could not be rendered")
@@ -260,6 +291,42 @@ class DesktopLyricsPresenter(
         } else {
             _state.value = DesktopLyricsState.Empty(id)
         }
+    }
+
+    private suspend fun restoreCachedAlignmentIfPresent(
+        item: PlaybackItem,
+        generation: Long,
+    ): Boolean {
+        val lookup = cachedAlignedTimelineLookup ?: return false
+        val current = _state.value as? DesktopLyricsState.Ready ?: return false
+        if (current.itemId != item.metadata.id) return false
+        val sourceLines = current.timeline.lines
+        if (sourceLines.isEmpty()) return false
+        val aligned =
+            withContext(diskCacheDispatcher) {
+                runCatching { lookup(item, sourceLines.map(TimedLyricLine::text)) }.getOrNull()
+            } ?: return false
+        if (generation != loadGeneration.get() || currentPlaybackSnapshot().currentItem?.metadata?.id != current.itemId) {
+            return false
+        }
+        val mergedLines =
+            aligned.lines.mapIndexed { idx, line ->
+                val original = sourceLines.getOrNull(idx)
+                line.copy(
+                    translation = line.translation ?: original?.translation,
+                    romanization = line.romanization ?: original?.romanization,
+                )
+            }
+        val mergedTimeline = LyricsTimeline(lines = mergedLines, synchronized = true)
+        val baseProvider = current.providerName.removeSuffix(" · Aligned")
+        _state.value = DesktopLyricsState.Ready(
+            itemId = current.itemId,
+            providerName = "$baseProvider · Aligned",
+            timeline = mergedTimeline,
+            activeLineIndex = mergedTimeline.activeLineIndex(_positionMs.value),
+        )
+        _alignmentState.value = DesktopLyricsAlignmentState.Ready(current.itemId)
+        return true
     }
 
     private fun showDocument(itemId: String, document: LyricsDocument, positionMs: Long): Boolean {
@@ -278,12 +345,24 @@ class DesktopLyricsPresenter(
         return timeline.lines.isNotEmpty()
     }
 
-    /** Re-runs provider lookup for the current item after an Empty/Error state. */
+    /** Re-runs provider lookup for the current item, bypassing any cached entry for that track. */
     fun retry() {
         if (!active.value) return
         val item = currentPlaybackSnapshot().currentItem ?: return
+        synchronized(cache) { cache.remove(item.metadata.id) }
         val generation = loadGeneration.incrementAndGet()
-        scope.launch { load(item, _positionMs.value, generation) }
+        scope.launch {
+            diskCache?.let { store ->
+                withContext(diskCacheDispatcher) { store.remove(item.metadata.id) }
+            }
+            load(item, _positionMs.value, generation, bypassCache = true)
+        }
+    }
+
+    /** Clears both in-memory and persistent disk-cached lyrics documents. */
+    fun clearCache() {
+        synchronized(cache) { cache.clear() }
+        diskCache?.clear()
     }
 
     /** Replaces the provider set after settings or secure credentials change, then reloads lyrics. */
@@ -480,7 +559,12 @@ class DesktopLyricsPresenter(
         cancelTranslation()
         cancelAlignment()
         val rendered = showDocument(item.metadata.id, document, _positionMs.value)
-        if (rendered) synchronized(cache) { cache[item.metadata.id] = document }
+        if (rendered) {
+            synchronized(cache) { cache[item.metadata.id] = document }
+            diskCache?.let { store ->
+                scope.launch(diskCacheDispatcher) { store.put(item.metadata.id, document) }
+            }
+        }
         return rendered
     }
 

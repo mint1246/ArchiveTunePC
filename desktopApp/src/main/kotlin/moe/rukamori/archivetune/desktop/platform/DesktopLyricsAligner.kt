@@ -240,6 +240,15 @@ class DesktopLyricsAligner(
         return LyricsTimeline(lines = lines, synchronized = true)
     }
 
+    fun readCachedTimeline(
+        item: PlaybackItem,
+        lines: List<String>,
+    ): LyricsTimeline? {
+        val cleanLines = lines.map(String::trim).filter(String::isNotEmpty)
+        if (cleanLines.isEmpty()) return null
+        return readCached(item, cleanLines)
+    }
+
     private fun readCached(item: PlaybackItem, lines: List<String>): LyricsTimeline? {
         val path = cacheFile(item, lines)
         if (!Files.isRegularFile(path)) return null

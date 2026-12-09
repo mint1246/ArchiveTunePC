@@ -70,6 +70,14 @@ data class DesktopUpdateManifest(
     val exeSha256: String?,
 )
 
+data class LinuxUpdateManifest(
+    val version: String,
+    val downloadPathOrUrl: String,
+    val appImageSha256: String,
+    val arch: String = "x86_64",
+    val sizeBytes: Long? = null,
+)
+
 data class GitCommitRecord(
     val sha: String,
     val message: String,
@@ -310,6 +318,118 @@ fun parseGitHubDesktopRelease(
     json: String,
     includePrereleases: Boolean = true,
 ): UpdateReleaseRecord? = selectGitHubDesktopRelease(parseGitHubReleasesJson(json), includePrereleases)
+
+fun normalizeLinuxAppImageArch(arch: String): String =
+    when (arch.trim().lowercase()) {
+        "amd64", "x86_64", "x64" -> "x86_64"
+        "arm64", "aarch64" -> "aarch64"
+        else -> arch.trim().lowercase()
+    }
+
+private fun selectLinuxAppImageAsset(
+    assets: List<GitHubReleaseAsset>,
+    arch: String,
+): GitHubReleaseAsset? {
+    val normalizedArch = normalizeLinuxAppImageArch(arch)
+    val appImages = assets.filter { it.name.endsWith(".AppImage", ignoreCase = true) }
+    if (appImages.isEmpty()) return null
+    val matchingArch =
+        appImages.filter { asset ->
+            val lower = asset.name.lowercase()
+            when (normalizedArch) {
+                "x86_64" ->
+                    lower.contains("x86_64") ||
+                        lower.contains("amd64") ||
+                        (!lower.contains("aarch64") && !lower.contains("arm64"))
+                "aarch64" -> lower.contains("aarch64") || lower.contains("arm64")
+                else -> lower.contains(normalizedArch)
+            }
+        }
+    if (matchingArch.isEmpty()) return null
+    return matchingArch.firstOrNull { it.name.contains("-graal-", ignoreCase = true) }
+        ?: matchingArch.first()
+}
+
+fun selectGitHubLinuxAppImageRelease(
+    releases: List<GitHubReleaseEntry>,
+    arch: String = "x86_64",
+    includePrereleases: Boolean = true,
+): UpdateReleaseRecord? =
+    releases
+        .asSequence()
+        .filter { !it.draft && (includePrereleases || !it.prerelease) }
+        .sortedByDescending { it.publishedAt }
+        .mapNotNull { entry ->
+            val asset = selectLinuxAppImageAsset(entry.assets, arch) ?: return@mapNotNull null
+            UpdateReleaseRecord(
+                tagName = entry.tagName,
+                name = entry.name,
+                body = entry.body,
+                publishedAt = entry.publishedAt,
+                htmlUrl = entry.htmlUrl.ifBlank { asset.downloadUrl },
+                versionCode = entry.versionCode,
+                downloadUrl = asset.downloadUrl,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                prerelease = entry.prerelease,
+                commitSha = entry.commitSha,
+            )
+        }
+        .firstOrNull()
+
+fun parseGitHubLinuxAppImageRelease(
+    json: String,
+    arch: String = "x86_64",
+    includePrereleases: Boolean = true,
+): UpdateReleaseRecord? =
+    selectGitHubLinuxAppImageRelease(parseGitHubReleasesJson(json), arch = arch, includePrereleases = includePrereleases)
+
+fun parseLinuxUpdateManifest(
+    json: String,
+    arch: String = "x86_64",
+): LinuxUpdateManifest? {
+    val root = JSONObject(json)
+    val linux = root.optJSONObject("linux") ?: return null
+    require(linux.optInt("schema", 1) == 1) { "Unsupported Linux update manifest schema" }
+    val normalizedArch = normalizeLinuxAppImageArch(arch)
+    val version = linux.optString("version").trim()
+    require(version.isNotBlank()) { "Linux update manifest has an empty version" }
+
+    val artifacts = linux.optJSONObject("artifacts")
+    val artifactObj =
+        artifacts?.optJSONObject(normalizedArch)
+            ?: if (normalizedArch == "x86_64") artifacts?.optJSONObject("amd64") else artifacts?.optJSONObject("arm64")
+
+    val downloadPathOrUrl: String
+    val sha256: String
+    val sizeBytes: Long?
+    if (artifactObj != null) {
+        downloadPathOrUrl =
+            artifactObj.optString("url").trim().takeIf(String::isNotBlank)
+                ?: artifactObj.optString("appImage").trim().takeIf(String::isNotBlank)
+                ?: error("Linux update artifact is missing url")
+        sha256 = artifactObj.optString("sha256").trim().lowercase()
+        sizeBytes = artifactObj.optLong("size", -1L).takeIf { it > 0L }
+    } else {
+        val fallbackArch = linux.optString("arch").trim().takeIf(String::isNotBlank)?.let(::normalizeLinuxAppImageArch)
+        if (fallbackArch != null && fallbackArch != normalizedArch) return null
+        downloadPathOrUrl =
+            linux.optString("url").trim().takeIf(String::isNotBlank)
+                ?: linux.optString("appImage").trim().takeIf(String::isNotBlank)
+                ?: return null
+        sha256 = linux.optString("sha256").trim().lowercase()
+        sizeBytes = linux.optLong("size", -1L).takeIf { it > 0L }
+    }
+
+    require(isValidSha256Hex(sha256)) { "Linux update manifest has an invalid SHA-256" }
+    return LinuxUpdateManifest(
+        version = version,
+        downloadPathOrUrl = downloadPathOrUrl,
+        appImageSha256 = sha256,
+        arch = normalizedArch,
+        sizeBytes = sizeBytes,
+    )
+}
 
 fun parseAndroidUpdateManifest(
     json: String,

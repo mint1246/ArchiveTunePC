@@ -168,6 +168,7 @@ fun ArchiveTuneDesktopApp(
     dynamicBackdropActive: Boolean = true,
     beatPulse: () -> Float = { 0f },
     onShellStateChanged: (DesktopDestination, DesktopThemePreference, Long?) -> Unit,
+    navigator: DesktopNavigator = remember { DesktopNavigator(initialDestination) },
     windowDragModifier: Modifier = Modifier,
     windowControls: (@Composable () -> Unit)? = null,
     immersiveContent: (@Composable (Modifier, Boolean) -> Unit)? = null,
@@ -185,7 +186,6 @@ fun ArchiveTuneDesktopApp(
     notifications: List<DesktopAppNotification> = emptyList(),
     onDismissNotification: (Long) -> Unit = {},
 ) {
-    val navigator = remember { DesktopNavigator(initialDestination) }
     val searchFocusRequester = remember { FocusRequester() }
     var searchQuery by remember { mutableStateOf("") }
     var themePreference by remember { mutableStateOf(initialThemePreference) }
@@ -345,24 +345,23 @@ fun ArchiveTuneDesktopApp(
                         )
 
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                            AnimatedContent(
-                                targetState = state.destination,
-                                transitionSpec = {
-                                    val enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                                        slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 16 }
-                                    val exit = fadeOut(tween(150, easing = FastOutSlowInEasing)) +
-                                        slideOutHorizontally(tween(150, easing = FastOutSlowInEasing)) { -it / 22 }
-                                    (enter togetherWith exit).using(SizeTransform(clip = false))
-                                },
-                                label = "destination-transition",
-                                modifier = Modifier.fillMaxSize(),
-                            ) { destination ->
-                                val destinationState = state.copy(destination = destination)
-                                if (content != null) {
-                                    content(destinationState, Modifier.fillMaxSize())
-                                } else {
+                            if (content != null) {
+                                content(state, Modifier.fillMaxSize())
+                            } else {
+                                AnimatedContent(
+                                    targetState = state.destination,
+                                    transitionSpec = {
+                                        val enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                            slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 16 }
+                                        val exit = fadeOut(tween(150, easing = FastOutSlowInEasing)) +
+                                            slideOutHorizontally(tween(150, easing = FastOutSlowInEasing)) { -it / 22 }
+                                        (enter togetherWith exit).using(SizeTransform(clip = false))
+                                    },
+                                    label = "destination-transition",
+                                    modifier = Modifier.fillMaxSize(),
+                                ) { destination ->
                                     FoundationDestinationContent(
-                                        state = destinationState,
+                                        state = state.copy(destination = destination),
                                         paths = paths,
                                         logger = logger,
                                         modifier = Modifier.fillMaxSize(),
@@ -766,6 +765,8 @@ fun FoundationDestinationContent(
     keybindStatus: kotlinx.coroutines.flow.StateFlow<String?>? = null,
     paxsenixApiKeyConfigured: () -> Boolean = { false },
     onPaxsenixApiKeyChanged: (String?) -> Unit = {},
+    cachedLyricsCount: () -> Int = { 0 },
+    onClearLyricsCache: () -> Unit = {},
     lyricsTranslationApiKeyConfigured: () -> Boolean = { false },
     onLyricsTranslationApiKeyChanged: (String?) -> Unit = {},
     lastFmStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopLastFmState>? = null,
@@ -807,6 +808,8 @@ fun FoundationDestinationContent(
             keybindStatus,
             paxsenixApiKeyConfigured,
             onPaxsenixApiKeyChanged,
+            cachedLyricsCount,
+            onClearLyricsCache,
             lyricsTranslationApiKeyConfigured,
             onLyricsTranslationApiKeyChanged,
             lastFmStateFlow,
@@ -977,6 +980,8 @@ private fun FoundationSettings(
     keybindStatus: kotlinx.coroutines.flow.StateFlow<String?>?,
     paxsenixApiKeyConfigured: () -> Boolean,
     onPaxsenixApiKeyChanged: (String?) -> Unit,
+    cachedLyricsCount: () -> Int,
+    onClearLyricsCache: () -> Unit,
     lyricsTranslationApiKeyConfigured: () -> Boolean,
     onLyricsTranslationApiKeyChanged: (String?) -> Unit,
     lastFmStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopLastFmState>?,
@@ -1024,6 +1029,8 @@ private fun FoundationSettings(
             onPaxsenixApiKeyChanged(value)
             paxsenixKeyConfigured = paxsenixApiKeyConfigured()
         },
+        cachedLyricsCount = cachedLyricsCount,
+        onClearLyricsCache = onClearLyricsCache,
         lyricsTranslationApiKeyConfigured = translationKeyConfigured,
         onLyricsTranslationApiKeyChanged = { value ->
             onLyricsTranslationApiKeyChanged(value)

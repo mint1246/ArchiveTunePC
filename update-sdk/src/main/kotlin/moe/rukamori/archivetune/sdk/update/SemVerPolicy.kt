@@ -227,6 +227,49 @@ fun shouldStageDesktopGitHubRelease(
     )
 }
 
+fun shouldStageLinuxAppImageUpdate(
+    manifestVersion: String,
+    currentVersion: String,
+    expectedAppImageSha256: String,
+    currentAppImageSha256: String?,
+): Boolean {
+    val expected = expectedAppImageSha256.trim().lowercase()
+    require(isValidSha256Hex(expected)) { "latest.json contains an invalid Linux AppImage sha256" }
+    val versionCmp =
+        compareNumericVersionParts(
+            extractBaseNumericVersion(manifestVersion),
+            extractBaseNumericVersion(currentVersion),
+        )
+    if (versionCmp < 0) return false
+    val current = currentAppImageSha256?.trim()?.lowercase()?.takeIf(String::isNotBlank)
+    if (current != null) {
+        require(isValidSha256Hex(current)) { "Current AppImage SHA-256 is invalid" }
+        return current != expected
+    }
+    return versionCmp > 0
+}
+
+fun shouldStageLinuxGitHubAppImageRelease(
+    release: UpdateReleaseRecord,
+    currentVersion: String,
+    currentAppImageSha256: String? = null,
+    currentCommitSha: String? = null,
+    lastInstalledTag: String? = null,
+): Boolean {
+    val releaseSha = release.sha256?.trim()?.lowercase()?.takeIf(String::isNotBlank)
+    val runningSha = currentAppImageSha256?.trim()?.lowercase()?.takeIf(String::isNotBlank)
+    if (releaseSha != null && runningSha != null && releaseSha == runningSha) {
+        return false
+    }
+    return isGitHubPrereleaseUpdateAvailable(
+        release = release,
+        currentVersionName = currentVersion,
+        currentVersionCode = null,
+        currentCommitSha = currentCommitSha,
+        lastInstalledTag = lastInstalledTag,
+    )
+}
+
 private fun normalizedVersionParts(version: String): List<Int> =
     version.trim().removePrefix("v").split('.', '-', '+')
         .map { token -> token.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }

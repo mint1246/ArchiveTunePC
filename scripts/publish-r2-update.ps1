@@ -60,6 +60,9 @@ $manifestData = [ordered]@{
 if ($null -ne $existingManifest.android) {
     $manifestData["android"] = $existingManifest.android
 }
+if ($null -ne $existingManifest.linux) {
+    $manifestData["linux"] = $existingManifest.linux
+}
 $manifest = $manifestData | ConvertTo-Json -Depth 20
 
 $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }

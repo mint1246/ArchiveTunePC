@@ -211,6 +211,29 @@ fun ArchiveTuneTheme(
  * over the artwork-derived colour field. Doing this at the ColorScheme layer means every screen using standard
  * Material colors participates automatically instead of needing per-screen backdrop hacks.
  */
+/**
+ * Returns whether the active theme is visually light, even when dynamic backdrop mode sets
+ * [ColorScheme.surface] to [Color.Transparent] (whose RGB luminance is 0).
+ */
+fun ColorScheme.isLightThemeSurface(): Boolean =
+    if (surface.alpha < 0.99f) {
+        onSurface.luminance() < 0.5f
+    } else {
+        surface.luminance() > 0.5f
+    }
+
+/**
+ * Resolves an opaque foreground/icon color that contrasts against [containerColor], preferring
+ * [ColorScheme.surface] when opaque and falling back to pure black/white when dynamic backdrop
+ * mode makes [ColorScheme.surface] transparent.
+ */
+fun ColorScheme.opaqueContrastingColorFor(containerColor: Color): Color =
+    if (surface.alpha < 0.99f) {
+        if (containerColor.luminance() > 0.5f) Color.Black else Color.White
+    } else {
+        surface
+    }
+
 private fun ColorScheme.dynamicBackdropGlass(): ColorScheme =
     copy(
         background = Color.Transparent,

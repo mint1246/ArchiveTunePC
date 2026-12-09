@@ -309,4 +309,65 @@ class UpdateManifestParserTest {
         assertTrue(desktop.downloadUrl!!.endsWith(".msi"))
         assertEquals("063b4f61d4f9d69c4684fbe9407feecb6fb5422c", desktop.commitSha)
     }
+
+    @Test
+    fun `parses linux R2 manifest and github AppImage prerelease with arch filtering`() {
+        val appImageSha = "fedcba98".repeat(8)
+        val r2Json = """
+            {
+              "version": "16.1.0",
+              "url": "https://cdn.example.test/releases/ArchiveTune-16.1.0.msi",
+              "sha256": "$validSha",
+              "linux": {
+                "schema": 1,
+                "version": "16.1.0",
+                "arch": "x86_64",
+                "url": "https://cdn.example.test/releases/linux/ArchiveTune-16.1.0-graal-x86_64.AppImage",
+                "sha256": "${appImageSha.uppercase()}",
+                "artifacts": {
+                  "x86_64": {
+                    "url": "https://cdn.example.test/releases/linux/ArchiveTune-16.1.0-graal-x86_64.AppImage",
+                    "sha256": "${appImageSha.uppercase()}",
+                    "size": 11223344
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val linuxR2 = assertNotNull(parseLinuxUpdateManifest(r2Json, arch = "amd64"))
+        assertEquals("16.1.0", linuxR2.version)
+        assertEquals("x86_64", linuxR2.arch)
+        assertEquals(appImageSha, linuxR2.appImageSha256)
+        assertEquals(11223344L, linuxR2.sizeBytes)
+        assertNull(parseLinuxUpdateManifest(r2Json, arch = "aarch64"))
+
+        val ghJson = """
+            [
+              {
+                "tag_name": "v16.1.0-beta.44.063b4f6",
+                "name": "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+                "draft": false,
+                "prerelease": true,
+                "target_commitish": "063b4f61d4f9d69c4684fbe9407feecb6fb5422c",
+                "published_at": "2026-12-08T12:00:00Z",
+                "html_url": "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.44.063b4f6",
+                "body": "- `ArchiveTune-16.1.0-graal-x86_64.AppImage`: `$appImageSha`",
+                "assets": [
+                  {
+                    "name": "ArchiveTune-16.1.0-graal-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/mint1246/ArchiveTunePC/releases/download/v16.1.0-beta.44.063b4f6/ArchiveTune-16.1.0-graal-x86_64.AppImage",
+                    "size": 11223344
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val ghLinux = assertNotNull(parseGitHubLinuxAppImageRelease(ghJson, arch = "amd64", includePrereleases = true))
+        assertEquals("v16.1.0-beta.44.063b4f6", ghLinux.tagName)
+        assertEquals(appImageSha, ghLinux.sha256)
+        assertTrue(ghLinux.downloadUrl!!.endsWith(".AppImage"))
+        assertNull(parseGitHubLinuxAppImageRelease(ghJson, arch = "aarch64", includePrereleases = true))
+    }
 }

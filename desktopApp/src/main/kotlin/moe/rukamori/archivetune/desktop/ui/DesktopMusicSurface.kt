@@ -124,8 +124,9 @@ import moe.rukamori.archivetune.desktop.party.PlayTogetherManager
 import moe.rukamori.archivetune.desktop.social.DesktopSocialManager
 import moe.rukamori.archivetune.desktop.lyrics.DesktopLyricsPane
 import moe.rukamori.archivetune.desktop.ui.DesktopPlaylistSuggestionsSection
-import moe.rukamori.archivetune.desktop.state.DesktopBrowseHistory
 import moe.rukamori.archivetune.desktop.state.DesktopDestination
+import moe.rukamori.archivetune.desktop.state.DesktopNavigationDirection
+import moe.rukamori.archivetune.desktop.state.DesktopNavigator
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.util.logging.Logger
@@ -179,47 +180,96 @@ internal sealed interface Detail {
 internal class DesktopBrowseController(
     private val repository: DesktopBrowseRepository,
     private val podcasts: DesktopPodcastRepository,
-    initialDestination: DesktopDestination = DesktopDestination.HOME,
+    val navigator: DesktopNavigator,
 ) {
-    private val history = DesktopBrowseHistory(initialDestination)
     private var generation = 0L
+    private var detailRoute by mutableStateOf<DesktopBrowseRoute?>(null)
     var detail by mutableStateOf<Detail?>(null)
         private set
     var loading by mutableStateOf(false)
     var failure by mutableStateOf<String?>(null)
 
-    fun activate(destination: DesktopDestination) {
-        generation++
-        loading = false
-        failure = null
-        history.activate(destination)
-        restoreCurrent()
+    fun detailFor(route: DesktopBrowseRoute?): Detail? {
+        if (route == null) return null
+        if (route == detailRoute && detail != null) return detail
+        return cachedDetail(route)
     }
 
-    fun goBack(): Boolean {
-        if (history.current() == null) return false
-        generation++
-        loading = false
+    fun syncToCurrentPage(scope: CoroutineScope) {
+        val route = navigator.currentDetailRoute
+        if (route == null) {
+            generation++
+            detailRoute = null
+            detail = null
+            loading = false
+            failure = null
+            return
+        }
+        if (route == detailRoute && detail != null) {
+            loading = false
+            failure = null
+            return
+        }
+        cachedDetail(route)?.let { cached ->
+            generation++
+            detailRoute = route
+            detail = cached
+            loading = false
+            failure = null
+            return
+        }
+
+        // Reload an evicted or invalidated history route in place instead of silently skipping it.
+        val requestGeneration = ++generation
+        val expectedPage = navigator.currentPage
+        detailRoute = null
+        detail = null
+        loading = true
         failure = null
-        history.pop()
-        restoreCurrent()
-        return true
+        scope.launch {
+            loadDetail(route, forceRefresh = false)
+                .onSuccess { loaded ->
+                    if (requestGeneration == generation && navigator.currentPage == expectedPage) {
+                        detailRoute = route
+                        detail = loaded
+                        loading = false
+                        failure = null
+                    }
+                }
+                .onFailure { error ->
+                    if (requestGeneration == generation && navigator.currentPage == expectedPage) {
+                        loading = false
+                        failure = error.message ?: "Could not load this item"
+                    }
+                }
+        }
+    }
+
+    fun retryCurrentRoute(scope: CoroutineScope) {
+        if (navigator.currentDetailRoute != null) {
+            syncToCurrentPage(scope)
+        }
     }
 
     fun clearCurrentStack() {
         generation++
         loading = false
         failure = null
-        history.clearCurrent()
+        val currentRoute = navigator.currentDetailRoute
+        detailRoute = null
         detail = null
+        if (currentRoute != null) {
+            navigator.removeDetailRoute(currentRoute)
+        }
     }
 
     fun clearAll() {
         generation++
         loading = false
         failure = null
-        history.clearAll()
+        detailRoute = null
         detail = null
+        navigator.clearDetails()
     }
 
     fun openAlbum(
@@ -228,10 +278,7 @@ internal class DesktopBrowseController(
         forceRefresh: Boolean = false,
         onOpened: () -> Unit = {},
     ) {
-        val route = DesktopBrowseRoute.Album(browseId)
-        open(route, scope, forceRefresh, repository::cachedAlbum, onOpened) {
-            repository.album(route, forceRefresh).map { Detail.Album(it) }
-        }
+        open(DesktopBrowseRoute.Album(browseId), scope, forceRefresh, onOpened)
     }
 
     fun openArtist(
@@ -240,32 +287,20 @@ internal class DesktopBrowseController(
         forceRefresh: Boolean = false,
         onOpened: () -> Unit = {},
     ) {
-        val route = DesktopBrowseRoute.Artist(id)
-        open(route, scope, forceRefresh, repository::cachedArtist, onOpened) {
-            repository.artist(route, forceRefresh).map { Detail.Artist(it) }
-        }
+        open(DesktopBrowseRoute.Artist(id), scope, forceRefresh, onOpened)
     }
 
     fun openArtistItems(endpoint: BrowseEndpoint, parent: ArtistPage, scope: CoroutineScope, forceRefresh: Boolean = false) {
         val route = DesktopBrowseRoute.ArtistItems(parent.artist.id, endpoint)
-        val cached: (DesktopBrowseRoute.ArtistItems) -> ArtistItemsPage? = repository::cachedArtistItems
-        open(route, scope, forceRefresh, cached) {
-            repository.artistItems(route, forceRefresh).map { Detail.ArtistItems(it, parent) }
-        }
+        open(route, scope, forceRefresh, preloadedParent = parent)
     }
 
     fun openPlaylist(id: String, scope: CoroutineScope, forceRefresh: Boolean = false) {
-        val route = DesktopBrowseRoute.Playlist(id)
-        open(route, scope, forceRefresh, repository::cachedPlaylist) {
-            repository.playlist(route, forceRefresh).map { Detail.Playlist(it) }
-        }
+        open(DesktopBrowseRoute.Playlist(id), scope, forceRefresh)
     }
 
     fun openPodcast(browseId: String, scope: CoroutineScope, forceRefresh: Boolean = false) {
-        val route = DesktopBrowseRoute.Podcast(browseId)
-        open(route, scope, forceRefresh, repository::cachedPodcast) {
-            repository.podcast(route, podcasts, forceRefresh).map { Detail.Podcast(it) }
-        }
+        open(DesktopBrowseRoute.Podcast(browseId), scope, forceRefresh)
     }
 
     fun invalidatePlaylist(id: String) {
@@ -281,85 +316,96 @@ internal class DesktopBrowseController(
         openPlaylist(id, scope, forceRefresh = true)
     }
 
-    private fun <R : DesktopBrowseRoute, P : Any> open(
-        route: R,
+    private fun open(
+        route: DesktopBrowseRoute,
         scope: CoroutineScope,
         forceRefresh: Boolean,
-        cached: (R) -> P?,
         onOpened: () -> Unit = {},
-        load: suspend () -> Result<Detail>,
+        preloadedParent: ArtistPage? = null,
     ) {
         if (!forceRefresh) {
-            cached(route)?.let { page ->
-                history.push(route)
-                detail = when (route) {
-                    is DesktopBrowseRoute.Album -> Detail.Album(page as AlbumPage)
-                    is DesktopBrowseRoute.Artist -> Detail.Artist(page as ArtistPage)
-                    is DesktopBrowseRoute.Playlist -> Detail.Playlist(page as PlaylistPage)
-                    is DesktopBrowseRoute.Podcast -> Detail.Podcast(page as PodcastPage)
-                    is DesktopBrowseRoute.ArtistItems -> {
-                        val parent = repository.cachedArtist(DesktopBrowseRoute.Artist(route.parentArtistId))
-                        if (parent == null) null else Detail.ArtistItems(page as ArtistItemsPage, parent)
-                    }
-                }
-                if (detail != null) {
-                    loading = false
-                    failure = null
-                    onOpened()
-                    return
-                }
+            cachedDetail(route, preloadedParent)?.let { cached ->
+                generation++
+                detailRoute = route
+                detail = cached
+                loading = false
+                failure = null
+                navigator.openDetail(route)
+                onOpened()
+                return
             }
         }
 
         val requestGeneration = ++generation
-        val destination = history.activeDestination
+        val expectedPage = navigator.currentPage
         scope.launch {
             loading = true
             failure = null
-            load()
+            loadDetail(route, forceRefresh, preloadedParent)
                 .onSuccess { loaded ->
-                    if (requestGeneration == generation && history.activeDestination == destination) {
-                        history.push(route)
+                    if (requestGeneration == generation && navigator.currentPage == expectedPage) {
+                        detailRoute = route
                         detail = loaded
+                        loading = false
+                        failure = null
+                        navigator.openDetail(route)
                         onOpened()
                     }
                 }
-                .onFailure {
-                    if (requestGeneration == generation && history.activeDestination == destination) {
-                        failure = it.message ?: "Could not load this item"
+                .onFailure { error ->
+                    if (requestGeneration == generation && navigator.currentPage == expectedPage) {
+                        loading = false
+                        failure = error.message ?: "Could not load this item"
                     }
                 }
-            if (requestGeneration == generation && history.activeDestination == destination) loading = false
         }
     }
 
-    private fun restoreCurrent() {
-        while (true) {
-            val route = history.current() ?: run {
-                detail = null
-                return
+    private fun cachedDetail(
+        route: DesktopBrowseRoute,
+        preloadedParent: ArtistPage? = null,
+    ): Detail? = when (route) {
+        is DesktopBrowseRoute.Album -> repository.cachedAlbum(route)?.let(Detail::Album)
+        is DesktopBrowseRoute.Artist -> repository.cachedArtist(route)?.let(Detail::Artist)
+        is DesktopBrowseRoute.Playlist -> repository.cachedPlaylist(route)?.let(Detail::Playlist)
+        is DesktopBrowseRoute.Podcast -> repository.cachedPodcast(route)?.let(Detail::Podcast)
+        is DesktopBrowseRoute.ArtistItems -> {
+            val page = repository.cachedArtistItems(route)
+            val parent = preloadedParent ?: repository.cachedArtist(DesktopBrowseRoute.Artist(route.parentArtistId))
+            if (page != null && parent != null) Detail.ArtistItems(page, parent) else null
+        }
+    }
+
+    private suspend fun loadDetail(
+        route: DesktopBrowseRoute,
+        forceRefresh: Boolean,
+        preloadedParent: ArtistPage? = null,
+    ): Result<Detail> = when (route) {
+        is DesktopBrowseRoute.Album -> repository.album(route, forceRefresh).map(Detail::Album)
+        is DesktopBrowseRoute.Artist -> repository.artist(route, forceRefresh).map(Detail::Artist)
+        is DesktopBrowseRoute.Playlist -> repository.playlist(route, forceRefresh).map(Detail::Playlist)
+        is DesktopBrowseRoute.Podcast -> repository.podcast(route, podcasts, forceRefresh).map(Detail::Podcast)
+        is DesktopBrowseRoute.ArtistItems -> {
+            val parentResult = if (preloadedParent != null) {
+                Result.success(preloadedParent)
+            } else {
+                repository.artist(DesktopBrowseRoute.Artist(route.parentArtistId), forceRefresh = false)
             }
-            val restored = when (route) {
-                is DesktopBrowseRoute.Album -> repository.cachedAlbum(route)?.let(Detail::Album)
-                is DesktopBrowseRoute.Artist -> repository.cachedArtist(route)?.let(Detail::Artist)
-                is DesktopBrowseRoute.Playlist -> repository.cachedPlaylist(route)?.let(Detail::Playlist)
-                is DesktopBrowseRoute.Podcast -> repository.cachedPodcast(route)?.let(Detail::Podcast)
-                is DesktopBrowseRoute.ArtistItems -> {
-                    val page = repository.cachedArtistItems(route)
-                    val parent = repository.cachedArtist(DesktopBrowseRoute.Artist(route.parentArtistId))
-                    if (page != null && parent != null) Detail.ArtistItems(page, parent) else null
-                }
-            }
-            if (restored != null) {
-                detail = restored
-                return
-            }
-            // A route can outlive its parsed page after LRU eviction. Drop only that compact route
-            // and continue restoring older cached history rather than issuing a surprise request.
-            history.pop()
+            parentResult.fold(
+                onSuccess = { parent ->
+                    repository.artistItems(route, forceRefresh).map { Detail.ArtistItems(it, parent) }
+                },
+                onFailure = { Result.failure(it) },
+            )
         }
     }
 }
+
+private data class DesktopRenderedPage(
+    val destination: DesktopDestination,
+    val detailRoute: DesktopBrowseRoute?,
+    val detail: Detail?,
+)
 
 @Composable
 internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, onOpenWrapped: () -> Unit = {}, updateStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopUpdateState>? = null, onCheckForUpdates: () -> Unit = {}, modifier: Modifier = Modifier) {
@@ -372,7 +418,9 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
 
             override fun clearCurrentStack() = browse.clearCurrentStack()
 
-            override fun currentlyOpenPlaylistId(): String? = (browse.detail as? Detail.Playlist)?.page?.playlist?.id
+            override fun currentlyOpenPlaylistId(): String? =
+                (browse.detailFor(browse.navigator.currentDetailRoute) as? Detail.Playlist)?.page?.playlist?.id
+                    ?: (browse.navigator.currentDetailRoute as? DesktopBrowseRoute.Playlist)?.id
         })
     }
     val partyState by playTogether.state.collectAsState()
@@ -425,17 +473,22 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
             libraryLoading = false
         }
     }
+    LaunchedEffect(browse.navigator.revision) {
+        browse.syncToCurrentPage(scope)
+    }
     LaunchedEffect(state.destination) {
-        browse.activate(state.destination)
         if (state.destination != moe.rukamori.archivetune.desktop.state.DesktopDestination.DOWNLOADS) {
             downloadBatchNotice = null
         }
         if (state.destination != moe.rukamori.archivetune.desktop.state.DesktopDestination.LIBRARY) return@LaunchedEffect
         services.libraryRepository.activate()
     }
+    var lastBrowseAccountScope by remember { mutableStateOf(browseAccountScope) }
     LaunchedEffect(browseAccountScope) {
-        browse.clearAll()
-        browse.activate(state.destination)
+        if (lastBrowseAccountScope != browseAccountScope) {
+            lastBrowseAccountScope = browseAccountScope
+            browse.clearAll()
+        }
     }
     LaunchedEffect(state.searchQuery, state.destination) {
         if (state.destination != moe.rukamori.archivetune.desktop.state.DesktopDestination.SEARCH) return@LaunchedEffect
@@ -602,21 +655,53 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
         createPlaylistSongs = songs
         showCreatePlaylist = true
     }
+    val currentDetailRoute = browse.navigator.currentDetailRoute
+    val renderedPage = DesktopRenderedPage(
+        destination = state.destination,
+        detailRoute = currentDetailRoute,
+        detail = browse.detailFor(currentDetailRoute),
+    )
     CompositionLocalProvider(LocalDesktopSongAvailability provides songAvailability) {
         AnimatedContent(
-            targetState = browse.detail,
+            targetState = renderedPage,
             transitionSpec = {
+                val directionSign = if (browse.navigator.lastDirection == DesktopNavigationDirection.BACK) -1 else 1
                 val enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                    slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 18 }
+                    slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { directionSign * (it / 18) }
                 val exit = fadeOut(tween(160, easing = FastOutSlowInEasing)) +
-                    slideOutHorizontally(tween(160, easing = FastOutSlowInEasing)) { -it / 24 }
+                    slideOutHorizontally(tween(160, easing = FastOutSlowInEasing)) { -directionSign * (it / 24) }
                 (enter togetherWith exit).using(SizeTransform(clip = false))
             },
-            label = "detail-page-transition",
+            contentKey = { it.destination to it.detailRoute },
+            label = "desktop-page-transition",
             modifier = modifier.fillMaxSize(),
-        ) { page ->
-            when (page) {
-        null -> when (state.destination) {
+        ) { rendered ->
+            val page = rendered.detail
+            when {
+        page == null && rendered.detailRoute != null -> Box(
+            modifier = modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (browse.failure != null && !browse.loading) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(24.dp),
+                ) {
+                    Text(
+                        browse.failure ?: "Could not load this page",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    OutlinedButton(onClick = { browse.retryCurrentRoute(scope) }) {
+                        Text("Retry")
+                    }
+                }
+            } else {
+                CircularProgressIndicator()
+            }
+        }
+        page == null -> when (rendered.destination) {
             moe.rukamori.archivetune.desktop.state.DesktopDestination.SEARCH -> SearchResults(
                 query = state.searchQuery,
                 items = searchState.items,
@@ -745,7 +830,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 )
             }
             moe.rukamori.archivetune.desktop.state.DesktopDestination.SETTINGS -> FoundationDestinationContent(
-                state,
+                state.copy(destination = rendered.destination),
                 paths,
                 logger,
                 services.account,
@@ -758,6 +843,8 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 downloads = downloadServices,
                 paxsenixApiKeyConfigured = services::hasPaxsenixApiKey,
                 onPaxsenixApiKeyChanged = services::updatePaxsenixApiKey,
+                cachedLyricsCount = services::cachedLyricsCount,
+                onClearLyricsCache = services::clearLyricsCache,
                 lyricsTranslationApiKeyConfigured = services.lyricsTranslationService::hasApiKey,
                 onLyricsTranslationApiKeyChanged = services.lyricsTranslationService::setApiKey,
                 lastFmStateFlow = services.lastFm.state,
@@ -787,7 +874,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 modifier = modifier,
             )
         }
-        is Detail.Playlist -> PlaylistDetailPage(
+        page is Detail.Playlist -> PlaylistDetailPage(
             page.page,
             suggestionsRepository = services.playlistSuggestions,
             onRefreshPlaylist = { browse.refreshPlaylist(it, scope) },
@@ -847,7 +934,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
             },
             modifier = modifier,
         )
-        is Detail.ArtistItems -> ArtistItemsDetailPage(
+        page is Detail.ArtistItems -> ArtistItemsDetailPage(
             detail = page,
             onOpen = ::open,
             onDownload = ::downloadSong,
@@ -859,7 +946,7 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
             loadMore = services.browseRepository::artistItemsContinuation,
             modifier = modifier,
         )
-        is Detail.Podcast -> PodcastDetailPage(
+        page is Detail.Podcast -> PodcastDetailPage(
             page = page.page,
             isSaved = services.podcastRepository.isPodcastSaved(page.page.podcast.browseId),
             isEpisodeSaved = services.podcastRepository::isEpisodeSaved,

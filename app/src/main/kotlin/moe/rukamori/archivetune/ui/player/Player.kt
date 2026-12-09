@@ -192,6 +192,7 @@ import moe.rukamori.archivetune.ui.screens.LOGIN_ROUTE
 import moe.rukamori.archivetune.ui.screens.buildLoginRoute
 import moe.rukamori.archivetune.ui.screens.settings.DarkMode
 import moe.rukamori.archivetune.ui.theme.LocalDynamicBackdropActive
+import moe.rukamori.archivetune.ui.theme.opaqueContrastingColorFor
 import moe.rukamori.archivetune.ui.theme.PlayerColorExtractor
 import android.widget.Toast
 import com.materialkolor.ktx.toHct
@@ -766,7 +767,7 @@ fun BottomSheetPlayer(
             Color.Black
         } else {
             when (playerBackground) {
-                PlayerBackgroundStyle.DEFAULT -> MaterialTheme.colorScheme.surface
+                PlayerBackgroundStyle.DEFAULT -> MaterialTheme.colorScheme.opaqueContrastingColorFor(TextBackgroundColor)
                 PlayerBackgroundStyle.BLUR -> Color.Black
                 PlayerBackgroundStyle.GRADIENT -> Color.Black
                 PlayerBackgroundStyle.COLORING -> Color.Black
@@ -2013,7 +2014,12 @@ fun BottomSheetPlayer(
         }
 
         val queueOnBackgroundColor = if (useBlackBackground) Color.White else MaterialTheme.colorScheme.onSurface
-        val queueSurfaceColor = if (useBlackBackground) Color.Black else MaterialTheme.colorScheme.surface
+        val queueSurfaceColor =
+            if (useBlackBackground) {
+                Color.Black
+            } else {
+                MaterialTheme.colorScheme.opaqueContrastingColorFor(queueOnBackgroundColor)
+            }
 
         val (queueTextButtonColor, queueIconButtonColor) =
             when (playerButtonsStyle) {

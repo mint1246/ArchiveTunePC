@@ -60,6 +60,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.PlaybackException
 import moe.rukamori.archivetune.BuildConfig
 import moe.rukamori.archivetune.R
+import moe.rukamori.archivetune.ui.theme.isLightThemeSurface
 
 @Composable
 fun PlaybackErrorDialog(
@@ -425,7 +426,7 @@ private fun PlaybackErrorDetails(
 
 @Composable
 private fun PlaybackErrorReportingHint(modifier: Modifier = Modifier) {
-    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val isDarkSurface = !MaterialTheme.colorScheme.isLightThemeSurface()
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,

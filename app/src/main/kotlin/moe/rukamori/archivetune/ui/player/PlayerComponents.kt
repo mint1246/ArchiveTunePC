@@ -1331,7 +1331,7 @@ fun PlayerPlaybackControls(
                             if (isLoading) {
                                 CircularWavyProgressIndicator(
                                     modifier = Modifier.size(40.dp),
-                                    color = icBackgroundColor,
+                                    color = iconButtonColor,
                                 )
                             } else {
                                 Icon(
@@ -1344,7 +1344,7 @@ fun PlayerPlaybackControls(
                                             },
                                         ),
                                     contentDescription = null,
-                                    tint = icBackgroundColor,
+                                    tint = iconButtonColor,
                                     modifier = Modifier.size(44.dp),
                                 )
                             }

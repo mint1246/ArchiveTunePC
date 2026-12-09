@@ -373,9 +373,112 @@ jobs:
           path: ${{ steps.msi.outputs.path }}
           if-no-files-found: error
 
+  build-linux:
+    name: Build GraalVM Native Image AppImage (Linux)
+    needs: classify
+    runs-on: ubuntu-latest
+    outputs:
+      appimage_name: ${{ steps.appimage.outputs.name }}
+      appimage_sha256: ${{ steps.appimage.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Generate translation contributor credits
+        run: python scripts/generate_translation_contributors.py
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          architecture: 'x64'
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            zlib1g-dev \
+            libfreetype-dev \
+            libfontconfig1-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrender-dev \
+            libxtst-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            file
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-cleanup: on-success
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
+          gradle-home-cache-includes: |
+            caches
+            notifications
+            nucleus
+
+      - name: Build GraalVM Native Image (Linux x86_64)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew nativeRelease -PnativeImageBuildHeap=6g -PnativeImageBuildParallelism=4 --stacktrace
+
+      - name: Package Linux AppImage and compute SHA-256
+        id: appimage
+        env:
+          DESKTOP_VERSION: ${{ needs.classify.outputs.desktop_version }}
+        run: |
+          set -euo pipefail
+          TOOL_PATH="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl --fail --location --retry 4 --retry-delay 2 \
+            -o "$TOOL_PATH" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$TOOL_PATH"
+
+          APPIMAGETOOL="$TOOL_PATH" \
+          APPIMAGE_EXTRACT_AND_RUN=1 \
+            bash packaging/linux/build-appimage.sh \
+              --native \
+              --skip-build \
+              --version "$DESKTOP_VERSION" \
+              --output dist/linux
+
+          APPIMAGE_PATH=$(find dist/linux -maxdepth 1 -type f -name '*.AppImage' | head -n 1)
+          if [[ -z "$APPIMAGE_PATH" || ! -f "$APPIMAGE_PATH" ]]; then
+            echo "Linux AppImage was not produced." >&2
+            exit 1
+          fi
+          APPIMAGE_NAME=$(basename "$APPIMAGE_PATH")
+          APPIMAGE_SHA256=$(sha256sum "$APPIMAGE_PATH" | awk '{print $1}')
+          {
+            echo "path=$APPIMAGE_PATH"
+            echo "name=$APPIMAGE_NAME"
+            echo "sha256=$APPIMAGE_SHA256"
+          } >> "$GITHUB_OUTPUT"
+          echo "Built $APPIMAGE_PATH (sha256=$APPIMAGE_SHA256)"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ArchiveTune-Linux-AppImage
+          path: ${{ steps.appimage.outputs.path }}
+          if-no-files-found: error
+
   publish:
     name: Publish R2 Auto-Updates & GitHub Release
-    needs: [ classify, build-android, build-desktop ]
+    needs: [ classify, build-android, build-desktop, build-linux ]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -398,6 +501,12 @@ jobs:
           name: ArchiveTune-Windows-MSI
           path: dist/desktop
 
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ArchiveTune-Linux-AppImage
+          path: dist/linux
+
       - name: Ensure AWS CLI is available
         shell: pwsh
         run: |
@@ -406,7 +515,7 @@ jobs:
           }
           aws --version
 
-      - name: Publish Desktop MSI and Android APK to Cloudflare R2
+      - name: Publish Desktop MSI, Linux AppImage (stable), and Android APK to Cloudflare R2
         shell: pwsh
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -418,6 +527,8 @@ jobs:
           DESKTOP_VERSION: ${{ needs.classify.outputs.desktop_version }}
           MSI_NAME: ${{ needs.build-desktop.outputs.msi_name }}
           EXE_SHA256: ${{ needs.build-desktop.outputs.exe_sha256 }}
+          APPIMAGE_NAME: ${{ needs.build-linux.outputs.appimage_name }}
+          IS_PRERELEASE: ${{ needs.classify.outputs.is_prerelease }}
           ANDROID_VERSION: ${{ needs.classify.outputs.android_version }}
           ANDROID_VERSION_CODE: ${{ needs.classify.outputs.android_version_code }}
           APK_NAME: ${{ needs.build-android.outputs.apk_name }}
@@ -437,8 +548,10 @@ jobs:
 
           $msiPath = Join-Path 'dist/desktop' $env:MSI_NAME
           $apkPath = Join-Path 'dist/android' $env:APK_NAME
+          $appImagePath = Join-Path 'dist/linux' $env:APPIMAGE_NAME
           if (-not (Test-Path -LiteralPath $msiPath)) { throw "Missing MSI artifact: $msiPath" }
           if (-not (Test-Path -LiteralPath $apkPath)) { throw "Missing APK artifact: $apkPath" }
+          if (-not (Test-Path -LiteralPath $appImagePath)) { throw "Missing Linux AppImage artifact: $appImagePath" }
 
           # 1. Publish Windows Native MSI directly under /releases/ and update desktop fields in latest.json
           ./scripts/publish-r2-update.ps1 `
@@ -467,6 +580,22 @@ jobs:
             -ManifestPath $tempManifest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # 3. Publish Linux Native AppImage to R2 for stable releases only (prereleases are served from GitHub Releases)
+          if ($env:IS_PRERELEASE -ne 'true') {
+            $tempLinuxManifest = Join-Path $env:RUNNER_TEMP 'latest-linux-merged.json'
+            ./scripts/publish-r2-linux-update.ps1 `
+              -AppImagePath $appImagePath `
+              -Version $env:DESKTOP_VERSION `
+              -Arch 'x86_64' `
+              -Bucket $env:R2_BUCKET `
+              -Endpoint $env:R2_ENDPOINT `
+              -PublicBaseUrl $env:R2_PUBLIC_URL `
+              -ManifestPath $tempLinuxManifest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Skipping R2 upload for Linux AppImage prerelease; publishing to GitHub Releases only."
+          }
+
       - name: Publish GitHub Release (Full Release or Beta/Nightly)
         shell: pwsh
         env:
@@ -482,11 +611,14 @@ jobs:
           APK_SHA256: ${{ needs.build-android.outputs.apk_sha256 }}
           MSI_NAME: ${{ needs.build-desktop.outputs.msi_name }}
           MSI_SHA256: ${{ needs.build-desktop.outputs.msi_sha256 }}
+          APPIMAGE_NAME: ${{ needs.build-linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.build-linux.outputs.appimage_sha256 }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $msiPath = Join-Path 'dist/desktop' $env:MSI_NAME
           $apkPath = Join-Path 'dist/android' $env:APK_NAME
+          $appImagePath = Join-Path 'dist/linux' $env:APPIMAGE_NAME
 
           $tierLabel = if ($env:IS_PRERELEASE -eq 'true') { 'Beta / Nightly (same `versionCode`)' } else { 'Full Release' }
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
@@ -495,10 +627,12 @@ jobs:
             "- **Release Tier**: $tierLabel",
             "- **Android**: ``$($env:ANDROID_VERSION)`` (``versionCode = $($env:ANDROID_VERSION_CODE)``)",
             "- **Windows Desktop (GraalVM Native)**: ``$($env:DESKTOP_VERSION)``",
+            "- **Linux Desktop (GraalVM Native AppImage)**: ``$($env:DESKTOP_VERSION)``",
             "",
             "### SHA-256 Checksums",
             "- ``$($env:APK_NAME)``: ``$($env:APK_SHA256)``",
             "- ``$($env:MSI_NAME)``: ``$($env:MSI_SHA256)``",
+            "- ``$($env:APPIMAGE_NAME)``: ``$($env:APPIMAGE_SHA256)``",
             "",
             "<!-- archivetune:versionCode=$($env:ANDROID_VERSION_CODE) -->"
           ) -join "`n" | Out-File -FilePath $notesFile -Encoding utf8
@@ -515,7 +649,7 @@ jobs:
           } else {
             $ghArgs += '--latest'
           }
-          $ghArgs += @($apkPath, $msiPath)
+          $ghArgs += @($apkPath, $msiPath, $appImagePath)
 
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

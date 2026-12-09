@@ -137,6 +137,8 @@ fun DesktopSettingsPanel(
     onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> },
     paxsenixApiKeyConfigured: Boolean = false,
     onPaxsenixApiKeyChanged: (String?) -> Unit = {},
+    cachedLyricsCount: () -> Int = { 0 },
+    onClearLyricsCache: () -> Unit = {},
     lyricsTranslationApiKeyConfigured: Boolean = false,
     onLyricsTranslationApiKeyChanged: (String?) -> Unit = {},
     lastFmStateFlow: StateFlow<DesktopLastFmState>? = null,
@@ -184,6 +186,7 @@ fun DesktopSettingsPanel(
     var lyricsApiKeyDraft by remember { mutableStateOf("") }
     var showPaxsenixApiKeyDialog by remember { mutableStateOf(false) }
     var paxsenixApiKeyDraft by remember { mutableStateOf("") }
+    var lyricsCacheEntriesCount by remember { mutableStateOf(cachedLyricsCount()) }
     var sponsorApiDraft by remember { mutableStateOf(settings.sponsorBlockApiUrl) }
     var lyricsLanguageDraft by remember { mutableStateOf(settings.lyricsTranslationTargetLanguage) }
     var lyricsEndpointDraft by remember { mutableStateOf(settings.lyricsTranslationEndpoint) }
@@ -758,6 +761,22 @@ fun DesktopSettingsPanel(
                         TextButton(onClick = { onPaxsenixApiKeyChanged(null) }) { Text("Clear") }
                     }
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Cached lyrics: $lyricsCacheEntriesCount track${if (lyricsCacheEntriesCount == 1) "" else "s"} saved locally",
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onClearLyricsCache()
+                            lyricsCacheEntriesCount = cachedLyricsCount()
+                            notice = "Cleared cached lyrics."
+                        },
+                        enabled = lyricsCacheEntriesCount > 0,
+                    ) { Text("Clear cache") }
+                }
                 BuiltInLyricsProviders.defaults.forEach { provider ->
                     val enabled = DesktopSettingsPolicy.isLyricsProviderEnabled(settings.lyricsProviderIds, provider.id)
                     Row(Modifier.fillMaxWidth().clickable {
@@ -1113,7 +1132,7 @@ fun DesktopSettingsPanel(
                         if (settings.githubPrereleaseUpdatesEnabled) {
                             "GitHub prerelease channel ready (${DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY})."
                         } else {
-                            "Automatic background updates are active on installed Windows builds."
+                            "Automatic background updates are active on installed Windows builds and Linux AppImages."
                         }
                     DesktopUpdateState.Checking -> "Checking for updates…"
                     DesktopUpdateState.UpToDate -> "You are up to date."

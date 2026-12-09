@@ -6,12 +6,14 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import moe.rukamori.archivetune.lyrics.JvmLyricsClient
+import moe.rukamori.archivetune.lyrics.JvmLyricsDiskCache
 import moe.rukamori.archivetune.lyrics.JvmLyricsProvider
 import moe.rukamori.archivetune.lyrics.NamedLyricsProvider
 import moe.rukamori.archivetune.lyrics.LyricsRequest
@@ -19,6 +21,7 @@ import moe.rukamori.archivetune.lyrics.LyricsDocument
 import moe.rukamori.archivetune.lyrics.LyricsFormat
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchResult
 import moe.rukamori.archivetune.lyrics.LyricsProviderSearchStatus
+import java.nio.file.Files
 import moe.rukamori.archivetune.chords.ChordEvent
 import moe.rukamori.archivetune.chords.ChordTrack
 import moe.rukamori.archivetune.chords.ChordTrackSource
@@ -471,6 +474,121 @@ class DesktopLyricsPresenterTest {
         runCurrent()
         assertTrue(cancelled)
         assertTrue(presenter.alignmentState.value is DesktopLyricsAlignmentState.Idle)
+        presenter.close()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `disk cache persists fetched and selected lyrics across presenter restarts`() = runTest {
+        val dir = Files.createTempDirectory("archivetune-presenter-disk-cache-")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var providerCalls = 0
+        val playback1 = FakePlaybackController()
+        val client1 = JvmLyricsClient(listOf(NamedLyricsProvider("lrclib", "LRCLIB", JvmLyricsProvider {
+            providerCalls++
+            "[00:01]Cached on disk"
+        })))
+        val item = PlaybackItem(PlaybackMetadata(id = "track-persist", title = "Song", artists = listOf(PlaybackArtist(name = "Artist"))))
+        val presenter1 = DesktopLyricsPresenter(
+            playback = playback1,
+            lyricsClient = client1,
+            scope = this,
+            diskCache = JvmLyricsDiskCache(dir),
+            diskCacheDispatcher = dispatcher,
+        )
+        playback1.state.value = PlaybackSnapshot(queue = listOf(item), currentIndex = 0)
+        advanceUntilIdle()
+        assertEquals(1, providerCalls)
+        assertEquals("Cached on disk", (presenter1.state.value as DesktopLyricsState.Ready).timeline.lines.single().text)
+        presenter1.close()
+
+        // Simulate app restart with a fresh presenter and disk cache instance pointing at the same directory.
+        var restartCalls = 0
+        val playback2 = FakePlaybackController()
+        val client2 = JvmLyricsClient(listOf(NamedLyricsProvider("lrclib", "LRCLIB", JvmLyricsProvider {
+            restartCalls++
+            "[00:01]Refetched"
+        })))
+        val presenter2 = DesktopLyricsPresenter(
+            playback = playback2,
+            lyricsClient = client2,
+            scope = this,
+            diskCache = JvmLyricsDiskCache(dir),
+            diskCacheDispatcher = dispatcher,
+        )
+        playback2.state.value = PlaybackSnapshot(queue = listOf(item), currentIndex = 0)
+        advanceUntilIdle()
+        assertEquals(0, restartCalls)
+        assertEquals("Cached on disk", (presenter2.state.value as DesktopLyricsState.Ready).timeline.lines.single().text)
+
+        // Manual provider selection overwrites the disk cache and survives restart.
+        val manualDoc = LyricsDocument("betterlyrics", "BetterLyrics", "[00:02]User picked", LyricsFormat.LRC)
+        assertTrue(
+            presenter2.select(
+                LyricsProviderSearchResult("betterlyrics", "BetterLyrics", LyricsProviderSearchStatus.FOUND, manualDoc),
+            ),
+        )
+        advanceUntilIdle()
+        presenter2.close()
+
+        val playback3 = FakePlaybackController()
+        val presenter3 = DesktopLyricsPresenter(
+            playback = playback3,
+            lyricsClient = client2,
+            scope = this,
+            diskCache = JvmLyricsDiskCache(dir),
+            diskCacheDispatcher = dispatcher,
+        )
+        playback3.state.value = PlaybackSnapshot(queue = listOf(item), currentIndex = 0)
+        advanceUntilIdle()
+        assertEquals(0, restartCalls)
+        val reloaded = presenter3.state.value as DesktopLyricsState.Ready
+        assertEquals("BetterLyrics", reloaded.providerName)
+        assertEquals("User picked", reloaded.timeline.lines.single().text)
+
+        // Retry bypasses disk cache and fetches fresh lyrics.
+        presenter3.retry()
+        advanceUntilIdle()
+        assertEquals(1, restartCalls)
+        assertEquals("Refetched", (presenter3.state.value as DesktopLyricsState.Ready).timeline.lines.single().text)
+        presenter3.close()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `disk cache hit restores cached aligned timeline for plain lyrics`() = runTest {
+        val dir = Files.createTempDirectory("archivetune-presenter-align-restore-")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val diskCache = JvmLyricsDiskCache(dir)
+        val item = PlaybackItem(PlaybackMetadata(id = "plain-id", title = "Song", artists = listOf(PlaybackArtist(name = "Artist"))))
+        diskCache.put("plain-id", LyricsDocument("web-ai", "Web Search + AI", "Hello world", LyricsFormat.PLAIN))
+
+        val alignedTimeline = LyricsTimeline(
+            lines = listOf(
+                TimedLyricLine(
+                    text = "Hello world",
+                    startTimeMs = 1_000L,
+                    endTimeMs = 3_000L,
+                    words = listOf(TimedWord("Hello", 1_000L, 1_800L), TimedWord("world", 1_900L, 3_000L)),
+                ),
+            ),
+            synchronized = true,
+        )
+        val playback = FakePlaybackController()
+        val client = JvmLyricsClient(listOf(NamedLyricsProvider("unused", "Unused", JvmLyricsProvider { error("Should not fetch") })))
+        val presenter = DesktopLyricsPresenter(
+            playback = playback,
+            lyricsClient = client,
+            scope = this,
+            diskCache = JvmLyricsDiskCache(dir),
+            cachedAlignedTimelineLookup = { _, lines -> if (lines == listOf("Hello world")) alignedTimeline else null },
+            diskCacheDispatcher = dispatcher,
+        )
+        playback.state.value = PlaybackSnapshot(queue = listOf(item), currentIndex = 0)
+        advanceUntilIdle()
+
+        val ready = presenter.state.value as DesktopLyricsState.Ready
+        assertEquals("Web Search + AI · Aligned", ready.providerName)
+        assertTrue(ready.timeline.synchronized)
+        assertEquals(2, ready.timeline.lines.single().words.size)
         presenter.close()
     }
 }
