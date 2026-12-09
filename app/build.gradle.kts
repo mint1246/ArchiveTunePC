@@ -132,6 +132,22 @@ android {
                 ).trim()
         buildConfigField("String", "NIGHTLY_BUILD_HASH", "\"$nightlyBuildHash\"")
 
+        val buildCommitSha =
+            (
+                System.getenv("GITHUB_SHA")?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]{7,40}$")) }
+                    ?: runCatching {
+                        ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+                            .directory(rootProject.projectDir)
+                            .redirectErrorStream(true)
+                            .start()
+                            .let { process ->
+                                val out = process.inputStream.bufferedReader().readText().trim()
+                                if (process.waitFor() == 0 && out.matches(Regex("^[0-9a-fA-F]{7,40}$"))) out else ""
+                            }
+                    }.getOrDefault("")
+                ).lowercase().take(7)
+        buildConfigField("String", "BUILD_COMMIT_SHA", buildCommitSha.asBuildConfigString())
+
         val nightlyVersionName =
             providers.gradleProperty("nightlyVersionName").orNull?.trim().orEmpty()
         if (nightlyVersionName.isNotEmpty()) {

@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import moe.rukamori.archivetune.BuildConfig
 import moe.rukamori.archivetune.constants.AutomaticUpdateCheckKey
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.constants.UpdateChannel
 import moe.rukamori.archivetune.constants.UpdateChannelKey
 import moe.rukamori.archivetune.defaultUpdateChannel
@@ -36,11 +37,16 @@ class UpdateCheckWorker(
 
             val updateChannel =
                 UpdateChannel.fromStoredName(preferences[UpdateChannelKey], defaultUpdateChannel)
+            val githubPrereleaseUpdatesEnabled = preferences[EnableGitHubPrereleaseUpdatesKey] ?: false
 
             val latestVersion =
-                when (updateChannel) {
-                    UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
-                    UpdateChannel.STABLE -> Updater.getLatestVersionName()
+                if (githubPrereleaseUpdatesEnabled) {
+                    Updater.getLatestGitHubPrereleaseVersionName()
+                } else {
+                    when (updateChannel) {
+                        UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
+                        UpdateChannel.STABLE -> Updater.getLatestVersionName()
+                    }
                 }.getOrElse { throw it }
 
             if (Updater.isUpdateAvailable(latestVersion, BuildConfig.VERSION_NAME)) {

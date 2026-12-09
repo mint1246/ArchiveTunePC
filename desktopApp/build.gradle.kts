@@ -160,8 +160,55 @@ kotlin.sourceSets.named("main") {
     kotlin.srcDir(desktopLastFmGeneratedSourceRoot)
 }
 
+val desktopBuildCommitSha =
+    (
+        System.getenv("GITHUB_SHA")?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]{7,40}$")) }
+            ?: runCatching {
+                ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+                    .directory(rootProject.projectDir)
+                    .redirectErrorStream(true)
+                    .start()
+                    .let { process ->
+                        val out = process.inputStream.bufferedReader().readText().trim()
+                        if (process.waitFor() == 0 && out.matches(Regex("^[0-9a-fA-F]{7,40}$"))) out else ""
+                    }
+            }.getOrDefault("")
+        ).lowercase().take(7)
+
+val desktopBuildMetadataGeneratedSourceRoot =
+    layout.buildDirectory.dir("generated/sources/desktopBuildMetadata/main/kotlin")
+val desktopBuildMetadataGeneratedSourceFile =
+    layout.buildDirectory.file(
+        "generated/sources/desktopBuildMetadata/main/kotlin/moe/rukamori/archivetune/desktop/platform/DesktopBuildMetadata.kt",
+    )
+val generateDesktopBuildMetadata = tasks.register("generateDesktopBuildMetadata") {
+    group = "build"
+    description = "Generates desktop build metadata constants including the git commit SHA."
+    inputs.property("commitSha", desktopBuildCommitSha)
+    outputs.file(desktopBuildMetadataGeneratedSourceFile)
+
+    doLast {
+        val outputFile = desktopBuildMetadataGeneratedSourceFile.get().asFile
+        outputFile.parentFile.mkdirs()
+        outputFile.writeText(
+            """
+            package moe.rukamori.archivetune.desktop.platform
+
+            internal object DesktopBuildMetadata {
+                const val COMMIT_SHA = ${desktopBuildCommitSha.asKotlinStringLiteral()}
+            }
+            """.trimIndent() + "\n",
+            Charsets.UTF_8,
+        )
+    }
+}
+
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir(desktopBuildMetadataGeneratedSourceRoot)
+}
+
 tasks.named("compileKotlin") {
-    dependsOn(generateDesktopLastFmBuildCredentials)
+    dependsOn(generateDesktopLastFmBuildCredentials, generateDesktopBuildMetadata)
 }
 
 val desktopIconPng = rootProject.file("app/src/main/res/mipmap-xxxhdpi/ic_launcher.png")

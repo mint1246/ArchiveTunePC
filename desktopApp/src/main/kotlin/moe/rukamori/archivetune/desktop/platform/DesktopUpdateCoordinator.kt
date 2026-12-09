@@ -9,6 +9,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
+import java.util.Properties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -17,20 +18,44 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.playback.api.PlaybackController
+import moe.rukamori.archivetune.sdk.update.UpdateReleaseRecord
 import moe.rukamori.archivetune.sdk.update.compareNumericVersionParts
+import moe.rukamori.archivetune.sdk.update.gitHubReleasesApiUrl
+import moe.rukamori.archivetune.sdk.update.isValidSha256Hex
 import moe.rukamori.archivetune.sdk.update.parseDesktopUpdateManifest
+import moe.rukamori.archivetune.sdk.update.parseGitHubDesktopRelease
+import moe.rukamori.archivetune.sdk.update.releaseVersionName
+import moe.rukamori.archivetune.sdk.update.shouldStageDesktopGitHubRelease as sdkShouldStageDesktopGitHubRelease
 import moe.rukamori.archivetune.sdk.update.shouldStageDesktopUpdate as sdkShouldStageDesktopUpdate
 
 sealed interface DesktopUpdateState {
     data object Disabled : DesktopUpdateState
     data object Checking : DesktopUpdateState
     data object UpToDate : DesktopUpdateState
+    data class Available(val version: String, val releaseUrl: String, val prerelease: Boolean) : DesktopUpdateState
     data class Downloading(val version: String) : DesktopUpdateState
     data class Ready(val version: String, val msi: Path) : DesktopUpdateState
     data class Failed(val message: String) : DesktopUpdateState
 }
+
+private data class StagedDesktopUpdate(
+    val ready: DesktopUpdateState.Ready,
+    val gitHubTag: String? = null,
+    val gitHubMsiSha256: String? = null,
+)
+
+private data class GitHubPrereleaseInstallState(
+    val appliedTag: String? = null,
+    val appliedMsiSha256: String? = null,
+    val appliedExeSha256: String? = null,
+    val pendingTag: String? = null,
+    val pendingMsiSha256: String? = null,
+    val preInstallExeSha256: String? = null,
+)
 
 /**
  * Downloads an MSI completely in the background, then waits for a playback-safe moment before
@@ -46,28 +71,24 @@ class DesktopUpdateCoordinator(
         .connectTimeout(Duration.ofSeconds(15))
         .build()
     private val updateDirectory = runtime.paths.cache.resolve("updates")
+    private val gitHubStateFile = updateDirectory.resolve("github-prerelease-state.properties")
+    private val checkMutex = Mutex()
     private val _state = MutableStateFlow<DesktopUpdateState>(DesktopUpdateState.Disabled)
     val state = _state.asStateFlow()
     private val _restartRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val restartRequests = _restartRequests.asSharedFlow()
 
     @Volatile
-    private var staged: DesktopUpdateState.Ready? = null
+    private var staged: StagedDesktopUpdate? = null
     private val runningExecutableSha256: String? by lazy {
         currentExecutable()?.takeIf { Files.isRegularFile(it) }?.let(::sha256)
     }
 
     fun start() {
         val baseUrl = DesktopBuildInfo.UPDATE_BASE_URL.trim().trimEnd('/')
-        val installedExecutable = installedExecutable()
-        val currentExecutable = currentExecutable()
-        if (
-            !isWindows() ||
-            baseUrl.isBlank() ||
-            installedExecutable == null ||
-            currentExecutable == null ||
-            currentExecutable != installedExecutable
-        ) {
+        if (!canSelfInstall(baseUrl)) {
+            val currentExecutable = currentExecutable()
+            val installedExecutable = installedExecutable()
             if (currentExecutable != null && installedExecutable != null && currentExecutable != installedExecutable) {
                 runtime.logger.info("Automatic updates disabled for non-installed build: $currentExecutable")
             }
@@ -77,21 +98,54 @@ class DesktopUpdateCoordinator(
 
         runtime.applicationScope.launch(Dispatchers.IO) {
             while (true) {
-                runCatching { checkAndStage(baseUrl) }
-                    .onFailure { failure ->
-                        runtime.logger.warning("Update check failed: ${failure.message}")
-                        _state.value = DesktopUpdateState.Failed(failure.message ?: "Update check failed")
-                    }
-
+                runCheckLocked(baseUrl = baseUrl, allowSelfInstall = true)
                 delay(UPDATE_CHECK_INTERVAL_MS)
             }
         }
     }
 
+    fun checkNow() {
+        val baseUrl = DesktopBuildInfo.UPDATE_BASE_URL.trim().trimEnd('/')
+        val allowSelfInstall = canSelfInstall(baseUrl)
+        runtime.applicationScope.launch(Dispatchers.IO) {
+            runCheckLocked(baseUrl = baseUrl, allowSelfInstall = allowSelfInstall)
+        }
+    }
+
+    private suspend fun runCheckLocked(
+        baseUrl: String,
+        allowSelfInstall: Boolean,
+    ) {
+        checkMutex.withLock {
+            runCatching {
+                if (runtime.settings.snapshot().githubPrereleaseUpdatesEnabled) {
+                    checkGitHubPrerelease(allowSelfInstall)
+                } else {
+                    check(baseUrl.isNotBlank()) { "Update base URL is not configured" }
+                    checkAndStageR2(baseUrl, allowSelfInstall)
+                }
+            }.onFailure { failure ->
+                runtime.logger.warning("Update check failed: ${failure.message}")
+                _state.value = DesktopUpdateState.Failed(failure.message ?: "Update check failed")
+            }
+        }
+    }
+
     suspend fun launchInstallerHandoff(): Boolean = withContext(Dispatchers.IO) {
-        val ready = staged ?: return@withContext false
+        val stagedUpdate = staged ?: return@withContext false
+        val ready = stagedUpdate.ready
         val executable = installedExecutable() ?: return@withContext false
         Files.createDirectories(updateDirectory)
+        if (!stagedUpdate.gitHubTag.isNullOrBlank()) {
+            val currentState = loadAndReconcileGitHubState()
+            saveGitHubState(
+                currentState.copy(
+                    pendingTag = stagedUpdate.gitHubTag,
+                    pendingMsiSha256 = stagedUpdate.gitHubMsiSha256,
+                    preInstallExeSha256 = runningExecutableSha256,
+                ),
+            )
+        }
         val script = updateDirectory.resolve("apply-${sanitizeVersion(ready.version)}.ps1")
         Files.writeString(script, handoffScript(ready.msi, executable, ProcessHandle.current().pid()))
 
@@ -118,12 +172,74 @@ class DesktopUpdateCoordinator(
         }
     }
 
-    private suspend fun checkAndStage(baseUrl: String) {
+    private suspend fun checkGitHubPrerelease(allowSelfInstall: Boolean) {
+        _state.value = DesktopUpdateState.Checking
+        val apiUri = URI.create(gitHubReleasesApiUrl(DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY, perPage = 30))
+        val releasesJson = fetchJsonText(apiUri, gitHubHeaders = true)
+        val release =
+            parseGitHubDesktopRelease(releasesJson, includePrereleases = true)
+                ?: error("No Windows installer release found on ${DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY}")
+        val installState = loadAndReconcileGitHubState()
+        val shouldUpdate =
+            shouldStageDesktopGitHubRelease(
+                release = release,
+                currentVersion = DesktopBuildInfo.VERSION,
+                currentCommitSha = DesktopBuildInfo.COMMIT_SHA,
+                lastInstalledTag = installState.appliedTag,
+                lastInstalledMsiSha256 = installState.appliedMsiSha256,
+            )
+        if (!shouldUpdate) {
+            _state.value = DesktopUpdateState.UpToDate
+            return
+        }
+
+        val displayVersion = releaseVersionName(release)
+        if (!allowSelfInstall) {
+            _state.value =
+                DesktopUpdateState.Available(
+                    version = displayVersion,
+                    releaseUrl = release.htmlUrl,
+                    prerelease = release.prerelease,
+                )
+            return
+        }
+
+        val downloadUrl = release.downloadUrl?.takeIf(String::isNotBlank)
+            ?: error("GitHub release ${release.tagName} has no Windows MSI asset")
+        val expectedSha256 = release.sha256?.trim()?.lowercase()?.takeIf(::isValidSha256Hex)
+            ?: error("GitHub release ${release.tagName} is missing a valid MSI SHA-256 checksum")
+
+        Files.createDirectories(updateDirectory)
+        val destination = updateDirectory.resolve("ArchiveTune-${sanitizeVersion(release.tagName)}.msi")
+        if (!Files.isRegularFile(destination) || sha256(destination) != expectedSha256) {
+            _state.value = DesktopUpdateState.Downloading(displayVersion)
+            download(URI.create(downloadUrl), destination)
+            val actualSha256 = sha256(destination)
+            check(actualSha256 == expectedSha256) {
+                "Downloaded GitHub release failed SHA-256 verification"
+            }
+        }
+
+        val ready = DesktopUpdateState.Ready(displayVersion, destination)
+        staged =
+            StagedDesktopUpdate(
+                ready = ready,
+                gitHubTag = release.tagName,
+                gitHubMsiSha256 = expectedSha256,
+            )
+        _state.value = ready
+        waitForSafeRestart()
+    }
+
+    private suspend fun checkAndStageR2(
+        baseUrl: String,
+        allowSelfInstall: Boolean,
+    ) {
         _state.value = DesktopUpdateState.Checking
         val manifestUri = URI.create("$baseUrl/latest.json")
-        val manifest = parseDesktopUpdateManifest(fetchManifestJsonText(manifestUri))
+        val manifest = parseDesktopUpdateManifest(fetchJsonText(manifestUri, gitHubHeaders = false))
         val version = manifest.version
-        val expectedExecutableSha256 = manifest.exeSha256
+        val expectedExecutableSha256 = if (allowSelfInstall) manifest.exeSha256 else null
         val currentExecutableSha256 = expectedExecutableSha256?.let {
             runningExecutableSha256 ?: error("Could not hash the running ArchiveTune executable")
         }
@@ -139,6 +255,16 @@ class DesktopUpdateCoordinator(
         }
 
         val downloadUri = manifestUri.resolve(manifest.downloadPathOrUrl)
+        if (!allowSelfInstall) {
+            _state.value =
+                DesktopUpdateState.Available(
+                    version = version,
+                    releaseUrl = downloadUri.toString(),
+                    prerelease = false,
+                )
+            return
+        }
+
         val expectedSha256 = manifest.msiSha256
 
         Files.createDirectories(updateDirectory)
@@ -153,9 +279,69 @@ class DesktopUpdateCoordinator(
         }
 
         val ready = DesktopUpdateState.Ready(version, destination)
-        staged = ready
+        staged = StagedDesktopUpdate(ready = ready)
         _state.value = ready
         waitForSafeRestart()
+    }
+
+    private fun canSelfInstall(baseUrl: String): Boolean {
+        val installedExecutable = installedExecutable()
+        val currentExecutable = currentExecutable()
+        return isWindows() &&
+            baseUrl.isNotBlank() &&
+            installedExecutable != null &&
+            currentExecutable != null &&
+            currentExecutable == installedExecutable
+    }
+
+    private fun loadAndReconcileGitHubState(): GitHubPrereleaseInstallState {
+        if (!Files.isRegularFile(gitHubStateFile)) return GitHubPrereleaseInstallState()
+        val loaded = runCatching {
+            val props = Properties().apply { Files.newInputStream(gitHubStateFile).use(::load) }
+            GitHubPrereleaseInstallState(
+                appliedTag = props.getProperty("appliedTag")?.takeIf(String::isNotBlank),
+                appliedMsiSha256 = props.getProperty("appliedMsiSha256")?.takeIf(String::isNotBlank),
+                appliedExeSha256 = props.getProperty("appliedExeSha256")?.takeIf(String::isNotBlank),
+                pendingTag = props.getProperty("pendingTag")?.takeIf(String::isNotBlank),
+                pendingMsiSha256 = props.getProperty("pendingMsiSha256")?.takeIf(String::isNotBlank),
+                preInstallExeSha256 = props.getProperty("preInstallExeSha256")?.takeIf(String::isNotBlank),
+            )
+        }.getOrDefault(GitHubPrereleaseInstallState())
+
+        val currentExe = runningExecutableSha256
+        if (
+            !loaded.pendingTag.isNullOrBlank() &&
+            !currentExe.isNullOrBlank() &&
+            !loaded.preInstallExeSha256.isNullOrBlank() &&
+            currentExe != loaded.preInstallExeSha256
+        ) {
+            val promoted =
+                GitHubPrereleaseInstallState(
+                    appliedTag = loaded.pendingTag,
+                    appliedMsiSha256 = loaded.pendingMsiSha256,
+                    appliedExeSha256 = currentExe,
+                )
+            saveGitHubState(promoted)
+            return promoted
+        }
+        return loaded
+    }
+
+    private fun saveGitHubState(state: GitHubPrereleaseInstallState) {
+        runCatching {
+            Files.createDirectories(updateDirectory)
+            val props = Properties().apply {
+                state.appliedTag?.let { setProperty("appliedTag", it) }
+                state.appliedMsiSha256?.let { setProperty("appliedMsiSha256", it) }
+                state.appliedExeSha256?.let { setProperty("appliedExeSha256", it) }
+                state.pendingTag?.let { setProperty("pendingTag", it) }
+                state.pendingMsiSha256?.let { setProperty("pendingMsiSha256", it) }
+                state.preInstallExeSha256?.let { setProperty("preInstallExeSha256", it) }
+            }
+            Files.newOutputStream(gitHubStateFile).use { output ->
+                props.store(output, "ArchiveTune GitHub prerelease updater state")
+            }
+        }
     }
 
     private suspend fun waitForSafeRestart() {
@@ -176,13 +362,19 @@ class DesktopUpdateCoordinator(
         _restartRequests.emit(Unit)
     }
 
-    private fun fetchManifestJsonText(uri: URI): String {
-        val request = HttpRequest.newBuilder(uri)
+    private fun fetchJsonText(
+        uri: URI,
+        gitHubHeaders: Boolean,
+    ): String {
+        val builder = HttpRequest.newBuilder(uri)
             .timeout(Duration.ofSeconds(20))
-            .header("Accept", "application/json")
+            .header("Accept", if (gitHubHeaders) "application/vnd.github+json" else "application/json")
+            .header("User-Agent", "ArchiveTune")
             .GET()
-            .build()
-        val response = http.send(request, HttpResponse.BodyHandlers.ofString())
+        if (gitHubHeaders) {
+            builder.header("X-GitHub-Api-Version", "2022-11-28")
+        }
+        val response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString())
         check(response.statusCode() in 200..299) { "Update manifest HTTP ${response.statusCode()}" }
         return response.body()
     }
@@ -192,6 +384,7 @@ class DesktopUpdateCoordinator(
         Files.deleteIfExists(temporary)
         val request = HttpRequest.newBuilder(uri)
             .timeout(Duration.ofMinutes(10))
+            .header("User-Agent", "ArchiveTune")
             .GET()
             .build()
         val response = http.send(request, HttpResponse.BodyHandlers.ofFile(temporary))
@@ -264,4 +457,19 @@ internal fun shouldStageDesktopUpdate(
         currentVersion = currentVersion,
         expectedExecutableSha256 = expectedExecutableSha256,
         currentExecutableSha256 = currentExecutableSha256,
+    )
+
+internal fun shouldStageDesktopGitHubRelease(
+    release: UpdateReleaseRecord,
+    currentVersion: String,
+    currentCommitSha: String? = null,
+    lastInstalledTag: String? = null,
+    lastInstalledMsiSha256: String? = null,
+): Boolean =
+    sdkShouldStageDesktopGitHubRelease(
+        release = release,
+        currentVersion = currentVersion,
+        currentCommitSha = currentCommitSha,
+        lastInstalledTag = lastInstalledTag,
+        lastInstalledMsiSha256 = lastInstalledMsiSha256,
     )

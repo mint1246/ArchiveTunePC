@@ -24,6 +24,7 @@ import moe.rukamori.archivetune.BuildConfig
 import moe.rukamori.archivetune.MainActivity
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AutomaticUpdateCheckKey
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.constants.EnableUpdateNotificationKey
 import moe.rukamori.archivetune.constants.LastNotifiedVersionKey
 import moe.rukamori.archivetune.constants.LastUpdateCheckKey
@@ -86,6 +87,7 @@ object UpdateNotificationManager {
 
                 val updateChannel =
                     UpdateChannel.fromStoredName(preferences[UpdateChannelKey], defaultUpdateChannel)
+                val githubPrereleaseUpdatesEnabled = preferences[EnableGitHubPrereleaseUpdatesKey] ?: false
 
                 val lastCheck = preferences[LastUpdateCheckKey] ?: 0L
                 val now = System.currentTimeMillis()
@@ -95,9 +97,13 @@ object UpdateNotificationManager {
                 dataStore.edit { it[LastUpdateCheckKey] = now }
 
                 val latestVersion =
-                    when (updateChannel) {
-                        UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
-                        UpdateChannel.STABLE -> Updater.getLatestVersionName()
+                    if (githubPrereleaseUpdatesEnabled) {
+                        Updater.getLatestGitHubPrereleaseVersionName()
+                    } else {
+                        when (updateChannel) {
+                            UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
+                            UpdateChannel.STABLE -> Updater.getLatestVersionName()
+                        }
                     }.getOrElse { throw it }
 
                 if (Updater.isUpdateAvailable(latestVersion, BuildConfig.VERSION_NAME)) {

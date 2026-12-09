@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.shared.resources.*
 import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.painterResource
@@ -173,6 +174,7 @@ internal fun AndroidFullSettingsContent(
                 "Integrations" -> IntegrationsSettingsPage(controller = controller, onOpenFriends = onOpenFriends)
                 "Storage" -> StorageSettingsPage(controller = controller, library = library, settings = settings)
                 "Backup & Restore" -> BackupRestoreSettingsPage(controller = controller)
+                "Developer Options" -> DeveloperOptionsSettingsPage(controller = controller, settings = settings)
                 "About" -> AboutSettingsPage(controller = controller)
             }
         }
@@ -276,6 +278,14 @@ private fun SettingsRootList(
             ),
         ),
         listOf(
+            SettingsSegmentEntry(
+                key = "developer_options",
+                icon = Res.drawable.experiment,
+                title = "Developer Options",
+                subtitle = "Experimental features and nightly updates",
+                accent = colors.tertiary,
+                onClick = { onNavigate("Developer Options") },
+            ),
             SettingsSegmentEntry(
                 key = "about",
                 icon = Res.drawable.info,
@@ -1268,6 +1278,103 @@ private fun AboutSettingsPage(controller: MusicController) {
                 subtitle = "Third-party notices and license terms",
                 icon = Res.drawable.info,
                 onClick = { showLicenses = true },
+            )
+        }
+        item { Spacer(Modifier.height(120.dp)) }
+    }
+}
+
+@Composable
+private fun DeveloperOptionsSettingsPage(
+    controller: MusicController,
+    settings: MusicSettings,
+) {
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<SharedUpdateCheckResult?>(null) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+
+    fun triggerCheck(includePrereleases: Boolean) {
+        if (checking) return
+        checking = true
+        checkError = null
+        scope.launch {
+            SharedGitHubReleaseChecker
+                .checkLatestRelease(includePrereleases = includePrereleases)
+                .onSuccess { result ->
+                    checkResult = result
+                    checkError = null
+                }.onFailure { failure ->
+                    checkError = failure.message ?: "Could not check GitHub Releases."
+                }
+            checking = false
+        }
+    }
+
+    LaunchedEffect(settings.githubPrereleaseUpdatesEnabled) {
+        if (settings.githubPrereleaseUpdatesEnabled) {
+            triggerCheck(includePrereleases = true)
+        }
+    }
+
+    val currentBuildSummary = buildString {
+        append("Version ")
+        append(SharedBuildInfo.VERSION)
+        if (SharedBuildInfo.COMMIT_SHA.isNotBlank()) {
+            append(" (")
+            append(SharedBuildInfo.COMMIT_SHA)
+            append(')')
+        }
+    }
+
+    LazyColumn(contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp), modifier = Modifier.fillMaxSize()) {
+        item { AndroidPreferenceGroupHeader("Nightly / Prerelease Updates") }
+        item {
+            AndroidSwitchPreference(
+                title = "Nightly / prerelease updates",
+                subtitle = "Receive auto-released GitHub prerelease builds from ${SharedBuildInfo.GITHUB_RELEASES_REPOSITORY}, including builds without a version bump",
+                checked = settings.githubPrereleaseUpdatesEnabled,
+                icon = Res.drawable.update,
+                onCheckedChange = { enabled ->
+                    controller.updateSettings { it.copy(githubPrereleaseUpdatesEnabled = enabled) }
+                    if (enabled) {
+                        triggerCheck(includePrereleases = true)
+                    }
+                },
+            )
+        }
+        item {
+            val statusSubtitle =
+                when {
+                    checking -> "Checking ${SharedBuildInfo.GITHUB_RELEASES_REPOSITORY}…"
+                    checkError != null -> checkError.orEmpty()
+                    checkResult != null -> {
+                        val result = checkResult!!
+                        if (result.updateAvailable) {
+                            "Update available: ${result.release.tagName}"
+                        } else {
+                            "Up to date (${result.release.tagName})"
+                        }
+                    }
+                    else -> currentBuildSummary
+                }
+            AndroidActionPreference(
+                title = "Check for updates",
+                subtitle = statusSubtitle,
+                icon = Res.drawable.new_release,
+                enabled = !checking,
+                onClick = { triggerCheck(includePrereleases = settings.githubPrereleaseUpdatesEnabled) },
+            )
+        }
+        item {
+            val targetUrl =
+                checkResult?.release?.let { it.downloadUrl ?: it.htmlUrl }
+                    ?: SharedGitHubReleaseChecker.releasesPageUrl()
+            AndroidActionPreference(
+                title = if (checkResult?.updateAvailable == true) "Open latest release on GitHub" else "View GitHub Releases",
+                subtitle = "github.com/${SharedBuildInfo.GITHUB_RELEASES_REPOSITORY}",
+                icon = Res.drawable.github,
+                onClick = { controller.openUrl(targetUrl) },
             )
         }
         item { Spacer(Modifier.height(120.dp)) }

@@ -25,12 +25,14 @@ import androidx.navigation.NavController
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.LocalPlayerAwareWindowInsets
 import moe.rukamori.archivetune.R
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.constants.UpdateChannel
 import moe.rukamori.archivetune.ui.component.IconButton
 import moe.rukamori.archivetune.ui.component.MarkdownText
 import moe.rukamori.archivetune.ui.utils.backToMain
 import moe.rukamori.archivetune.utils.ReleaseInfo
 import moe.rukamori.archivetune.utils.Updater
+import moe.rukamori.archivetune.utils.rememberPreference
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -41,15 +43,20 @@ fun ChangelogScreen(
     channel: UpdateChannel = UpdateChannel.STABLE,
 ) {
     val coroutineScope = rememberCoroutineScope()
+    val githubPrereleaseUpdatesEnabled by rememberPreference(EnableGitHubPrereleaseUpdatesKey, defaultValue = false)
     var releases by remember { mutableStateOf<List<ReleaseInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
 
     suspend fun loadReleases(forceRefresh: Boolean) {
         val result =
-            when (channel) {
-                UpdateChannel.ARTIFACT -> Updater.getAllArtifactReleases(forceRefresh = forceRefresh)
-                else -> Updater.getAllReleases(forceRefresh = forceRefresh)
+            if (githubPrereleaseUpdatesEnabled) {
+                Updater.getGitHubPrereleaseReleases(forceRefresh = forceRefresh)
+            } else {
+                when (channel) {
+                    UpdateChannel.ARTIFACT -> Updater.getAllArtifactReleases(forceRefresh = forceRefresh)
+                    else -> Updater.getAllReleases(forceRefresh = forceRefresh)
+                }
             }
         result
             .onSuccess { r ->
@@ -63,11 +70,15 @@ fun ChangelogScreen(
         isLoading = false
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(githubPrereleaseUpdatesEnabled, channel) {
         val cachedReleases =
-            when (channel) {
-                UpdateChannel.ARTIFACT -> Updater.getCachedArtifactReleases()
-                else -> Updater.getCachedReleases()
+            if (githubPrereleaseUpdatesEnabled) {
+                Updater.getCachedGitHubPrereleaseReleases()
+            } else {
+                when (channel) {
+                    UpdateChannel.ARTIFACT -> Updater.getCachedArtifactReleases()
+                    else -> Updater.getCachedReleases()
+                }
             }
         if (cachedReleases.isNotEmpty()) {
             releases = cachedReleases

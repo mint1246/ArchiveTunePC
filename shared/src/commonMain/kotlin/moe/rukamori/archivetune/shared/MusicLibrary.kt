@@ -973,6 +973,7 @@ private object MusicLibraryJson {
             countPartyListening = obj.bool("countPartyListening") ?: d.countPartyListening,
             maxImageCacheSizeMb = obj.int("maxImageCacheSizeMb") ?: d.maxImageCacheSizeMb,
             maxSongCacheSizeMb = obj.int("maxSongCacheSizeMb") ?: d.maxSongCacheSizeMb,
+            githubPrereleaseUpdatesEnabled = obj.bool("githubPrereleaseUpdatesEnabled") ?: d.githubPrereleaseUpdatesEnabled,
         )
     }
 
@@ -1034,6 +1035,7 @@ private object MusicLibraryJson {
         put("countPartyListening", s.countPartyListening)
         put("maxImageCacheSizeMb", s.maxImageCacheSizeMb)
         put("maxSongCacheSizeMb", s.maxSongCacheSizeMb)
+        put("githubPrereleaseUpdatesEnabled", s.githubPrereleaseUpdatesEnabled)
     }
 
     private fun readBrowseList(el: JsonElement?): List<MusicCatalogItem.Browse> =

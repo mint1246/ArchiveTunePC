@@ -144,4 +144,6 @@ data class MusicSettings(
     // Storage
     val maxImageCacheSizeMb: Int = 512,
     val maxSongCacheSizeMb: Int = 1024,
+    // Developer Options
+    val githubPrereleaseUpdatesEnabled: Boolean = false,
 )

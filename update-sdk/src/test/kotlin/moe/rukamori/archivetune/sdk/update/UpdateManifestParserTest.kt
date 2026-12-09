@@ -231,4 +231,82 @@ class UpdateManifestParserTest {
         assertFalse(shouldRefreshManifestCache(forceRefresh = false, hasCachedJson = true, nowMs = interval, lastCheckedAtMs = 1L, intervalMs = interval))
         assertTrue(shouldRefreshManifestCache(forceRefresh = false, hasCachedJson = true, nowMs = interval + 1L, lastCheckedAtMs = 1L, intervalMs = interval))
     }
+
+    @Test
+    fun `parses github prerelease android and desktop releases with checksums and versionCode`() {
+        val apkSha = "12345678".repeat(8)
+        val msiSha = "abcdef01".repeat(8)
+        val json = """
+            [
+              {
+                "tag_name": "v16.1.0-beta.45.063b4f6",
+                "name": "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+                "draft": true,
+                "prerelease": true,
+                "published_at": "2026-12-09T10:00:00Z",
+                "html_url": "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.45.063b4f6",
+                "assets": []
+              },
+              {
+                "tag_name": "v16.1.0-beta.44.063b4f6",
+                "name": "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+                "draft": false,
+                "prerelease": true,
+                "target_commitish": "063b4f61d4f9d69c4684fbe9407feecb6fb5422c",
+                "published_at": "2026-12-08T12:00:00Z",
+                "html_url": "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.44.063b4f6",
+                "body": "### Build Summary\n- **Android**: `16.1.0` (`versionCode = 155`)\n### SHA-256 Checksums\n- `ArchiveTune-16.1.0-gms-mobile-arm64.apk`: `$apkSha`\n- `ArchiveTune-16.1.0.msi`: `$msiSha`\n<!-- archivetune:versionCode=155 -->",
+                "assets": [
+                  {
+                    "name": "ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "browser_download_url": "https://github.com/mint1246/ArchiveTunePC/releases/download/v16.1.0-beta.44.063b4f6/ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "size": 52000000
+                  },
+                  {
+                    "name": "ArchiveTune-16.1.0.msi",
+                    "browser_download_url": "https://github.com/mint1246/ArchiveTunePC/releases/download/v16.1.0-beta.44.063b4f6/ArchiveTune-16.1.0.msi",
+                    "size": 95000000
+                  }
+                ]
+              },
+              {
+                "tag_name": "v16.1.0",
+                "name": "ArchiveTune 16.1.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-01T12:00:00Z",
+                "html_url": "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0",
+                "body": "<!-- archivetune:versionCode=155 -->",
+                "assets": [
+                  {
+                    "name": "ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "browser_download_url": "https://github.com/mint1246/ArchiveTunePC/releases/download/v16.1.0/ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "digest": "sha256:$validSha",
+                    "size": 51000000
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val androidReleases = parseGitHubAndroidReleases(json, "gms-mobile-arm64", includePrereleases = true)
+        assertEquals(2, androidReleases.size)
+        val latestAndroid = androidReleases.first()
+        assertEquals("v16.1.0-beta.44.063b4f6", latestAndroid.tagName)
+        assertEquals(155L, latestAndroid.versionCode)
+        assertEquals(apkSha, latestAndroid.sha256)
+        assertEquals("063b4f61d4f9d69c4684fbe9407feecb6fb5422c", latestAndroid.commitSha)
+        assertTrue(latestAndroid.prerelease)
+
+        val stableOnly = parseGitHubAndroidReleases(json, "gms-mobile-arm64", includePrereleases = false)
+        assertEquals(1, stableOnly.size)
+        assertEquals("v16.1.0", stableOnly.first().tagName)
+        assertEquals(validSha, stableOnly.first().sha256)
+
+        val desktop = assertNotNull(parseGitHubDesktopRelease(json, includePrereleases = true))
+        assertEquals("v16.1.0-beta.44.063b4f6", desktop.tagName)
+        assertEquals(msiSha, desktop.sha256)
+        assertTrue(desktop.downloadUrl!!.endsWith(".msi"))
+        assertEquals("063b4f61d4f9d69c4684fbe9407feecb6fb5422c", desktop.commitSha)
+    }
 }

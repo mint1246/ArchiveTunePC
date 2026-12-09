@@ -26,6 +26,13 @@ internal val channelTitle: String
 internal val currentBuildHash: String?
     get() = BuildConfig.NIGHTLY_BUILD_HASH.takeIf { it.isNotBlank() }
 
+internal val currentBuildCommitSha: String?
+    get() =
+        BuildConfig.BUILD_COMMIT_SHA
+            .ifBlank { BuildConfig.NIGHTLY_BUILD_HASH }
+            .trim()
+            .takeIf { it.isNotBlank() }
+
 internal fun formatVersionName(
     versionName: String = BuildConfig.VERSION_NAME,
     buildHash: String? = currentBuildHash,

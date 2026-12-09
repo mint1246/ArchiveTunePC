@@ -157,6 +157,76 @@ fun shouldStageDesktopUpdate(
     return compareNumericVersionParts(manifestVersion, currentVersion) > 0
 }
 
+private val CommitShaHexRegex = Regex("^[0-9a-f]{7,40}$")
+
+fun normalizeCommitShaOrNull(value: String?): String? =
+    value?.trim()?.lowercase()?.takeIf { it.matches(CommitShaHexRegex) }
+
+fun isSameCommitSha(
+    left: String?,
+    right: String?,
+): Boolean {
+    val a = normalizeCommitShaOrNull(left) ?: return false
+    val b = normalizeCommitShaOrNull(right) ?: return false
+    return a.startsWith(b) || b.startsWith(a)
+}
+
+fun extractBaseNumericVersion(version: String): String =
+    version.trim().removePrefix("v").removePrefix("V")
+        .substringBefore('-')
+        .substringBefore('+')
+        .trim()
+
+fun isGitHubPrereleaseUpdateAvailable(
+    release: UpdateReleaseRecord,
+    currentVersionName: String,
+    currentVersionCode: Long? = null,
+    currentCommitSha: String? = null,
+    lastInstalledTag: String? = null,
+): Boolean {
+    val installedTag = lastInstalledTag?.trim()?.takeIf(String::isNotBlank)
+    if (installedTag != null && release.tagName.trim().equals(installedTag, ignoreCase = true)) {
+        return false
+    }
+    if (isSameCommitSha(currentCommitSha, release.commitSha)) {
+        return false
+    }
+    if (currentVersionCode != null && release.versionCode != null) {
+        if (release.versionCode > currentVersionCode) return true
+        if (release.versionCode < currentVersionCode) return false
+        return release.prerelease
+    }
+    val baseCmp =
+        compareNumericVersionParts(
+            extractBaseNumericVersion(releaseVersionName(release)),
+            extractBaseNumericVersion(currentVersionName),
+        )
+    if (baseCmp > 0) return true
+    if (baseCmp < 0) return false
+    return release.prerelease
+}
+
+fun shouldStageDesktopGitHubRelease(
+    release: UpdateReleaseRecord,
+    currentVersion: String,
+    currentCommitSha: String? = null,
+    lastInstalledTag: String? = null,
+    lastInstalledMsiSha256: String? = null,
+): Boolean {
+    val releaseSha = release.sha256?.trim()?.lowercase()?.takeIf(String::isNotBlank)
+    val installedSha = lastInstalledMsiSha256?.trim()?.lowercase()?.takeIf(String::isNotBlank)
+    if (releaseSha != null && installedSha != null && releaseSha == installedSha) {
+        return false
+    }
+    return isGitHubPrereleaseUpdateAvailable(
+        release = release,
+        currentVersionName = currentVersion,
+        currentVersionCode = null,
+        currentCommitSha = currentCommitSha,
+        lastInstalledTag = lastInstalledTag,
+    )
+}
+
 private fun normalizedVersionParts(version: String): List<Int> =
     version.trim().removePrefix("v").split('.', '-', '+')
         .map { token -> token.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }

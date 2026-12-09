@@ -362,7 +362,7 @@ internal class DesktopBrowseController(
 }
 
 @Composable
-internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, onOpenWrapped: () -> Unit = {}, modifier: Modifier = Modifier) {
+internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMusicServices, downloadServices: DesktopDownloadServices, paths: AppPaths, logger: Logger, browse: DesktopBrowseController, playTogether: PlayTogetherManager, social: DesktopSocialManager, onOpenChat: (moe.rukamori.archivetune.desktop.social.SocialUser) -> Unit = {}, onOpenDevices: () -> Unit = {}, onBeatVisualPreferencesChanged: (Boolean, Float) -> Unit = { _, _ -> }, onOpenWrapped: () -> Unit = {}, updateStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopUpdateState>? = null, onCheckForUpdates: () -> Unit = {}, modifier: Modifier = Modifier) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val playlistMutations = remember(services, browse, scope) {
         services.playlistMutations(object : DesktopPlaylistBrowseEffects {
@@ -782,6 +782,8 @@ internal fun DesktopMusicContent(state: DesktopContentState, services: DesktopMu
                 onBeatVisualPreferencesChanged = onBeatVisualPreferencesChanged,
                 keybindPressedKeys = services.keybindPressedKeys,
                 keybindStatus = services.keybindStatus,
+                updateStateFlow = updateStateFlow,
+                onCheckForUpdates = onCheckForUpdates,
                 modifier = modifier,
             )
         }

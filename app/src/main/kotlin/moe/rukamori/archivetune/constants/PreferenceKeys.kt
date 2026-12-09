@@ -907,6 +907,7 @@ val RemindAfterKey = intPreferencesKey("remind_after")
 val AutomaticUpdateCheckKey = booleanPreferencesKey("automaticUpdateCheck")
 val EnableUpdateNotificationKey = booleanPreferencesKey("enableUpdateNotification")
 val UpdateChannelKey = stringPreferencesKey("updateChannel")
+val EnableGitHubPrereleaseUpdatesKey = booleanPreferencesKey("dev_enable_github_prerelease_updates")
 val LastUpdateCheckKey = longPreferencesKey("lastUpdateCheck")
 val LastNotifiedVersionKey = stringPreferencesKey("lastNotifiedVersion")
 

@@ -78,6 +78,7 @@ import moe.rukamori.archivetune.LeakCanaryToggle
 import moe.rukamori.archivetune.LocalPlayerAwareWindowInsets
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.modelruntime.AndroidOnnxRuntime
 import moe.rukamori.archivetune.ui.component.IconButton
 import moe.rukamori.archivetune.ui.component.PreferenceEntry
@@ -106,6 +107,12 @@ fun DebugSettings(navController: NavController) {
     val (showCodecOnPlayer, onShowCodecOnPlayerChange) =
         rememberPreference(
             key = booleanPreferencesKey("show_codec_on_player"),
+            defaultValue = false,
+        )
+
+    val (enableGitHubPrereleaseUpdates, onEnableGitHubPrereleaseUpdatesChange) =
+        rememberPreference(
+            key = EnableGitHubPrereleaseUpdatesKey,
             defaultValue = false,
         )
 
@@ -184,6 +191,16 @@ fun DebugSettings(navController: NavController) {
                         icon = { Icon(painterResource(R.drawable.graphic_eq), null) },
                         checked = showCodecOnPlayer,
                         onCheckedChange = onShowCodecOnPlayerChange,
+                    )
+                }
+
+                item {
+                    SwitchPreference(
+                        title = { Text(stringResource(R.string.dev_github_prerelease_updates_title)) },
+                        description = stringResource(R.string.dev_github_prerelease_updates_description),
+                        icon = { Icon(painterResource(R.drawable.update), null) },
+                        checked = enableGitHubPrereleaseUpdates,
+                        onCheckedChange = onEnableGitHubPrereleaseUpdatesChange,
                     )
                 }
 

@@ -77,4 +77,52 @@ class UpdaterTest {
         val latest = Updater.findLatestRelease(listOf(pre, oldStable, newStable))
         assertEquals(newStable, latest)
     }
+
+    @Test
+    fun parseGitHubAndroidReleasesHandlesPrereleasesWithoutVersionCodeBump() {
+        val json = """
+            [
+              {
+                "tag_name": "v16.1.0-beta.44.063b4f6",
+                "name": "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+                "draft": false,
+                "prerelease": true,
+                "target_commitish": "063b4f61d4f9d69c4684fbe9407feecb6fb5422c",
+                "published_at": "2026-12-08T12:00:00Z",
+                "html_url": "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.44.063b4f6",
+                "body": "- `ArchiveTune-16.1.0-gms-mobile-arm64.apk`: `$validSha`\n<!-- archivetune:versionCode=155 -->",
+                "assets": [
+                  {
+                    "name": "ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "browser_download_url": "https://github.com/mint1246/ArchiveTunePC/releases/download/v16.1.0-beta.44.063b4f6/ArchiveTune-16.1.0-gms-mobile-arm64.apk",
+                    "size": 52000000
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val releases = Updater.parseGitHubAndroidReleases(json, "gms-mobile-arm64")
+        assertEquals(1, releases.size)
+        val release = releases.first()
+        assertTrue(release.prerelease)
+        assertEquals(validSha, release.sha256)
+        assertEquals(155L, release.versionCode)
+        assertTrue(
+            Updater.isUpdateAvailable(
+                release = release,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "67fb803",
+            ),
+        )
+        assertFalse(
+            Updater.isUpdateAvailable(
+                release = release,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "063b4f6",
+            ),
+        )
+    }
 }

@@ -10,6 +10,17 @@ package moe.rukamori.archivetune.sdk.update
 import org.json.JSONArray
 import org.json.JSONObject
 
+const val GITHUB_RELEASES_REPOSITORY = "mint1246/ArchiveTunePC"
+
+fun gitHubReleasesApiUrl(
+    repository: String = GITHUB_RELEASES_REPOSITORY,
+    perPage: Int = 30,
+): String = "https://api.github.com/repos/$repository/releases?per_page=${perPage.coerceIn(1, 100)}"
+
+fun gitHubReleasesPageUrl(
+    repository: String = GITHUB_RELEASES_REPOSITORY,
+): String = "https://github.com/$repository/releases"
+
 enum class ReleaseChannelKey(
     val manifestKey: String,
 ) {
@@ -27,6 +38,29 @@ data class UpdateReleaseRecord(
     val downloadUrl: String? = null,
     val sha256: String? = null,
     val sizeBytes: Long? = null,
+    val prerelease: Boolean = false,
+    val commitSha: String? = null,
+)
+
+data class GitHubReleaseAsset(
+    val name: String,
+    val downloadUrl: String,
+    val sizeBytes: Long? = null,
+    val sha256: String? = null,
+)
+
+data class GitHubReleaseEntry(
+    val tagName: String,
+    val name: String,
+    val body: String?,
+    val publishedAt: String,
+    val htmlUrl: String,
+    val prerelease: Boolean,
+    val draft: Boolean,
+    val targetCommitish: String? = null,
+    val commitSha: String? = null,
+    val versionCode: Long? = null,
+    val assets: List<GitHubReleaseAsset> = emptyList(),
 )
 
 data class DesktopUpdateManifest(
@@ -46,6 +80,9 @@ data class GitCommitRecord(
 )
 
 private val Sha256Regex = Regex("^[0-9a-f]{64}$")
+private val VersionCodeMarkerRegex = Regex("""archivetune:versionCode=(\d+)""")
+private val VersionCodeFallbackRegex = Regex("""versionCode\s*=\s*(\d+)""")
+private val TitleCommitShaRegex = Regex("""\(([0-9a-fA-F]{7,40})\)""")
 
 fun universalArtifactFallbackKey(artifactKey: String): String? {
     if (artifactKey.endsWith("-universal")) return null
@@ -55,6 +92,224 @@ fun universalArtifactFallbackKey(artifactKey: String): String? {
 }
 
 fun isValidSha256Hex(value: String): Boolean = value.matches(Sha256Regex)
+
+fun extractVersionCodeFromReleaseBody(body: String?): Long? {
+    if (body.isNullOrBlank()) return null
+    val marker = VersionCodeMarkerRegex.find(body) ?: VersionCodeFallbackRegex.find(body)
+    return marker?.groupValues?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }
+}
+
+fun extractAssetSha256FromReleaseBody(
+    body: String?,
+    assetName: String,
+): String? {
+    if (body.isNullOrBlank() || assetName.isBlank()) return null
+    val escapedName = Regex.escape(assetName.trim())
+    val regex = Regex("""`?$escapedName`?\s*:\s*`?([0-9a-fA-F]{64})`?""")
+    val match = regex.find(body) ?: return null
+    return match.groupValues.getOrNull(1)?.lowercase()?.takeIf(::isValidSha256Hex)
+}
+
+fun extractGitHubReleaseCommitSha(
+    targetCommitish: String?,
+    tagName: String,
+    releaseName: String,
+): String? {
+    normalizeCommitShaOrNull(targetCommitish)?.let { return it }
+    val tagSuffix = tagName.trim().substringAfterLast('.', "")
+    normalizeCommitShaOrNull(tagSuffix)?.let { return it }
+    val titleMatch = TitleCommitShaRegex.find(releaseName)?.groupValues?.getOrNull(1)
+    return normalizeCommitShaOrNull(titleMatch)
+}
+
+private fun parseAssetDigestSha256(digest: String?): String? {
+    val raw = digest?.trim()?.takeIf(String::isNotBlank) ?: return null
+    val hex =
+        when {
+            raw.startsWith("sha256:", ignoreCase = true) -> raw.substringAfter(':')
+            else -> raw
+        }.trim().lowercase()
+    return hex.takeIf(::isValidSha256Hex)
+}
+
+fun parseGitHubReleasesJson(json: String): List<GitHubReleaseEntry> {
+    val array = JSONArray(json)
+    return buildList {
+        for (index in 0 until array.length()) {
+            val obj = array.optJSONObject(index) ?: continue
+            val draft = obj.optBoolean("draft", false)
+            if (draft) continue
+            val tagName = obj.optString("tag_name").trim()
+            if (tagName.isBlank()) continue
+            val name = obj.optString("name").trim().ifBlank { tagName }
+            val body = obj.optString("body").takeIf(String::isNotBlank)
+            val publishedAt = obj.optString("published_at").ifBlank { obj.optString("created_at") }
+            val htmlUrl = obj.optString("html_url").trim()
+            val prerelease = obj.optBoolean("prerelease", false)
+            val targetCommitish = obj.optString("target_commitish").trim().takeIf(String::isNotBlank)
+            val commitSha = extractGitHubReleaseCommitSha(targetCommitish, tagName, name)
+            val versionCode = extractVersionCodeFromReleaseBody(body)
+            val assetsArray = obj.optJSONArray("assets")
+            val assets =
+                buildList {
+                    if (assetsArray != null) {
+                        for (assetIndex in 0 until assetsArray.length()) {
+                            val assetObj = assetsArray.optJSONObject(assetIndex) ?: continue
+                            val assetName = assetObj.optString("name").trim()
+                            val downloadUrl = assetObj.optString("browser_download_url").trim()
+                            if (assetName.isBlank() || !downloadUrl.startsWith("https://")) continue
+                            val sizeBytes = assetObj.optLong("size", -1L).takeIf { it > 0L }
+                            val sha256 =
+                                parseAssetDigestSha256(assetObj.optString("digest"))
+                                    ?: extractAssetSha256FromReleaseBody(body, assetName)
+                            add(
+                                GitHubReleaseAsset(
+                                    name = assetName,
+                                    downloadUrl = downloadUrl,
+                                    sizeBytes = sizeBytes,
+                                    sha256 = sha256,
+                                ),
+                            )
+                        }
+                    }
+                }
+            add(
+                GitHubReleaseEntry(
+                    tagName = tagName,
+                    name = name,
+                    body = body,
+                    publishedAt = publishedAt,
+                    htmlUrl = htmlUrl,
+                    prerelease = prerelease,
+                    draft = false,
+                    targetCommitish = targetCommitish,
+                    commitSha = commitSha,
+                    versionCode = versionCode,
+                    assets = assets,
+                ),
+            )
+        }
+    }
+}
+
+private fun selectAndroidApkAsset(
+    assets: List<GitHubReleaseAsset>,
+    artifactKey: String,
+): GitHubReleaseAsset? {
+    val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+    if (apks.isEmpty()) return null
+    val signedApks = apks.filterNot { it.name.contains("-unsigned.apk", ignoreCase = true) }
+    val pool = signedApks.ifEmpty { apks }
+
+    val exactNeedle = "-${artifactKey.lowercase()}.apk"
+    pool.firstOrNull { it.name.lowercase().endsWith(exactNeedle) }?.let { return it }
+
+    val universalKey = universalArtifactFallbackKey(artifactKey)?.lowercase()
+    if (universalKey != null) {
+        pool.firstOrNull { it.name.lowercase().endsWith("-$universalKey.apk") }?.let { return it }
+    }
+
+    val parts = artifactKey.lowercase().split('-')
+    val distribution = parts.getOrNull(0)
+    val architecture = parts.lastOrNull()
+    if (!distribution.isNullOrBlank()) {
+        val sameDist = pool.filter { it.name.lowercase().contains("-$distribution-") }
+        if (sameDist.isNotEmpty()) {
+            if (!architecture.isNullOrBlank()) {
+                sameDist.firstOrNull { it.name.lowercase().contains("-$architecture") }?.let { return it }
+            }
+            sameDist.firstOrNull { it.name.lowercase().contains("-universal") }?.let { return it }
+            return sameDist.first()
+        }
+    }
+
+    return pool.firstOrNull()
+}
+
+fun parseGitHubAndroidReleases(
+    json: String,
+    artifactKey: String,
+    includePrereleases: Boolean = true,
+): List<UpdateReleaseRecord> =
+    parseGitHubReleasesJson(json)
+        .filter { includePrereleases || !it.prerelease }
+        .sortedByDescending { it.publishedAt }
+        .mapNotNull { entry ->
+            val asset = selectAndroidApkAsset(entry.assets, artifactKey) ?: return@mapNotNull null
+            UpdateReleaseRecord(
+                tagName = entry.tagName,
+                name = entry.name,
+                body = entry.body,
+                publishedAt = entry.publishedAt,
+                htmlUrl = entry.htmlUrl.ifBlank { asset.downloadUrl },
+                versionCode = entry.versionCode,
+                downloadUrl = asset.downloadUrl,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                prerelease = entry.prerelease,
+                commitSha = entry.commitSha,
+            )
+        }
+
+fun selectGitHubAndroidRelease(
+    releases: List<GitHubReleaseEntry>,
+    artifactKey: String,
+    includePrereleases: Boolean = true,
+): UpdateReleaseRecord? =
+    releases
+        .asSequence()
+        .filter { !it.draft && (includePrereleases || !it.prerelease) }
+        .sortedByDescending { it.publishedAt }
+        .mapNotNull { entry ->
+            val asset = selectAndroidApkAsset(entry.assets, artifactKey) ?: return@mapNotNull null
+            UpdateReleaseRecord(
+                tagName = entry.tagName,
+                name = entry.name,
+                body = entry.body,
+                publishedAt = entry.publishedAt,
+                htmlUrl = entry.htmlUrl.ifBlank { asset.downloadUrl },
+                versionCode = entry.versionCode,
+                downloadUrl = asset.downloadUrl,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                prerelease = entry.prerelease,
+                commitSha = entry.commitSha,
+            )
+        }
+        .firstOrNull()
+
+fun selectGitHubDesktopRelease(
+    releases: List<GitHubReleaseEntry>,
+    includePrereleases: Boolean = true,
+): UpdateReleaseRecord? =
+    releases
+        .asSequence()
+        .filter { !it.draft && (includePrereleases || !it.prerelease) }
+        .sortedByDescending { it.publishedAt }
+        .mapNotNull { entry ->
+            val asset =
+                entry.assets.firstOrNull { it.name.endsWith(".msi", ignoreCase = true) }
+                    ?: return@mapNotNull null
+            UpdateReleaseRecord(
+                tagName = entry.tagName,
+                name = entry.name,
+                body = entry.body,
+                publishedAt = entry.publishedAt,
+                htmlUrl = entry.htmlUrl.ifBlank { asset.downloadUrl },
+                versionCode = entry.versionCode,
+                downloadUrl = asset.downloadUrl,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                prerelease = entry.prerelease,
+                commitSha = entry.commitSha,
+            )
+        }
+        .firstOrNull()
+
+fun parseGitHubDesktopRelease(
+    json: String,
+    includePrereleases: Boolean = true,
+): UpdateReleaseRecord? = selectGitHubDesktopRelease(parseGitHubReleasesJson(json), includePrereleases)
 
 fun parseAndroidUpdateManifest(
     json: String,

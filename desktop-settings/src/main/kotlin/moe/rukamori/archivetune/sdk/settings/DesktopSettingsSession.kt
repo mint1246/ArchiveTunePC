@@ -161,6 +161,9 @@ class DesktopSettingsSession(
     fun setCrossfadeGaplessAlbumTransitions(enabled: Boolean): DesktopSettings =
         backend.update { it.copy(crossfadeGaplessAlbumTransitions = enabled) }
 
+    fun setGitHubPrereleaseUpdatesEnabled(enabled: Boolean): DesktopSettings =
+        backend.update { it.copy(githubPrereleaseUpdatesEnabled = enabled) }
+
     override fun close() {
         (backend as? AutoCloseable)?.close()
     }

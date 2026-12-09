@@ -775,6 +775,8 @@ fun FoundationDestinationContent(
     onLastFmDisconnect: () -> Unit = {},
     onLastFmScrobblingChanged: (Boolean) -> Unit = {},
     onLastFmNowPlayingChanged: (Boolean) -> Unit = {},
+    updateStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopUpdateState>? = null,
+    onCheckForUpdates: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     when (state.destination) {
@@ -814,6 +816,8 @@ fun FoundationDestinationContent(
             onLastFmDisconnect,
             onLastFmScrobblingChanged,
             onLastFmNowPlayingChanged,
+            updateStateFlow,
+            onCheckForUpdates,
             modifier,
         )
         else -> FoundationEmptyState(state.destination, state.searchQuery, modifier)
@@ -982,6 +986,8 @@ private fun FoundationSettings(
     onLastFmDisconnect: () -> Unit,
     onLastFmScrobblingChanged: (Boolean) -> Unit,
     onLastFmNowPlayingChanged: (Boolean) -> Unit,
+    updateStateFlow: kotlinx.coroutines.flow.StateFlow<moe.rukamori.archivetune.desktop.platform.DesktopUpdateState>?,
+    onCheckForUpdates: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (settingsStore == null) {
@@ -1030,6 +1036,8 @@ private fun FoundationSettings(
         onLastFmDisconnect = onLastFmDisconnect,
         onLastFmScrobblingChanged = onLastFmScrobblingChanged,
         onLastFmNowPlayingChanged = onLastFmNowPlayingChanged,
+        updateStateFlow = updateStateFlow,
+        onCheckForUpdates = onCheckForUpdates,
         account = account,
         accountContent = { if (account != null) DesktopAccountCard(account) else AnonymousAccountCard() },
         modifier = modifier,

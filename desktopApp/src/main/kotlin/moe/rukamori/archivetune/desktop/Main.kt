@@ -533,6 +533,8 @@ fun main() {
                                     showStems = false
                                     showWrapped = true
                                 },
+                                updateStateFlow = updateCoordinator.state,
+                                onCheckForUpdates = updateCoordinator::checkNow,
                                 modifier = modifier,
                             )
                         },

@@ -168,6 +168,7 @@ data class DesktopSettings(
     val lastFmScrobbleDelaySeconds: Int = 180,
     val lastFmEndpoint: String = "https://ws.audioscrobbler.com/2.0/",
     val countPartyListeningInStatistics: Boolean = true,
+    val githubPrereleaseUpdatesEnabled: Boolean = false,
     val keybinds: List<DesktopKeybind> = emptyList(),
 )
 
@@ -290,6 +291,9 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
                 countPartyListeningInStatistics = values.getProperty("statistics.countPartyListening")
                     ?.toBooleanStrictOrNull()
                     ?: true,
+                githubPrereleaseUpdatesEnabled = values.getProperty("developer.githubPrereleaseUpdates")
+                    ?.toBooleanStrictOrNull()
+                    ?: false,
                 keybinds = readKeybinds(values),
             ).sanitized()
         }.getOrDefault(DesktopSettings())
@@ -349,6 +353,7 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
             setProperty("integrations.lastfm.scrobbleDelaySeconds", settings.lastFmScrobbleDelaySeconds.toString())
             setProperty("integrations.lastfm.endpoint", settings.lastFmEndpoint)
             setProperty("statistics.countPartyListening", settings.countPartyListeningInStatistics.toString())
+            setProperty("developer.githubPrereleaseUpdates", settings.githubPrereleaseUpdatesEnabled.toString())
             settings.keybinds.forEachIndexed { index, binding ->
                 setProperty("keybind.$index.action", binding.action.name)
                 setProperty("keybind.$index.keys", binding.virtualKeys.joinToString(","))

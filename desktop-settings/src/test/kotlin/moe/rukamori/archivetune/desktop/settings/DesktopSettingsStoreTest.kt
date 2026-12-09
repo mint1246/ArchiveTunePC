@@ -27,6 +27,18 @@ class DesktopSettingsStoreTest {
     }
 
     @Test
+    fun githubPrereleaseUpdatesDefaultsOffAndPersistsAcrossRestart() {
+        val root = Files.createTempDirectory("archivetune-prerelease-")
+        val file = root.resolve("settings.properties")
+        assertFalse(DesktopSettingsStore(file).snapshot().githubPrereleaseUpdatesEnabled)
+
+        DesktopSettingsStore(file).save(DesktopSettings(githubPrereleaseUpdatesEnabled = true))
+        val copy = root.resolve("reopened.properties")
+        Files.copy(file, copy)
+        assertTrue(DesktopSettingsStore(copy).snapshot().githubPrereleaseUpdatesEnabled)
+    }
+
+    @Test
     fun persistsTypedSettingsAcrossRestart() {
         val root = Files.createTempDirectory("archivetune-settings-")
         val file = root.resolve("config/settings.properties")

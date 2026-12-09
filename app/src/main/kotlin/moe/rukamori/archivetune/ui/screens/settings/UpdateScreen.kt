@@ -106,9 +106,12 @@ import moe.rukamori.archivetune.BuildConfig
 import moe.rukamori.archivetune.LocalPlayerAwareWindowInsets
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.channelTitle
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.constants.UpdateChannel
 import moe.rukamori.archivetune.constants.UpdateChannelKey
+import moe.rukamori.archivetune.currentBuildCommitSha
 import moe.rukamori.archivetune.defaultUpdateChannel
+import moe.rukamori.archivetune.formatVersionName
 import moe.rukamori.archivetune.ui.component.BottomSheetPage
 import moe.rukamori.archivetune.ui.component.BottomSheetPageState
 import moe.rukamori.archivetune.ui.component.IconButton
@@ -119,6 +122,7 @@ import moe.rukamori.archivetune.utils.AppUpdateInstaller
 import moe.rukamori.archivetune.utils.GitCommit
 import moe.rukamori.archivetune.utils.Updater
 import moe.rukamori.archivetune.utils.rememberEnumPreference
+import moe.rukamori.archivetune.utils.rememberPreference
 import moe.rukamori.archivetune.viewmodels.UpdateSettingsAction
 import moe.rukamori.archivetune.viewmodels.UpdateSettingsScreenState
 import moe.rukamori.archivetune.viewmodels.UpdateSettingsViewModel
@@ -162,6 +166,11 @@ fun UpdateScreen(
         rememberEnumPreference(
             UpdateChannelKey,
             defaultValue = defaultUpdateChannel,
+        )
+    val githubPrereleaseUpdatesEnabled by
+        rememberPreference(
+            EnableGitHubPrereleaseUpdatesKey,
+            defaultValue = false,
         )
 
     var commits by remember { mutableStateOf<List<GitCommit>>(emptyList()) }
@@ -325,9 +334,13 @@ fun UpdateScreen(
             updateCheckJob =
                 coroutineScope.launch {
                     val releaseResult =
-                        when (updateChannel) {
-                            UpdateChannel.ARTIFACT -> Updater.getLatestCanaryReleaseInfo(forceRefresh = true)
-                            UpdateChannel.STABLE -> Updater.getLatestReleaseInfo(forceRefresh = true)
+                        if (githubPrereleaseUpdatesEnabled) {
+                            Updater.getLatestGitHubPrereleaseInfo(forceRefresh = true)
+                        } else {
+                            when (updateChannel) {
+                                UpdateChannel.ARTIFACT -> Updater.getLatestCanaryReleaseInfo(forceRefresh = true)
+                                UpdateChannel.STABLE -> Updater.getLatestReleaseInfo(forceRefresh = true)
+                            }
                         }
 
                     updateSheetLoading = false
@@ -337,7 +350,7 @@ fun UpdateScreen(
                             val version = Updater.getReleaseVersionName(release)
                             latestVersion = version
                             updateSheetNotes = release.body
-                            updateSheetDownloadUrl = release.downloadUrl
+                            updateSheetDownloadUrl = release.downloadUrl ?: release.htmlUrl
                             updateSheetSha256 = release.sha256
                             updateSheetIsSameVersion = !Updater.isUpdateAvailable(release)
                             updateSheetVersion = version
@@ -345,7 +358,7 @@ fun UpdateScreen(
                             if (updateSheetIsSameVersion) {
                                 showUpdateUpToDateDialog = true
                                 onUpToDate()
-                            } else if (updateChannel == UpdateChannel.ARTIFACT) {
+                            } else if (!githubPrereleaseUpdatesEnabled && updateChannel == UpdateChannel.ARTIFACT) {
                                 val downloadUrl = Updater.getLatestCanaryDownloadUrl()
                                 installUpdate(downloadUrl)
                             } else {
@@ -475,16 +488,20 @@ fun UpdateScreen(
         )
     }
 
-    LaunchedEffect(updateChannel) {
+    LaunchedEffect(updateChannel, githubPrereleaseUpdatesEnabled) {
         if (!BuildConfig.UPDATER_AVAILABLE) {
             isLoadingCommits = false
             return@LaunchedEffect
         }
 
         val versionResult =
-            when (updateChannel) {
-                UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
-                else -> Updater.getLatestVersionName()
+            if (githubPrereleaseUpdatesEnabled) {
+                Updater.getLatestGitHubPrereleaseVersionName()
+            } else {
+                when (updateChannel) {
+                    UpdateChannel.ARTIFACT -> Updater.getLatestCanaryVersionName()
+                    else -> Updater.getLatestVersionName()
+                }
             }
         versionResult.onSuccess {
             latestVersion = it
@@ -508,9 +525,10 @@ fun UpdateScreen(
         label = "rotation",
     )
     val topBarSubtitle =
-        when (updateChannel) {
-            UpdateChannel.ARTIFACT -> stringResource(R.string.updates_subtitle_artifact)
-            UpdateChannel.STABLE -> channelTitle
+        when {
+            githubPrereleaseUpdatesEnabled -> stringResource(R.string.updates_subtitle_github_prerelease)
+            updateChannel == UpdateChannel.ARTIFACT -> stringResource(R.string.updates_subtitle_artifact)
+            else -> channelTitle
         }
 
     Scaffold(
@@ -579,9 +597,15 @@ fun UpdateScreen(
         ) {
             item(key = "update_dashboard", contentType = "dashboard") {
                 UpdateDashboard(
-                    currentVersion = BuildConfig.VERSION_NAME,
+                    currentVersion =
+                        if (githubPrereleaseUpdatesEnabled) {
+                            formatVersionName(BuildConfig.VERSION_NAME, currentBuildCommitSha)
+                        } else {
+                            BuildConfig.VERSION_NAME
+                        },
                     latestVersion = latestVersion,
                     updateChannel = updateChannel,
+                    githubPrereleaseUpdatesEnabled = githubPrereleaseUpdatesEnabled,
                     isUpdateAvailable = isUpdateAvailable,
                     automaticUpdateChecksEnabled = automaticUpdateChecksEnabled,
                     enableUpdateNotification = enableUpdateNotification,
@@ -826,6 +850,7 @@ private fun UpdateDashboard(
     currentVersion: String,
     latestVersion: String?,
     updateChannel: UpdateChannel,
+    githubPrereleaseUpdatesEnabled: Boolean,
     isUpdateAvailable: Boolean,
     automaticUpdateChecksEnabled: Boolean,
     enableUpdateNotification: Boolean,
@@ -849,6 +874,7 @@ private fun UpdateDashboard(
                 currentVersion = currentVersion,
                 latestVersion = latestVersion,
                 updateChannel = updateChannel,
+                githubPrereleaseUpdatesEnabled = githubPrereleaseUpdatesEnabled,
                 isUpdateAvailable = isUpdateAvailable,
                 onCheckForUpdate = onCheckForUpdate,
                 onOpenChangelog = onOpenChangelog,
@@ -859,6 +885,7 @@ private fun UpdateDashboard(
                 enableUpdateNotification = enableUpdateNotification,
                 controlsEnabled = updateSettingsControlsEnabled,
                 updateChannel = updateChannel,
+                githubPrereleaseUpdatesEnabled = githubPrereleaseUpdatesEnabled,
                 onAutomaticUpdateChecksChange = onAutomaticUpdateChecksChange,
                 onUpdateNotificationChange = onUpdateNotificationChange,
                 onStableSelected = onStableSelected,
@@ -875,6 +902,7 @@ private fun UpdateDashboard(
                 currentVersion = currentVersion,
                 latestVersion = latestVersion,
                 updateChannel = updateChannel,
+                githubPrereleaseUpdatesEnabled = githubPrereleaseUpdatesEnabled,
                 isUpdateAvailable = isUpdateAvailable,
                 onCheckForUpdate = onCheckForUpdate,
                 onOpenChangelog = onOpenChangelog,
@@ -884,6 +912,7 @@ private fun UpdateDashboard(
                 enableUpdateNotification = enableUpdateNotification,
                 controlsEnabled = updateSettingsControlsEnabled,
                 updateChannel = updateChannel,
+                githubPrereleaseUpdatesEnabled = githubPrereleaseUpdatesEnabled,
                 onAutomaticUpdateChecksChange = onAutomaticUpdateChecksChange,
                 onUpdateNotificationChange = onUpdateNotificationChange,
                 onStableSelected = onStableSelected,
@@ -898,15 +927,17 @@ private fun UpdateStatusPanel(
     currentVersion: String,
     latestVersion: String?,
     updateChannel: UpdateChannel,
+    githubPrereleaseUpdatesEnabled: Boolean,
     isUpdateAvailable: Boolean,
     modifier: Modifier = Modifier,
     onCheckForUpdate: () -> Unit,
     onOpenChangelog: () -> Unit,
 ) {
     val channelLabel =
-        when (updateChannel) {
-            UpdateChannel.STABLE -> channelTitle
-            UpdateChannel.ARTIFACT -> stringResource(R.string.channel_artifact)
+        when {
+            githubPrereleaseUpdatesEnabled -> stringResource(R.string.updates_channel_github_prerelease)
+            updateChannel == UpdateChannel.ARTIFACT -> stringResource(R.string.channel_artifact)
+            else -> channelTitle
         }
     val supportingText =
         when {
@@ -927,13 +958,13 @@ private fun UpdateStatusPanel(
             MaterialTheme.colorScheme.onSecondaryContainer
         }
     val channelContainerColor =
-        if (updateChannel == UpdateChannel.ARTIFACT) {
+        if (githubPrereleaseUpdatesEnabled || updateChannel == UpdateChannel.ARTIFACT) {
             MaterialTheme.colorScheme.tertiaryContainer
         } else {
             MaterialTheme.colorScheme.secondaryContainer
         }
     val channelContentColor =
-        if (updateChannel == UpdateChannel.ARTIFACT) {
+        if (githubPrereleaseUpdatesEnabled || updateChannel == UpdateChannel.ARTIFACT) {
             MaterialTheme.colorScheme.onTertiaryContainer
         } else {
             MaterialTheme.colorScheme.onSecondaryContainer
@@ -1033,7 +1064,7 @@ private fun UpdateStatusPanel(
                     Text(text = stringResource(R.string.check_for_update))
                 }
 
-                if (updateChannel == UpdateChannel.STABLE) {
+                if (githubPrereleaseUpdatesEnabled || updateChannel == UpdateChannel.STABLE) {
                     TextButton(
                         onClick = onOpenChangelog,
                         modifier =
@@ -1062,6 +1093,7 @@ private fun UpdatePreferencesPanel(
     enableUpdateNotification: Boolean,
     controlsEnabled: Boolean,
     updateChannel: UpdateChannel,
+    githubPrereleaseUpdatesEnabled: Boolean,
     modifier: Modifier = Modifier,
     onAutomaticUpdateChecksChange: (Boolean) -> Unit,
     onUpdateNotificationChange: (Boolean) -> Unit,
@@ -1179,6 +1211,7 @@ private fun UpdatePreferencesPanel(
                     SegmentedButton(
                         selected = updateChannel == UpdateChannel.STABLE,
                         onClick = onStableSelected,
+                        enabled = !githubPrereleaseUpdatesEnabled,
                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                         icon = {},
                     ) {
@@ -1187,11 +1220,19 @@ private fun UpdatePreferencesPanel(
                     SegmentedButton(
                         selected = updateChannel == UpdateChannel.ARTIFACT,
                         onClick = onArtifactSelected,
+                        enabled = !githubPrereleaseUpdatesEnabled,
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                         icon = {},
                     ) {
                         Text(text = stringResource(R.string.channel_artifact))
                     }
+                }
+                if (githubPrereleaseUpdatesEnabled) {
+                    Text(
+                        text = stringResource(R.string.updates_github_prerelease_override_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
                 }
             }
         }

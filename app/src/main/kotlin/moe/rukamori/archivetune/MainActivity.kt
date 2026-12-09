@@ -234,6 +234,7 @@ import moe.rukamori.archivetune.constants.SYSTEM_DEFAULT
 import moe.rukamori.archivetune.constants.SearchSource
 import moe.rukamori.archivetune.constants.SearchSourceKey
 import moe.rukamori.archivetune.constants.StopMusicOnTaskClearKey
+import moe.rukamori.archivetune.constants.EnableGitHubPrereleaseUpdatesKey
 import moe.rukamori.archivetune.constants.UpdateChannel
 import moe.rukamori.archivetune.constants.UpdateChannelKey
 import moe.rukamori.archivetune.constants.UseSystemFontKey
@@ -696,6 +697,7 @@ class MainActivity : ComponentActivity() {
             }
 
             val updateChannel by rememberEnumPreference(UpdateChannelKey, defaultValue = defaultUpdateChannel)
+            val githubPrereleaseUpdatesEnabled by rememberPreference(EnableGitHubPrereleaseUpdatesKey, defaultValue = false)
             val updateSettingsFlow = remember(observeUpdateSettings) { observeUpdateSettings() }
             val updateSettings by
                 updateSettingsFlow.collectAsStateWithLifecycle(
@@ -750,17 +752,24 @@ class MainActivity : ComponentActivity() {
                 updateSettings?.automaticChecksEnabled,
                 updateSettings?.notificationsEnabled,
                 updateChannel,
+                githubPrereleaseUpdatesEnabled,
             ) {
                 val currentUpdateSettings = updateSettings ?: return@LaunchedEffect
                 if (
                     currentUpdateSettings.automaticChecksEnabled &&
                     BuildConfig.UPDATER_AVAILABLE &&
-                    updateChannel != UpdateChannel.ARTIFACT &&
+                    (githubPrereleaseUpdatesEnabled || updateChannel != UpdateChannel.ARTIFACT) &&
                     System.currentTimeMillis() - Updater.lastCheckTime > 1.days.inWholeMilliseconds
                 ) {
-                    Updater.getLatestVersionName().onSuccess { latestVersion ->
+                    val checkResult =
+                        if (githubPrereleaseUpdatesEnabled) {
+                            Updater.getLatestGitHubPrereleaseVersionName()
+                        } else {
+                            Updater.getLatestVersionName()
+                        }
+                    checkResult.onSuccess { latestVersion ->
                         if (Updater.isUpdateAvailable(latestVersion, BuildConfig.VERSION_NAME)) {
-                            latestUpdateChannel = UpdateChannel.STABLE
+                            latestUpdateChannel = updateChannel
                             latestVersionName = latestVersion
                         }
                     }
@@ -852,17 +861,21 @@ class MainActivity : ComponentActivity() {
             }
 
             // fetch release notes and show sheet when a new version is detected
-            LaunchedEffect(latestVersionName, latestUpdateChannel, updateChannel) {
+            LaunchedEffect(latestVersionName, latestUpdateChannel, updateChannel, githubPrereleaseUpdatesEnabled) {
                 if (
                     BuildConfig.UPDATER_AVAILABLE &&
                     latestUpdateChannel == updateChannel &&
-                    latestUpdateChannel != UpdateChannel.ARTIFACT &&
+                    (githubPrereleaseUpdatesEnabled || latestUpdateChannel != UpdateChannel.ARTIFACT) &&
                     Updater.isUpdateAvailable(latestVersionName, BuildConfig.VERSION_NAME)
                 ) {
                     val releaseNotesResult =
-                        when (latestUpdateChannel) {
-                            UpdateChannel.STABLE -> Updater.getLatestReleaseNotes()
-                            else -> return@LaunchedEffect
+                        if (githubPrereleaseUpdatesEnabled) {
+                            Updater.getLatestGitHubPrereleaseNotes()
+                        } else {
+                            when (latestUpdateChannel) {
+                                UpdateChannel.STABLE -> Updater.getLatestReleaseNotes()
+                                else -> return@LaunchedEffect
+                            }
                         }
                     releaseNotesResult
                         .onSuccess {
@@ -2157,7 +2170,7 @@ class MainActivity : ComponentActivity() {
                                                             if (
                                                                 BuildConfig.UPDATER_AVAILABLE &&
                                                                 latestUpdateChannel == updateChannel &&
-                                                                latestUpdateChannel != UpdateChannel.ARTIFACT &&
+                                                                (githubPrereleaseUpdatesEnabled || latestUpdateChannel != UpdateChannel.ARTIFACT) &&
                                                                 Updater.isUpdateAvailable(latestVersionName, BuildConfig.VERSION_NAME)
                                                             ) {
                                                                 Badge()

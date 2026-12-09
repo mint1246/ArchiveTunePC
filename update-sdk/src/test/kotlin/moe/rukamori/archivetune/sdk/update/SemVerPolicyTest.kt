@@ -104,4 +104,91 @@ class SemVerPolicyTest {
         }
         assertEquals("Current executable SHA-256 is invalid", invalidCurrent.message)
     }
+
+    @Test
+    fun `github prerelease availability handles same versionCode and commit sha matching`() {
+        val prerelease = UpdateReleaseRecord(
+            tagName = "v16.1.0-beta.44.063b4f6",
+            name = "ArchiveTune 16.1.0 Beta/Nightly (063b4f6)",
+            body = null,
+            publishedAt = "2026-12-08T12:00:00Z",
+            htmlUrl = "https://github.com/mint1246/ArchiveTunePC/releases/tag/v16.1.0-beta.44.063b4f6",
+            versionCode = 155L,
+            sha256 = "a".repeat(64),
+            prerelease = true,
+            commitSha = "063b4f61d4f9d69c4684fbe9407feecb6fb5422c",
+        )
+
+        // Same versionCode + different commit -> available
+        assertTrue(
+            isGitHubPrereleaseUpdateAvailable(
+                release = prerelease,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "67fb803",
+            ),
+        )
+        // Same versionCode + no embedded commit SHA (e.g. older build) -> available
+        assertTrue(
+            isGitHubPrereleaseUpdateAvailable(
+                release = prerelease,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "",
+            ),
+        )
+        // Same commit SHA (short vs full) -> already up to date
+        assertFalse(
+            isGitHubPrereleaseUpdateAvailable(
+                release = prerelease,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "063b4f6",
+            ),
+        )
+        // Already installed tag fallback -> up to date
+        assertFalse(
+            isGitHubPrereleaseUpdateAvailable(
+                release = prerelease,
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "",
+                lastInstalledTag = "v16.1.0-beta.44.063b4f6",
+            ),
+        )
+        // Older versionCode -> never downgrade
+        assertFalse(
+            isGitHubPrereleaseUpdateAvailable(
+                release = prerelease.copy(versionCode = 154L),
+                currentVersionName = "16.1.0",
+                currentVersionCode = 155L,
+                currentCommitSha = "67fb803",
+            ),
+        )
+        // Desktop same version + different commit -> stage
+        assertTrue(
+            shouldStageDesktopGitHubRelease(
+                release = prerelease,
+                currentVersion = "16.1.0",
+                currentCommitSha = "67fb803",
+            ),
+        )
+        // Desktop same MSI sha256 already applied -> do not re-stage
+        assertFalse(
+            shouldStageDesktopGitHubRelease(
+                release = prerelease,
+                currentVersion = "16.1.0",
+                currentCommitSha = "",
+                lastInstalledMsiSha256 = "a".repeat(64),
+            ),
+        )
+        // Desktop older base version -> never downgrade
+        assertFalse(
+            shouldStageDesktopGitHubRelease(
+                release = prerelease.copy(tagName = "v16.0.9-beta.1.abcdef1", name = "16.0.9-beta.1.abcdef1"),
+                currentVersion = "16.1.0",
+                currentCommitSha = "67fb803",
+            ),
+        )
+    }
 }

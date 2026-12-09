@@ -75,3 +75,55 @@ if (System.getProperty("os.name") == "Mac OS X") {
 compose.resources {
     packageOfResClass = "moe.rukamori.archivetune.shared.resources"
 }
+
+val sharedBuildCommitSha =
+    (
+        System.getenv("GITHUB_SHA")?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]{7,40}$")) }
+            ?: runCatching {
+                ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+                    .directory(project.projectDir.parentFile ?: project.projectDir)
+                    .redirectErrorStream(true)
+                    .start()
+                    .let { process ->
+                        val out = process.inputStream.bufferedReader().readText().trim()
+                        if (process.waitFor() == 0 && out.matches(Regex("^[0-9a-fA-F]{7,40}$"))) out else ""
+                    }
+            }.getOrDefault("")
+        ).lowercase().take(7)
+
+val sharedBuildInfoGeneratedRoot = layout.buildDirectory.dir("generated/sources/sharedBuildInfo/commonMain/kotlin")
+val sharedBuildInfoGeneratedFile =
+    layout.buildDirectory.file(
+        "generated/sources/sharedBuildInfo/commonMain/kotlin/moe/rukamori/archivetune/shared/SharedBuildInfo.kt",
+    )
+val generateSharedBuildInfo = tasks.register("generateSharedBuildInfo") {
+    group = "build"
+    description = "Generates shared multiplatform build metadata constants."
+    inputs.property("commitSha", sharedBuildCommitSha)
+    outputs.file(sharedBuildInfoGeneratedFile)
+
+    doLast {
+        val outputFile = sharedBuildInfoGeneratedFile.get().asFile
+        outputFile.parentFile.mkdirs()
+        outputFile.writeText(
+            """
+            package moe.rukamori.archivetune.shared
+
+            internal object SharedBuildInfo {
+                const val VERSION = "16.1.0"
+                const val COMMIT_SHA = "$sharedBuildCommitSha"
+                const val GITHUB_RELEASES_REPOSITORY = "mint1246/ArchiveTunePC"
+            }
+            """.trimIndent() + "\n",
+            Charsets.UTF_8,
+        )
+    }
+}
+
+kotlin.sourceSets.named("commonMain") {
+    kotlin.srcDir(sharedBuildInfoGeneratedRoot)
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().configureEach {
+    dependsOn(generateSharedBuildInfo)
+}

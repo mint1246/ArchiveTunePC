@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
@@ -72,9 +73,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.desktop.platform.AppPaths
+import moe.rukamori.archivetune.desktop.platform.DesktopBuildInfo
 import moe.rukamori.archivetune.desktop.platform.DesktopDownloadServices
 import moe.rukamori.archivetune.desktop.platform.DesktopPlatform
 import moe.rukamori.archivetune.desktop.platform.DesktopLastFmState
+import moe.rukamori.archivetune.desktop.platform.DesktopUpdateState
+import moe.rukamori.archivetune.sdk.update.gitHubReleasesPageUrl
 import moe.rukamori.archivetune.desktop.settings.DesktopPartialCleanupPolicy
 import moe.rukamori.archivetune.desktop.settings.DesktopKeybind
 import moe.rukamori.archivetune.desktop.settings.DesktopKeybindAction
@@ -144,6 +148,8 @@ fun DesktopSettingsPanel(
     onLastFmNowPlayingChanged: (Boolean) -> Unit = {},
     keybindPressedKeys: StateFlow<List<Int>>? = null,
     keybindStatus: StateFlow<String?>? = null,
+    updateStateFlow: StateFlow<DesktopUpdateState>? = null,
+    onCheckForUpdates: () -> Unit = {},
     account: DesktopSessionManager?,
     accountContent: @Composable () -> Unit,
     modifier: Modifier = Modifier,
@@ -165,6 +171,8 @@ fun DesktopSettingsPanel(
     var settings by remember(settingsStore) { mutableStateOf(settingsSession.snapshot()) }
     val emptyLastFmState = remember { MutableStateFlow(DesktopLastFmState()) }
     val lastFm by (lastFmStateFlow ?: emptyLastFmState).collectAsState()
+    val emptyUpdateState = remember { MutableStateFlow<DesktopUpdateState>(DesktopUpdateState.Disabled) }
+    val updateState by (updateStateFlow ?: emptyUpdateState).collectAsState()
     // Keep this mirror in sync when the host reloads/migrates its folder list while this
     // settings surface remains mounted. Without the key, a successful external update leaves
     // the rows showing stale folders until the whole screen is recreated.
@@ -1067,6 +1075,77 @@ fun DesktopSettingsPanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text("Window size, position, maximized state, theme and last destination are restored on the next launch.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
+        Text("Developer options", style = MaterialTheme.typography.headlineMedium)
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.large) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToggleRow(
+                    "Nightly / prerelease updates",
+                    settings.githubPrereleaseUpdatesEnabled,
+                    Icons.Rounded.Science,
+                ) { enabled ->
+                    settings = settingsSession.setGitHubPrereleaseUpdatesEnabled(enabled)
+                    notice = if (enabled) {
+                        "Nightly / prerelease updates enabled (GitHub: ${DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY})."
+                    } else {
+                        "Switched back to stable release updates."
+                    }
+                    onCheckForUpdates()
+                }
+                Text(
+                    "Receive auto-released GitHub prerelease builds from ${DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY}, including builds without a version bump.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val buildLabel = buildString {
+                    append("Current build: ")
+                    append(DesktopBuildInfo.VERSION)
+                    if (DesktopBuildInfo.COMMIT_SHA.isNotBlank()) {
+                        append(" (")
+                        append(DesktopBuildInfo.COMMIT_SHA)
+                        append(')')
+                    }
+                }
+                val updateStatusLabel = when (val currentUpdate = updateState) {
+                    DesktopUpdateState.Disabled ->
+                        if (settings.githubPrereleaseUpdatesEnabled) {
+                            "GitHub prerelease channel ready (${DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY})."
+                        } else {
+                            "Automatic background updates are active on installed Windows builds."
+                        }
+                    DesktopUpdateState.Checking -> "Checking for updates…"
+                    DesktopUpdateState.UpToDate -> "You are up to date."
+                    is DesktopUpdateState.Available ->
+                        "Update ${currentUpdate.version} is available on GitHub."
+                    is DesktopUpdateState.Downloading ->
+                        "Downloading update ${currentUpdate.version}…"
+                    is DesktopUpdateState.Ready ->
+                        "Update ${currentUpdate.version} is staged and will install when playback stops or on restart."
+                    is DesktopUpdateState.Failed ->
+                        "Update check failed: ${currentUpdate.message}"
+                }
+                Text(
+                    "$buildLabel · $updateStatusLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (updateState is DesktopUpdateState.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onCheckForUpdates,
+                        enabled = updateState !is DesktopUpdateState.Checking && updateState !is DesktopUpdateState.Downloading,
+                    ) {
+                        Text("Check for updates")
+                    }
+                    val releaseUrl = (updateState as? DesktopUpdateState.Available)?.releaseUrl
+                        ?: gitHubReleasesPageUrl(DesktopBuildInfo.GITHUB_RELEASES_REPOSITORY)
+                    TextButton(
+                        onClick = { DesktopPlatform.openUrl(releaseUrl, logger) },
+                    ) {
+                        Text(if (updateState is DesktopUpdateState.Available) "Open release on GitHub" else "View GitHub Releases")
+                    }
+                }
             }
         }
 
