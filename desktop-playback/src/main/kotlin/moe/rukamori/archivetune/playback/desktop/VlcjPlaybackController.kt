@@ -52,6 +52,7 @@ import moe.rukamori.archivetune.playback.api.PlaybackStatus
 import moe.rukamori.archivetune.playback.api.RepeatMode
 import moe.rukamori.archivetune.playback.api.ResolvedPlaybackSource
 import moe.rukamori.archivetune.playback.api.TransitionReason
+import moe.rukamori.archivetune.playback.api.shouldDoubleSkipDuringCrossfade
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.log.LogEventListener
 import uk.co.caprica.vlcj.log.LogLevel
@@ -134,6 +135,7 @@ class VlcjPlaybackController(
     private var crossfadeRunSequence = 0L
     private var activeCrossfadeRunId: Long? = null
     private var crossfadeSuppressFinishedRunId: Long? = null
+    private var activeAudibleCrossfadeTarget: CrossfadeTarget? = null
     private var deferredFinishedRunId: Long? = null
     private var deferredFinishedGeneration: Long? = null
     @Volatile private var generation = 0L
@@ -604,7 +606,21 @@ class VlcjPlaybackController(
         checkOpen()
         val request = commandMutex.withLock {
             val previous = queue.current
-            val selected = queue.advance(automatic = false)
+            val audibleTarget = activeAudibleCrossfadeTarget
+            val doubleSkip =
+                shouldDoubleSkipDuringCrossfade(
+                    isAudibleCrossfadeActive = crossfadeSuppressFinishedRunId != null && audibleTarget != null,
+                    isHandoffCompletedOrMovedToIncoming = false,
+                    isRepeatingSameTrack = audibleTarget?.repeated == true,
+                )
+            var selected = queue.advance(automatic = false)
+            if (doubleSkip &&
+                selected != null &&
+                audibleTarget != null &&
+                queue.entries().firstOrNull { it.isCurrent }?.id == audibleTarget.incomingOccurrenceId
+            ) {
+                selected = queue.advance(automatic = false)
+            }
             if (selected == null) {
                 advanceLoadGeneration()
                 activeGeneration = null
@@ -1723,6 +1739,7 @@ class VlcjPlaybackController(
                     outputGain.setFadeMultiplier(1f)
                     releaseSecondaryCrossfadePlayerLocked()
                     crossfadeSuppressFinishedRunId = null
+                    activeAudibleCrossfadeTarget = null
                     deferredFinishedRunId = null
                     deferredFinishedGeneration = null
                     activeCrossfadeRunId = null
@@ -1767,6 +1784,7 @@ class VlcjPlaybackController(
                         availableFadeMs >= MIN_CROSSFADE_DURATION_MS -> {
                             runCatching { secondary.audio().setVolume(0) }
                             crossfadeSuppressFinishedRunId = runId
+                            activeAudibleCrossfadeTarget = target
                             availableFadeMs
                         }
 
@@ -1846,6 +1864,7 @@ class VlcjPlaybackController(
         crossfadeRunSequence++
         activeCrossfadeRunId = null
         crossfadeSuppressFinishedRunId = null
+        activeAudibleCrossfadeTarget = null
         deferredFinishedRunId = null
         deferredFinishedGeneration = null
         crossfadeJob?.cancel()
@@ -1937,6 +1956,7 @@ class VlcjPlaybackController(
         outputGain.attach(outputVolume)
         audioOutputSelection.adoptBackend(VlcjAudioOutputBackend(secondary))
         crossfadeSuppressFinishedRunId = null
+        activeAudibleCrossfadeTarget = null
 
         if (outgoingPlayer != null) {
             // The fade finishes just before the outgoing media's natural EOF. Freeze the now-muted
@@ -2226,6 +2246,7 @@ class VlcjPlaybackController(
         crossfadeJob = null
         activeCrossfadeRunId = null
         crossfadeSuppressFinishedRunId = null
+        activeAudibleCrossfadeTarget = null
         releaseSecondaryCrossfadePlayerLocked()
         releaseRetiredCrossfadePlayersLocked()
         cancelLoadWatchdog()
@@ -2260,6 +2281,7 @@ class VlcjPlaybackController(
             crossfadeJob = null
             activeCrossfadeRunId = null
             crossfadeSuppressFinishedRunId = null
+            activeAudibleCrossfadeTarget = null
             releaseSecondaryCrossfadePlayerLocked()
             releaseRetiredCrossfadePlayersLocked()
             generation++

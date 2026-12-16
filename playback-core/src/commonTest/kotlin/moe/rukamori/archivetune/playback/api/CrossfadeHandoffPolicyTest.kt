@@ -69,6 +69,38 @@ class CrossfadeHandoffPolicyTest {
         )
     }
 
+    @Test
+    fun skipNextDuringAudibleCrossfade_doubleSkipsOnlyForDistinctIncomingTrackBeforeHandoff() {
+        assertTrue(
+            shouldDoubleSkipDuringCrossfade(
+                isAudibleCrossfadeActive = true,
+                isHandoffCompletedOrMovedToIncoming = false,
+                isRepeatingSameTrack = false,
+            ),
+        )
+        assertFalse(
+            shouldDoubleSkipDuringCrossfade(
+                isAudibleCrossfadeActive = false,
+                isHandoffCompletedOrMovedToIncoming = false,
+                isRepeatingSameTrack = false,
+            ),
+        )
+        assertFalse(
+            shouldDoubleSkipDuringCrossfade(
+                isAudibleCrossfadeActive = true,
+                isHandoffCompletedOrMovedToIncoming = true,
+                isRepeatingSameTrack = false,
+            ),
+        )
+        assertFalse(
+            shouldDoubleSkipDuringCrossfade(
+                isAudibleCrossfadeActive = true,
+                isHandoffCompletedOrMovedToIncoming = false,
+                isRepeatingSameTrack = true,
+            ),
+        )
+    }
+
     private fun assertFloatEquals(
         expected: Float,
         actual: Float,

@@ -51,6 +51,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
@@ -279,6 +280,7 @@ import moe.rukamori.archivetune.playback.api.PlaybackRedirectCache
 import moe.rukamori.archivetune.playback.api.PlaybackStartupContentionGate
 import moe.rukamori.archivetune.playback.api.PersistedPlaybackParameters
 import moe.rukamori.archivetune.playback.api.sharedCrossfadeAudioSessionId
+import moe.rukamori.archivetune.playback.api.shouldDoubleSkipDuringCrossfade
 import okhttp3.ConnectionPool
 import moe.rukamori.archivetune.playback.session.AudioFocusCoordinator
 import moe.rukamori.archivetune.playback.session.CrossfadeTriggerPlanner
@@ -654,6 +656,7 @@ class MusicService :
     private var secondaryCrossfadePlayer: ExoPlayer? = null
     private var secondaryCrossfadeTarget: CrossfadeTarget? = null
     private var isCrossfading = false
+    private var isCrossfadeTransitionAudible = false
     private var crossfadeHandoffInProgress = false
     private var crossfadeBaseVolume = 1f
     private var crossfadeIncomingBaseVolume = 1f
@@ -1301,7 +1304,7 @@ class MusicService :
                     setOffloadEnabled(false)
                 }
         castPlaybackRepository = CastPlaybackRepositoryLocator.get(this)
-        player =
+        val basePlayer =
             castPlaybackRepository
                 .createPlayer(
                     context = this,
@@ -1319,7 +1322,21 @@ class MusicService :
                                         ?.let(castMimeTypeCache::get)
                                     ?: castMimeTypeCache.get(mediaItem.mediaId)
                         },
-                ).apply {
+                )
+        player =
+            object : ForwardingPlayer(basePlayer) {
+                override fun seekToNext() {
+                    if (!handleCrossfadeSkipNext(wrappedPlayer)) {
+                        super.seekToNext()
+                    }
+                }
+
+                override fun seekToNextMediaItem() {
+                    if (!handleCrossfadeSkipNext(wrappedPlayer)) {
+                        super.seekToNextMediaItem()
+                    }
+                }
+            }.apply {
                     addListener(this@MusicService)
                     sleepTimer = SleepTimer(scope, this, this@MusicService)
                     addListener(sleepTimer)
@@ -3224,6 +3241,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
                     incomingPlayer.playbackParameters = player.playbackParameters
                     incomingPlayer.playWhenReady = crossfadePlaybackRequested
                     if (crossfadePlaybackRequested) {
+                        isCrossfadeTransitionAudible = true
                         incomingPlayer.play()
                     }
 
@@ -3352,6 +3370,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
                 crossfadeHandoffInProgress = false
                 crossfadeHandoffProgress = 0f
                 isCrossfading = false
+                isCrossfadeTransitionAudible = false
                 crossfadeProgress = 0f
                 crossfadePlaybackRequested = false
                 releaseSecondaryCrossfadePlayer()
@@ -3360,6 +3379,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         }
 
         isCrossfading = false
+        isCrossfadeTransitionAudible = false
         crossfadeHandoffInProgress = false
         crossfadeHandoffProgress = 0f
         crossfadeProgress = 0f
@@ -3501,6 +3521,38 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
             targetPlayer.bufferedPosition >= duration - CROSSFADE_END_GUARD_MS
     }
 
+    private fun handleCrossfadeSkipNext(targetPlayer: Player): Boolean {
+        val targetIndex = secondaryCrossfadeTarget?.let(::resolveCrossfadeTargetIndex) ?: C.INDEX_UNSET
+        val shouldDoubleSkip =
+            targetIndex != C.INDEX_UNSET &&
+                shouldDoubleSkipDuringCrossfade(
+                    isAudibleCrossfadeActive = isCrossfadeTransitionAudible,
+                    isHandoffCompletedOrMovedToIncoming = crossfadeHandoffInProgress,
+                    isRepeatingSameTrack = targetIndex == targetPlayer.currentMediaItemIndex,
+                )
+        if (shouldDoubleSkip) {
+            val timeline = targetPlayer.currentTimeline
+            val effectiveRepeatMode =
+                if (targetPlayer.repeatMode == REPEAT_MODE_ONE) REPEAT_MODE_OFF else targetPlayer.repeatMode
+            val nextAfterTarget =
+                if (!timeline.isEmpty && targetIndex in 0 until timeline.windowCount) {
+                    timeline.getNextWindowIndex(targetIndex, effectiveRepeatMode, targetPlayer.shuffleModeEnabled)
+                } else {
+                    C.INDEX_UNSET
+                }
+            cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
+            if (nextAfterTarget != C.INDEX_UNSET) {
+                targetPlayer.seekToDefaultPosition(nextAfterTarget)
+                return true
+            }
+            return false
+        }
+        if (isCrossfading || crossfadeHandoffInProgress) {
+            cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
+        }
+        return false
+    }
+
     private fun resolveCrossfadeTargetIndex(target: CrossfadeTarget): Int {
         if (target.index in 0 until player.mediaItemCount &&
             player.getMediaItemAt(target.index).mediaId == target.mediaId
@@ -3525,6 +3577,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         crossfadeJob?.cancel()
         crossfadeJob = null
         isCrossfading = false
+        isCrossfadeTransitionAudible = false
         crossfadeHandoffInProgress = false
         crossfadeHandoffProgress = 0f
         crossfadeProgress = 0f

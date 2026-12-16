@@ -28,3 +28,13 @@ fun hasPlaybackPositionAdvanced(
 /** The primary audio session id to reuse for continuous effects, or null when unusable. */
 fun sharedCrossfadeAudioSessionId(primaryAudioSessionId: Int): Int? =
     primaryAudioSessionId.takeIf { it > 0 }
+
+/**
+ * Whether a user-initiated skip-next during an active crossfade should advance twice
+ * (skipping past the incoming track that is already fading in) instead of once.
+ */
+fun shouldDoubleSkipDuringCrossfade(
+    isAudibleCrossfadeActive: Boolean,
+    isHandoffCompletedOrMovedToIncoming: Boolean,
+    isRepeatingSameTrack: Boolean,
+): Boolean = isAudibleCrossfadeActive && !isHandoffCompletedOrMovedToIncoming && !isRepeatingSameTrack
