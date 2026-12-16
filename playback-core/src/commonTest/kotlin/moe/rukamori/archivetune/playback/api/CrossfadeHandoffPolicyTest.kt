@@ -101,6 +101,45 @@ class CrossfadeHandoffPolicyTest {
         )
     }
 
+    @Test
+    fun rendezvousPosition_leadsIncomingAndRespectsTrackEndGuard() {
+        assertEquals(
+            5_350L,
+            computeCrossfadeRendezvousPositionMs(
+                incomingPositionMs = 5_000L,
+                leadMs = 350L,
+                trackDurationMs = 180_000L,
+            ),
+        )
+        assertEquals(
+            null,
+            computeCrossfadeRendezvousPositionMs(
+                incomingPositionMs = 179_300L,
+                leadMs = 350L,
+                trackDurationMs = 180_000L,
+                endGuardMs = 500L,
+            ),
+        )
+    }
+
+    @Test
+    fun parkedPrimaryRelease_triggersAtAudioStartLeadBoundary() {
+        assertFalse(
+            shouldReleaseParkedCrossfadePrimary(
+                incomingPositionMs = 5_319L,
+                parkedPrimaryPositionMs = 5_350L,
+                audioStartLeadMs = 30L,
+            ),
+        )
+        assertTrue(
+            shouldReleaseParkedCrossfadePrimary(
+                incomingPositionMs = 5_320L,
+                parkedPrimaryPositionMs = 5_350L,
+                audioStartLeadMs = 30L,
+            ),
+        )
+    }
+
     private fun assertFloatEquals(
         expected: Float,
         actual: Float,

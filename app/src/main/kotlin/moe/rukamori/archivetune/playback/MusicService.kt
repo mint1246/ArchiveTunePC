@@ -280,7 +280,9 @@ import moe.rukamori.archivetune.playback.api.PlaybackRedirectCache
 import moe.rukamori.archivetune.playback.api.PlaybackStartupContentionGate
 import moe.rukamori.archivetune.playback.api.PersistedPlaybackParameters
 import moe.rukamori.archivetune.playback.api.sharedCrossfadeAudioSessionId
+import moe.rukamori.archivetune.playback.api.computeCrossfadeRendezvousPositionMs
 import moe.rukamori.archivetune.playback.api.shouldDoubleSkipDuringCrossfade
+import moe.rukamori.archivetune.playback.api.shouldReleaseParkedCrossfadePrimary
 import okhttp3.ConnectionPool
 import moe.rukamori.archivetune.playback.session.AudioFocusCoordinator
 import moe.rukamori.archivetune.playback.session.CrossfadeTriggerPlanner
@@ -658,6 +660,7 @@ class MusicService :
     private var isCrossfading = false
     private var isCrossfadeTransitionAudible = false
     private var crossfadeHandoffInProgress = false
+    private var crossfadeHandoffParkingPrimary = false
     private var crossfadeBaseVolume = 1f
     private var crossfadeIncomingBaseVolume = 1f
     private var crossfadeProgress = 0f
@@ -1325,6 +1328,13 @@ class MusicService :
                 )
         player =
             object : ForwardingPlayer(basePlayer) {
+                override fun getPlayWhenReady(): Boolean =
+                    if (crossfadeHandoffParkingPrimary && crossfadePlaybackRequested) {
+                        true
+                    } else {
+                        super.getPlayWhenReady()
+                    }
+
                 override fun seekToNext() {
                     if (!handleCrossfadeSkipNext(wrappedPlayer)) {
                         super.seekToNext()
@@ -3323,6 +3333,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         }
 
         val incomingPosition = incomingPlayer.currentPosition.coerceAtLeast(0L)
+        val incomingDurationMs = incomingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L }
         val shouldContinuePlayback = crossfadePlaybackRequested
 
         var handoffCompleted = false
@@ -3331,24 +3342,61 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
             crossfadeHandoffProgress = 0f
             localPlayer.pauseAtEndOfMediaItems = false
             player.volume = 0f
-            player.seekTo(targetIndex, incomingPosition)
-            player.playWhenReady = shouldContinuePlayback
-            if (shouldContinuePlayback) {
+            val initialRendezvousMs =
+                if (shouldContinuePlayback) {
+                    computeCrossfadeRendezvousPositionMs(
+                        incomingPositionMs = incomingPosition,
+                        leadMs = CROSSFADE_HANDOFF_INITIAL_RENDEZVOUS_LEAD_MS,
+                        trackDurationMs = incomingDurationMs,
+                    )
+                } else {
+                    null
+                }
+            if (shouldContinuePlayback && initialRendezvousMs != null) {
+                crossfadeHandoffParkingPrimary = true
+                localPlayer.playWhenReady = false
+                player.seekTo(targetIndex, initialRendezvousMs)
                 if (!awaitPrimaryCrossfadeHandoffReady(incomingPlayer)) {
+                    crossfadeHandoffParkingPrimary = false
                     abortCrossfadeAndResumePrimary("primary_handoff_not_ready")
                     handoffCompleted = true
                     return
                 }
 
-                val primaryPosition = player.currentPosition.coerceAtLeast(0L)
-                val secondaryPosition = incomingPlayer.currentPosition.coerceAtLeast(0L)
-                if (needsCorrectiveCrossfadeSeek(
-                        primaryPositionMs = primaryPosition,
-                        secondaryPositionMs = secondaryPosition,
-                        maximumDriftMs = CROSSFADE_HANDOFF_MAX_DRIFT_MS,
+                var parkedPrimaryPos = localPlayer.currentPosition.coerceAtLeast(0L)
+                val secondaryAfterReady = incomingPlayer.currentPosition.coerceAtLeast(0L)
+                if (shouldReleaseParkedCrossfadePrimary(
+                        incomingPositionMs = secondaryAfterReady,
+                        parkedPrimaryPositionMs = parkedPrimaryPos,
+                        audioStartLeadMs = CROSSFADE_HANDOFF_AUDIO_START_LEAD_MS,
                     )
                 ) {
-                    player.seekTo(targetIndex, secondaryPosition)
+                    val retryRendezvousMs =
+                        computeCrossfadeRendezvousPositionMs(
+                            incomingPositionMs = secondaryAfterReady,
+                            leadMs = CROSSFADE_HANDOFF_RETRY_RENDEZVOUS_LEAD_MS,
+                            trackDurationMs = incomingDurationMs,
+                        )
+                    if (retryRendezvousMs != null) {
+                        player.seekTo(targetIndex, retryRendezvousMs)
+                        awaitPrimarySeekReady(targetIndex, 1_500L)
+                        parkedPrimaryPos = localPlayer.currentPosition.coerceAtLeast(0L)
+                    }
+                }
+
+                if (!awaitIncomingRendezvous(targetIndex, incomingPlayer, parkedPrimaryPos)) {
+                    crossfadeHandoffParkingPrimary = false
+                    cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
+                    handoffCompleted = true
+                    return
+                }
+
+                crossfadeHandoffParkingPrimary = false
+                localPlayer.playWhenReady = true
+                if (!awaitPrimaryPositionAdvance(targetIndex, parkedPrimaryPos)) {
+                    abortCrossfadeAndResumePrimary("primary_handoff_not_advancing")
+                    handoffCompleted = true
+                    return
                 }
 
                 if (!performCrossfadeHandoff(targetIndex, incomingPlayer)) {
@@ -3360,7 +3408,36 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
                     handoffCompleted = true
                     return
                 }
+            } else if (shouldContinuePlayback) {
+                player.seekTo(targetIndex, incomingPosition)
+                player.playWhenReady = true
+                if (!awaitPrimaryCrossfadeHandoffReady(incomingPlayer)) {
+                    abortCrossfadeAndResumePrimary("primary_handoff_not_ready")
+                    handoffCompleted = true
+                    return
+                }
+                val primaryPosition = player.currentPosition.coerceAtLeast(0L)
+                val secondaryPosition = incomingPlayer.currentPosition.coerceAtLeast(0L)
+                if (needsCorrectiveCrossfadeSeek(
+                        primaryPositionMs = primaryPosition,
+                        secondaryPositionMs = secondaryPosition,
+                        maximumDriftMs = CROSSFADE_HANDOFF_MAX_DRIFT_MS,
+                    )
+                ) {
+                    player.seekTo(targetIndex, secondaryPosition)
+                }
+                if (!performCrossfadeHandoff(targetIndex, incomingPlayer)) {
+                    if (crossfadePlaybackRequested && player.currentMediaItemIndex == targetIndex) {
+                        abortCrossfadeAndResumePrimary("primary_handoff_failed")
+                    } else {
+                        cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
+                    }
+                    handoffCompleted = true
+                    return
+                }
             } else {
+                player.seekTo(targetIndex, incomingPosition)
+                player.playWhenReady = false
                 incomingPlayer.pause()
             }
             currentMediaMetadata.value = player.getMediaItemAt(targetIndex).metadata
@@ -3368,6 +3445,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         } finally {
             if (!handoffCompleted) {
                 crossfadeHandoffInProgress = false
+                crossfadeHandoffParkingPrimary = false
                 crossfadeHandoffProgress = 0f
                 isCrossfading = false
                 isCrossfadeTransitionAudible = false
@@ -3381,6 +3459,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         isCrossfading = false
         isCrossfadeTransitionAudible = false
         crossfadeHandoffInProgress = false
+        crossfadeHandoffParkingPrimary = false
         crossfadeHandoffProgress = 0f
         crossfadeProgress = 0f
         crossfadeIncomingBaseVolume = 1f
@@ -3400,9 +3479,51 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
             if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
                 return false
             }
-            delay(25L)
+            delay(10L)
         }
         return player.playbackState == Player.STATE_READY && canHandoffWithoutRebuffer(incomingPlayer)
+    }
+
+    private suspend fun awaitPrimarySeekReady(
+        targetIndex: Int,
+        timeoutMs: Long,
+    ): Boolean {
+        val deadlineMs = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (kotlinx.coroutines.currentCoroutineContext().isActive && android.os.SystemClock.elapsedRealtime() < deadlineMs) {
+            if (player.currentMediaItemIndex != targetIndex) return false
+            if (localPlayer.playbackState == Player.STATE_READY) return true
+            if (localPlayer.playbackState == Player.STATE_IDLE || localPlayer.playbackState == Player.STATE_ENDED) {
+                return false
+            }
+            delay(CROSSFADE_HANDOFF_POLL_MS)
+        }
+        return player.currentMediaItemIndex == targetIndex && localPlayer.playbackState == Player.STATE_READY
+    }
+
+    private suspend fun awaitIncomingRendezvous(
+        targetIndex: Int,
+        incomingPlayer: ExoPlayer,
+        parkedPrimaryPosMs: Long,
+    ): Boolean {
+        val deadlineMs = android.os.SystemClock.elapsedRealtime() + CROSSFADE_HANDOFF_READY_TIMEOUT_MS
+        while (kotlinx.coroutines.currentCoroutineContext().isActive && android.os.SystemClock.elapsedRealtime() < deadlineMs) {
+            if (!crossfadePlaybackRequested) return false
+            if (player.currentMediaItemIndex != targetIndex) return false
+            if (incomingPlayer.playbackState == Player.STATE_IDLE || incomingPlayer.playbackState == Player.STATE_ENDED) {
+                return true
+            }
+            val incomingPos = incomingPlayer.currentPosition.coerceAtLeast(0L)
+            if (shouldReleaseParkedCrossfadePrimary(
+                    incomingPositionMs = incomingPos,
+                    parkedPrimaryPositionMs = parkedPrimaryPosMs,
+                    audioStartLeadMs = CROSSFADE_HANDOFF_AUDIO_START_LEAD_MS,
+                )
+            ) {
+                return true
+            }
+            delay(CROSSFADE_HANDOFF_POLL_MS)
+        }
+        return crossfadePlaybackRequested && player.currentMediaItemIndex == targetIndex
     }
 
     private suspend fun awaitPrimaryPositionAdvance(
@@ -3579,6 +3700,7 @@ if ((::stemPlayback.isInitialized && stemPlayback.rendererActive) || player.curr
         isCrossfading = false
         isCrossfadeTransitionAudible = false
         crossfadeHandoffInProgress = false
+        crossfadeHandoffParkingPrimary = false
         crossfadeHandoffProgress = 0f
         crossfadeProgress = 0f
         crossfadeIncomingBaseVolume = 1f
@@ -7264,9 +7386,14 @@ if (
             if (isCrossfading) {
                 val isEndOfOutgoingItemPause =
                     !playWhenReady &&
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
                         crossfadePlaybackRequested &&
-                        (localPlayer.pauseAtEndOfMediaItems || crossfadeHandoffInProgress)
+                        (
+                            crossfadeHandoffParkingPrimary ||
+                                (
+                                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
+                                        (localPlayer.pauseAtEndOfMediaItems || crossfadeHandoffInProgress)
+                                )
+                        )
                 if (!isEndOfOutgoingItemPause) {
                     crossfadePlaybackRequested = playWhenReady
                     secondaryPlayer.playWhenReady = crossfadePlaybackRequested
@@ -9097,10 +9224,13 @@ if (
         const val CROSSFADE_HANDOFF_READY_TIMEOUT_MS = 5_000L
         const val CROSSFADE_HANDOFF_BUFFER_MS = 5_000L
         const val CROSSFADE_HANDOFF_SEEK_GUARD_MS = 750L
-        const val CROSSFADE_HANDOFF_MAX_DRIFT_MS = 75L
-        const val CROSSFADE_HANDOFF_DURATION_MS = 96L
-        const val CROSSFADE_HANDOFF_FRAME_MS = 8L
-        const val CROSSFADE_HANDOFF_POLL_MS = 10L
+        const val CROSSFADE_HANDOFF_MAX_DRIFT_MS = 30L
+        const val CROSSFADE_HANDOFF_DURATION_MS = 36L
+        const val CROSSFADE_HANDOFF_FRAME_MS = 4L
+        const val CROSSFADE_HANDOFF_POLL_MS = 4L
+        const val CROSSFADE_HANDOFF_INITIAL_RENDEZVOUS_LEAD_MS = 350L
+        const val CROSSFADE_HANDOFF_RETRY_RENDEZVOUS_LEAD_MS = 220L
+        const val CROSSFADE_HANDOFF_AUDIO_START_LEAD_MS = 30L
         const val CROSSFADE_MIN_BUFFER_BEFORE_START_MS = 5_000L
         const val CROSSFADE_MAX_BUFFER_BEFORE_START_MS = 12_500L
         const val PRIMARY_MIN_BUFFER_MS = 20_000

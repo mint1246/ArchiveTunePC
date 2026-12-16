@@ -38,3 +38,33 @@ fun shouldDoubleSkipDuringCrossfade(
     isHandoffCompletedOrMovedToIncoming: Boolean,
     isRepeatingSameTrack: Boolean,
 ): Boolean = isAudibleCrossfadeActive && !isHandoffCompletedOrMovedToIncoming && !isRepeatingSameTrack
+
+/**
+ * Computes a future rendezvous timestamp ahead of [incomingPositionMs] so the primary player
+ * can finish seeking and park at that frame before the incoming player catches up.
+ * Returns null if the track is too close to its end to seek ahead safely.
+ */
+fun computeCrossfadeRendezvousPositionMs(
+    incomingPositionMs: Long,
+    leadMs: Long,
+    trackDurationMs: Long?,
+    endGuardMs: Long = 500L,
+): Long? {
+    val safeIncoming = incomingPositionMs.coerceAtLeast(0L)
+    val target = safeIncoming + leadMs.coerceAtLeast(0L)
+    if (trackDurationMs != null && trackDurationMs > 0L) {
+        val maxTarget = trackDurationMs - endGuardMs.coerceAtLeast(0L)
+        if (target > maxTarget) return null
+    }
+    return target
+}
+
+/**
+ * Whether [incomingPositionMs] has caught up to [parkedPrimaryPositionMs] minus
+ * [audioStartLeadMs] so the parked primary player should be released to start playing in phase.
+ */
+fun shouldReleaseParkedCrossfadePrimary(
+    incomingPositionMs: Long,
+    parkedPrimaryPositionMs: Long,
+    audioStartLeadMs: Long,
+): Boolean = incomingPositionMs >= (parkedPrimaryPositionMs - audioStartLeadMs.coerceAtLeast(0L)).coerceAtLeast(0L)
