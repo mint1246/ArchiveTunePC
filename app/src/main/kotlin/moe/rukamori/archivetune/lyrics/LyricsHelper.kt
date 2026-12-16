@@ -56,6 +56,7 @@ class LyricsHelper
                 MegalobizLyricsProvider,
                 SimpMusicLyricsProvider,
                 UnisonLyricsProvider,
+                SpicyLyricsProvider,
                 PaxsenixAppleMusicLyricsProvider,
                 PaxsenixSpotifyLyricsProvider,
                 PaxsenixMusixmatchLyricsProvider,
@@ -267,6 +268,7 @@ class LyricsHelper
                     PreferredLyricsProvider.PAXSENIX_SPOTIFY to PaxsenixSpotifyLyricsProvider,
                     PreferredLyricsProvider.PAXSENIX_MUSIXMATCH to PaxsenixMusixmatchLyricsProvider,
                     PreferredLyricsProvider.UNISON to UnisonLyricsProvider,
+                    PreferredLyricsProvider.SPICY_LYRICS to SpicyLyricsProvider,
                     PreferredLyricsProvider.WEB_AI to webAiProvider,
                 )
             val userOrdered = orderedEnums.mapNotNull { providerMap[it] }

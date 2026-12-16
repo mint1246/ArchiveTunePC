@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -58,12 +60,34 @@ import kotlin.math.sin
 
 private const val SHAPED_GLYPH_FADE_FRACTION = 0.2f
 private const val SHAPED_BRIGHT_OVERLAY_ALPHA = 0xE7 / 255f
-private const val SHAPED_SUNG_GLYPH_GLOW = 0.80f
-private const val SHAPED_SUNG_WORD_GLOW = 0.65f
 internal val SHAPED_HORIZONTAL_OVERSCAN = 24.dp
-private val SHAPED_GLOW_TIGHT_RADIUS = 8.dp
-private val SHAPED_GLOW_WIDE_RADIUS = 22.dp
-private val SHAPED_GLOW_LAYER_OVERSCAN = 72.dp
+private val SHAPED_GLOW_RADIUS = 12.dp
+private val SHAPED_GLOW_LAYER_OVERSCAN = 36.dp
+
+internal class ShapedLyricsGeometryCache(
+    private val measurer: TextMeasurer,
+    private val style: TextStyle,
+    private val exactWidthPx: Int?,
+) {
+    private val entries = HashMap<Int, ShapedLyricsLineGeometry>()
+
+    fun get(index: Int): ShapedLyricsLineGeometry? = entries[index]
+
+    fun getOrBuild(index: Int, timeline: LyricsTextTimeline): ShapedLyricsLineGeometry =
+        entries.getOrPut(index) {
+            val layout = measureAuthoritativeLine(measurer, timeline.displayText, style, exactWidthPx)
+            ShapedLyricsLineGeometry.build(layout, timeline)
+        }
+
+    fun retainRange(range: IntRange) {
+        val it = entries.keys.iterator()
+        while (it.hasNext()) {
+            if (it.next() !in range) it.remove()
+        }
+    }
+}
+
+private class ShapedLineFrameRuntime(var positionMs: Long)
 
 /**
  * Android's full-line counterpart to desktop SpicyPane's LineTextGeometry/ActiveLineText.
@@ -76,13 +100,15 @@ private val SHAPED_GLOW_LAYER_OVERSCAN = 72.dp
  */
 @Composable
 internal fun ShapedLyricsLine(
+    lineIndex: Int,
     timeline: LyricsTextTimeline,
-    currentPositionMs: Long,
+    positionState: State<Long>,
     isPlaying: Boolean,
     textStyle: TextStyle,
     textColor: Color,
     bounceFactor: Float,
     glowFactor: Float,
+    geometryCache: ShapedLyricsGeometryCache? = null,
     modifier: Modifier = Modifier,
 ) {
     val textMeasurer = rememberTextMeasurer()
@@ -93,55 +119,52 @@ internal fun ShapedLyricsLine(
         val horizontalOverscanPx = with(density) { SHAPED_HORIZONTAL_OVERSCAN.roundToPx() }
         // LyricsV2 already supplies 12 dp of row padding. Reserving another 24 dp here
         // gives the animated paragraph the same effective 36 dp breathing room as the
-        // desktop scene, so a 1.05–1.30x spring cannot hit the canvas edge.
+        // desktop scene, so a 1.05?1.30x spring cannot hit the canvas edge.
         val requestedWidthPx =
             if (boundedWidth) {
                 (constraints.maxWidth - horizontalOverscanPx * 2).coerceAtLeast(1)
             } else {
                 null
             }
-        val layout =
-            remember(timeline.displayText, textStyle, requestedWidthPx, textMeasurer) {
-                measureAuthoritativeLine(
-                    measurer = textMeasurer,
-                    text = timeline.displayText,
-                    style = textStyle,
-                    exactWidthPx = requestedWidthPx,
-                )
+        val geometry =
+            remember(lineIndex, timeline, textStyle, requestedWidthPx, geometryCache, textMeasurer) {
+                geometryCache?.getOrBuild(lineIndex, timeline)
+                    ?: ShapedLyricsLineGeometry.build(
+                        measureAuthoritativeLine(
+                            measurer = textMeasurer,
+                            text = timeline.displayText,
+                            style = textStyle,
+                            exactWidthPx = requestedWidthPx,
+                        ),
+                        timeline,
+                    )
             }
-        val geometry = remember(timeline, layout) { ShapedLyricsLineGeometry.build(layout, timeline) }
+        val layout = geometry.layout
         val motion = remember(geometry) { ShapedLyricsLineMotion(geometry) }
+        val runtime = remember(geometry) { ShapedLineFrameRuntime(Snapshot.withoutReadObservation { positionState.value }) }
         val fontSizePx = with(density) { textStyle.fontSize.toPx() }
-        val latestPosition by rememberUpdatedState(currentPositionMs)
-        val pausedPositionKey = if (isPlaying) Long.MIN_VALUE else currentPositionMs
-        var drawTick by remember(geometry) { mutableIntStateOf(0) }
-        val glowTightRadiusPx = with(density) { SHAPED_GLOW_TIGHT_RADIUS.toPx() }
-        val glowWideRadiusPx = with(density) { SHAPED_GLOW_WIDE_RADIUS.toPx() }
+        val drawTick = remember(geometry) { mutableIntStateOf(0) }
+        val glowRadiusPx = with(density) { SHAPED_GLOW_RADIUS.toPx() }
         val glowLayerOverscanPx = with(density) { SHAPED_GLOW_LAYER_OVERSCAN.roundToPx() }
         val contentCanvasWidthPx =
             if (boundedWidth) constraints.maxWidth.coerceAtLeast(1) else layout.size.width.coerceAtLeast(1)
         val contentCanvasHeightPx = layout.size.height.coerceAtLeast(1)
-        val tightGlowRenderEffect =
-            remember(glowTightRadiusPx) {
+        val glowRenderEffect =
+            remember(glowRadiusPx) {
                 BlurEffect(
-                    radiusX = glowTightRadiusPx,
-                    radiusY = glowTightRadiusPx,
-                    edgeTreatment = TileMode.Decal,
-                ).takeIf(RenderEffect::isSupported)
-            }
-        val wideGlowRenderEffect =
-            remember(glowWideRadiusPx) {
-                BlurEffect(
-                    radiusX = glowWideRadiusPx,
-                    radiusY = glowWideRadiusPx,
+                    radiusX = glowRadiusPx,
+                    radiusY = glowRadiusPx,
                     edgeTreatment = TileMode.Decal,
                 ).takeIf(RenderEffect::isSupported)
             }
 
-        LaunchedEffect(motion, isPlaying, pausedPositionKey) {
+        LaunchedEffect(motion, isPlaying, positionState) {
             if (!isPlaying) {
-                motion.update(positionMs = latestPosition, dtSeconds = 0.0, playing = false)
-                drawTick++
+                snapshotFlow { positionState.value }.collect { pos ->
+                    runtime.positionMs = pos
+                    motion.update(positionMs = pos, dtSeconds = 0.0, playing = false)
+                    drawTick.intValue++
+                }
                 return@LaunchedEffect
             }
 
@@ -155,12 +178,14 @@ internal fun ShapedLyricsLine(
                             frameNanos - lastFrameNanos
                         }
                     lastFrameNanos = frameNanos
+                    val pos = positionState.value
+                    runtime.positionMs = pos
                     motion.update(
-                        positionMs = latestPosition,
+                        positionMs = pos,
                         dtSeconds = (elapsedNanos / 1e9).coerceIn(0.001, 0.10),
                         playing = true,
                     )
-                    drawTick++
+                    drawTick.intValue++
                 }
             }
         }
@@ -172,9 +197,8 @@ internal fun ShapedLyricsLine(
                 Modifier.width(with(density) { layout.size.width.toDp() })
             }.height(with(density) { layout.size.height.toDp() })
 
-        // Render glow on its own blurred layer. Blurring the completed glyph layer matches
-        // desktop's DropShadowOnly path; blurring a saveLayer paint does not.
-        if (wideGlowRenderEffect != null) {
+        // Single clean blurred glow layer matching desktop SpicyPane's DropShadowOnly halo.
+        if (glowRenderEffect != null) {
             Canvas(
                 modifier =
                     Modifier
@@ -183,48 +207,19 @@ internal fun ShapedLyricsLine(
                             contentHeightPx = contentCanvasHeightPx,
                             overscanPx = glowLayerOverscanPx,
                         ).graphicsLayer {
-                            renderEffect = wideGlowRenderEffect
+                            renderEffect = glowRenderEffect
                             clip = false
                         },
             ) {
-                drawTick
+                drawTick.intValue
                 drawShapedLyricsGlow(
                     geometry = geometry,
                     motion = motion,
-                    positionMs = currentPositionMs,
+                    positionMs = runtime.positionMs,
                     textColor = textColor,
                     fontSizePx = fontSizePx,
                     bounceFactor = bounceFactor.coerceAtLeast(0f),
                     glowFactor = glowFactor.coerceAtLeast(0f),
-                    sourceAlphaMultiplier = 1.15f,
-                    contentOffsetY = glowLayerOverscanPx.toFloat(),
-                )
-            }
-        }
-
-        if (tightGlowRenderEffect != null) {
-            Canvas(
-                modifier =
-                    Modifier
-                        .glowLayerOverscan(
-                            contentWidthPx = contentCanvasWidthPx,
-                            contentHeightPx = contentCanvasHeightPx,
-                            overscanPx = glowLayerOverscanPx,
-                        ).graphicsLayer {
-                            renderEffect = tightGlowRenderEffect
-                            clip = false
-                        },
-            ) {
-                drawTick
-                drawShapedLyricsGlow(
-                    geometry = geometry,
-                    motion = motion,
-                    positionMs = currentPositionMs,
-                    textColor = textColor,
-                    fontSizePx = fontSizePx,
-                    bounceFactor = bounceFactor.coerceAtLeast(0f),
-                    glowFactor = glowFactor.coerceAtLeast(0f),
-                    sourceAlphaMultiplier = 1.50f,
                     contentOffsetY = glowLayerOverscanPx.toFloat(),
                 )
             }
@@ -233,11 +228,11 @@ internal fun ShapedLyricsLine(
         Canvas(modifier = canvasModifier) {
             // drawTick is intentionally observed only by the draw node. Spring frames therefore
             // invalidate pixels without rebuilding the text layout or recomposing the line tree.
-            drawTick
+            drawTick.intValue
             drawShapedLyricsLine(
                 geometry = geometry,
                 motion = motion,
-                positionMs = currentPositionMs,
+                positionMs = runtime.positionMs,
                 textColor = textColor,
                 fontSizePx = fontSizePx,
                 bounceFactor = bounceFactor.coerceAtLeast(0f),
@@ -654,19 +649,18 @@ private fun DrawScope.drawShapedLyricsGlow(
     fontSizePx: Float,
     bounceFactor: Float,
     glowFactor: Float,
-    sourceAlphaMultiplier: Float,
     contentOffsetY: Float,
 ) {
+    if (glowFactor <= 0.01f) return
     val layout = geometry.layout
     val lineOffsetX = ((size.width - layout.size.width) / 2f).coerceAtLeast(0f)
     val textTopLeft = Offset(lineOffsetX, contentOffsetY)
-    val brightColor = textColor.copy(alpha = textColor.alpha * 0.85f)
 
     geometry.words.forEachIndexed wordLoop@ { wordIndex, wordGeometry ->
         val bounds = wordGeometry.bounds ?: return@wordLoop
         val word = wordGeometry.word
         val wordState = shapedWordState(positionMs, word.startMs, word.endMs)
-        if (wordState == ShapedLyricsWordState.NOT_SUNG) {
+        if (wordState != ShapedLyricsWordState.ACTIVE) {
             return@wordLoop
         }
 
@@ -682,17 +676,11 @@ private fun DrawScope.drawShapedLyricsGlow(
             yOffset = wordYOffset,
         ) {
             if (!wordGeometry.graphemeMotion) {
-                val animatedGlow = (wordSpring.glow * glowFactor).coerceIn(0f, 1.25f)
-                val glow =
-                    if (wordState == ShapedLyricsWordState.SUNG) {
-                        max(animatedGlow, SHAPED_SUNG_WORD_GLOW)
-                    } else {
-                        animatedGlow
-                    }
+                val glow = (wordSpring.glow * glowFactor).coerceIn(0f, 1.25f)
                 if (glow <= 0.01f) return@withNativeLyricsTransform
                 val glowColor =
-                    brightColor.copy(
-                        alpha = (glow * 0.92f * sourceAlphaMultiplier).coerceIn(0f, 1f),
+                    textColor.copy(
+                        alpha = (textColor.alpha * glow * 0.82f).coerceIn(0f, 0.92f),
                     )
                 wordGeometry.rowBands.forEach { band ->
                     val shifted = band.shift(lineOffsetX, contentOffsetY)
@@ -708,17 +696,7 @@ private fun DrawScope.drawShapedLyricsGlow(
                         return@forEachIndexed
                     }
                     val spring = graphemeSnapshots[graphemeIndex]
-                    val animatedGlow = (spring.glow * glowFactor).coerceIn(0f, 1.25f)
-                    // Once the sweep has passed a glyph, keep a lower residual halo instead
-                    // of dropping immediately to zero. The currently active glyph still owns
-                    // the much stronger spring-driven bloom above this floor.
-                    val isSungGlyph = positionMs >= graphemeGeometry.grapheme.endMs
-                    val glow =
-                        if (isSungGlyph) {
-                            max(animatedGlow, SHAPED_SUNG_GLYPH_GLOW)
-                        } else {
-                            animatedGlow
-                        }
+                    val glow = (spring.glow * glowFactor).coerceIn(0f, 1.25f)
                     if (glow <= 0.01f) return@forEachIndexed
                     val graphemeScale = 1f + (spring.scale - 1f) * bounceFactor
                     val graphemeYOffset =
@@ -728,8 +706,8 @@ private fun DrawScope.drawShapedLyricsGlow(
                         )
                     val shiftedBand = band.shift(lineOffsetX, contentOffsetY)
                     val glowColor =
-                        brightColor.copy(
-                            alpha = (glow * 0.92f * sourceAlphaMultiplier).coerceIn(0f, 1f),
+                        textColor.copy(
+                            alpha = (textColor.alpha * glow * 0.82f).coerceIn(0f, 0.92f),
                         )
 
                     withNativeLyricsTransform(

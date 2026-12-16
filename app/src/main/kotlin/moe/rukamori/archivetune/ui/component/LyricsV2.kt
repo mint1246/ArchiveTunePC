@@ -13,6 +13,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -51,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,6 +63,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,12 +88,15 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -98,9 +104,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.LocalPlayerConnection
@@ -168,6 +177,9 @@ private const val MANUAL_SCROLL_TIMEOUT_MS = 3000L
 
 /** Desktop SpicyPane focal region: upper-middle, leaving more upcoming lyrics visible. */
 private const val LYRIC_FOCAL_RATIO = 0.45f
+private const val LINE_EXIT_SETTLE_MS = 700L
+private const val GEOMETRY_PREWARM_BEHIND = 2
+private const val GEOMETRY_PREWARM_AHEAD = 6
 
 /** Sentinel entry prepended so auto-scroll has headroom above the first line. */
 private val HEAD_LYRICS_ENTRY = LyricsEntry(time = 0L, text = "")
@@ -376,61 +388,122 @@ fun LyricsV2(
     }
 
     // ── Playback position tracking ──
-    var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var playbackPositionMs by remember { mutableLongStateOf(0L) }
-    var currentLineIndex by remember { mutableIntStateOf(0) }
+    val positionState = remember(entriesWithWords) { mutableLongStateOf(0L) }
+    var currentLineIndex by remember(entriesWithWords) { mutableIntStateOf(0) }
+    var activeVocalIndices by remember(entriesWithWords) { mutableStateOf<Set<Int>>(emptySet()) }
+    var animatedVocalIndices by remember(entriesWithWords) { mutableStateOf<Set<Int>>(emptySet()) }
+    var activeInstrumentalIndices by remember(entriesWithWords) { mutableStateOf<Set<Int>>(emptySet()) }
     val latestSliderPositionProvider = rememberUpdatedState(sliderPositionProvider)
-    val activeVocalIndices =
-        remember(entriesWithWords, entryEndTimes, currentPositionMs, isSynced) {
-            if (!isSynced) {
-                emptyList()
-            } else {
-                vocalEntryIndices.filter { index ->
-                    val entry = entriesWithWords[index]
-                    currentPositionMs >= entry.time && currentPositionMs < entryEndTimes[index]
+
+    LaunchedEffect(entriesWithWords, entryEndTimes, isSynced, lyricsSyncOffset, effectiveIsPlaying) {
+        if (!isSynced || entriesWithWords.isEmpty()) return@LaunchedEffect
+        val visualClock = LyricsVisualClock()
+        var lastSamplePosition = Long.MIN_VALUE
+        val activeVocalMembership = BooleanArray(entriesWithWords.size)
+        val animatedVocalMembership = BooleanArray(entriesWithWords.size)
+        val activeInstrMembership = BooleanArray(entriesWithWords.size)
+
+        fun applyVisualPosition(visualPosition: Long) {
+            positionState.longValue = visualPosition
+            val newLineIndex = findCurrentLineIndex(entriesWithWords, visualPosition, 0L)
+            if (newLineIndex != currentLineIndex) {
+                currentLineIndex = newLineIndex
+            }
+            var activeChanged = false
+            var animatedChanged = false
+            var instrChanged = false
+            for (index in entriesWithWords.indices) {
+                val entry = entriesWithWords[index]
+                if (entry == HEAD_LYRICS_ENTRY || entry.time < 0L) continue
+                if (entry.isInstrumental) {
+                    val active = visualPosition >= entry.time && visualPosition < entry.time + entry.durationMs
+                    if (activeInstrMembership[index] != active) {
+                        activeInstrMembership[index] = active
+                        instrChanged = true
+                    }
+                } else {
+                    val endMs = entryEndTimes[index]
+                    val active = visualPosition >= entry.time && visualPosition < endMs
+                    if (activeVocalMembership[index] != active) {
+                        activeVocalMembership[index] = active
+                        activeChanged = true
+                    }
+                    val releaseEndMs =
+                        if (endMs >= Long.MAX_VALUE - LINE_EXIT_SETTLE_MS) Long.MAX_VALUE else endMs + LINE_EXIT_SETTLE_MS
+                    val animated = visualPosition >= entry.time && visualPosition < releaseEndMs
+                    if (animatedVocalMembership[index] != animated) {
+                        animatedVocalMembership[index] = animated
+                        animatedChanged = true
+                    }
+                }
+            }
+            if (activeChanged) {
+                activeVocalIndices = buildSet {
+                    activeVocalMembership.forEachIndexed { idx, active -> if (active) add(idx) }
+                }
+            }
+            if (animatedChanged) {
+                animatedVocalIndices = buildSet {
+                    animatedVocalMembership.forEachIndexed { idx, animated -> if (animated) add(idx) }
+                }
+            }
+            if (instrChanged) {
+                activeInstrumentalIndices = buildSet {
+                    activeInstrMembership.forEachIndexed { idx, active -> if (active) add(idx) }
                 }
             }
         }
 
-    LaunchedEffect(entriesWithWords, isSynced, lyricsSyncOffset) {
-        if (!isSynced || entriesWithWords.isEmpty()) return@LaunchedEffect
-        val visualClock = LyricsVisualClock()
-        var lastSamplePosition = Long.MIN_VALUE
+        fun sampleCurrentPosition(): Pair<Long, Boolean> {
+            val sliderPos = latestSliderPositionProvider.value()
+            val remote = latestRemoteDevice.value
+            val basePos =
+                sliderPos
+                    ?: remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                    ?: player.currentPosition
+            val sampledPosition = (basePos + lyricsSyncOffset.toLong()).coerceAtLeast(0L)
+            val isPlaybackRunning = (remote?.playback?.isPlaying ?: player.isPlaying) && sliderPos == null
+            return sampledPosition to isPlaybackRunning
+        }
+
+        if (!effectiveIsPlaying) {
+            while (isActive) {
+                val (sampledPosition, _) = sampleCurrentPosition()
+                if (sampledPosition != lastSamplePosition) {
+                    lastSamplePosition = sampledPosition
+                    visualClock.updateSample(sampledPosition, System.nanoTime())
+                    applyVisualPosition(sampledPosition)
+                }
+                delay(if (latestSliderPositionProvider.value() != null) 16L else 100L)
+            }
+            return@LaunchedEffect
+        }
+
         while (isActive) {
             withFrameNanos { frameNanos ->
-                val sliderPos = latestSliderPositionProvider.value()
-                val remote = latestRemoteDevice.value
-                val basePos =
-                    sliderPos
-                        ?: remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
-                        ?: player.currentPosition
-                val sampledPosition = (basePos + lyricsSyncOffset.toLong()).coerceAtLeast(0L)
+                val (sampledPosition, isPlaybackRunning) = sampleCurrentPosition()
                 val sampleNow = System.nanoTime()
                 if (sampledPosition != lastSamplePosition) {
                     lastSamplePosition = sampledPosition
                     visualClock.updateSample(sampledPosition, sampleNow)
                 }
-
-                val isPlaybackRunning = remote?.playback?.isPlaying ?: player.isPlaying
                 val visualPosition =
                     visualClock.frame(
                         frameNanos = frameNanos,
                         nowNanos = System.nanoTime(),
-                        isPlaying = isPlaybackRunning && sliderPos == null,
+                        isPlaying = isPlaybackRunning,
                     )
-                playbackPositionMs = visualPosition
-                currentPositionMs = visualPosition
-                currentLineIndex = findCurrentLineIndex(entriesWithWords, visualPosition, 0L)
+                applyVisualPosition(visualPosition)
             }
         }
     }
 
-    // ── Scroll State ──
     val listState = rememberLazyListState()
     var isManualScrolling by remember { mutableStateOf(false) }
     var lastManualScrollTime by remember { mutableLongStateOf(0L) }
     var scrollAnchorIndex by remember(entriesWithWords) { mutableIntStateOf(-1) }
     var scrollAnchorWasInterlude by remember(entriesWithWords) { mutableStateOf(false) }
+    var scrollTargetIndex by remember(entriesWithWords) { mutableIntStateOf(-1) }
 
     // Detect manual scrolling
     val nestedScrollConnection =
@@ -461,12 +534,10 @@ fun LyricsV2(
     // One newly-current vocal may stay below the pinned anchor; N+2 advances the page.
     // LazyList cannot translate the whole scene by a fractional scene index, so spring the
     // target row's measured pixel error toward the 45% focal point every frame instead.
-    LaunchedEffect(currentLineIndex, isManualScrolling, lyricsScroll, entriesWithWords, vocalEntryIndices) {
-        if (!lyricsScroll || isManualScrolling || !isSynced) return@LaunchedEffect
-        if (currentLineIndex < 0 || currentLineIndex >= entriesWithWords.size) return@LaunchedEffect
-
+    LaunchedEffect(currentLineIndex, entriesWithWords, vocalEntryIndices, isSynced) {
+        if (!isSynced || currentLineIndex !in entriesWithWords.indices) return@LaunchedEffect
         val currentEntry = entriesWithWords[currentLineIndex]
-        val targetIndex =
+        val nextTarget =
             if (currentEntry.isInstrumental) {
                 scrollAnchorWasInterlude = true
                 currentLineIndex
@@ -482,12 +553,30 @@ fun LyricsV2(
                 scrollAnchorWasInterlude = false
                 anchor
             }
+        if (nextTarget != scrollTargetIndex) {
+            scrollTargetIndex = nextTarget
+        }
+    }
+
+    LaunchedEffect(isManualScrolling, lyricsScroll, isSynced, entriesWithWords) {
+        if (!lyricsScroll || isManualScrolling || !isSynced) return@LaunchedEffect
 
         var anchorSpring: LyricsScrollAnchorSpring? = null
         var lastFrameNanos = 0L
         var settledFrames = 0
+        var lastTarget = -1
 
         while (isActive) {
+            val targetIndex = scrollTargetIndex
+            if (targetIndex !in entriesWithWords.indices) {
+                snapshotFlow { scrollTargetIndex }.first { it in entriesWithWords.indices }
+                continue
+            }
+            if (targetIndex != lastTarget) {
+                lastTarget = targetIndex
+                settledFrames = 0
+            }
+
             val scrollDelta =
                 withFrameNanos { frameNanos ->
                     val layoutInfo = listState.layoutInfo
@@ -502,8 +591,6 @@ fun LyricsV2(
                         if (targetItem != null) {
                             targetItem.offset.toDouble() + targetItem.size / 2.0 - focalOffsetPx.toDouble()
                         } else {
-                            // Keep large seeks continuous too. Estimate the off-screen target from
-                            // current row extents; the measurement self-corrects as rows enter view.
                             val spacing = layoutInfo.mainAxisItemSpacing.toDouble()
                             val averageExtent =
                                 visibleItems
@@ -535,7 +622,11 @@ fun LyricsV2(
             if (abs(scrollDelta) > 0.01f) {
                 listState.scrollBy(scrollDelta)
             }
-            if (settledFrames >= 2) break
+            if (settledFrames >= 2 && scrollTargetIndex == lastTarget) {
+                anchorSpring = null
+                lastFrameNanos = 0L
+                snapshotFlow { scrollTargetIndex }.first { it != lastTarget }
+            }
         }
     }
 
@@ -612,6 +703,55 @@ fun LyricsV2(
             return@BoxWithConstraints
         }
 
+        val headlineBaseStyle = MaterialTheme.typography.headlineMedium
+        val mainLyricTextStyle =
+            remember(headlineBaseStyle, lyricsTextSize, lyricsFontFamily) {
+                headlineBaseStyle.copy(
+                    fontSize = lyricsTextSize.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontStyle = FontStyle.Normal,
+                    lineHeight = (lyricsTextSize * 1.18f).sp,
+                    fontFamily = lyricsFontFamily ?: headlineBaseStyle.fontFamily,
+                    letterSpacing = 0.sp,
+                    textAlign = TextAlign.Center,
+                    textDirection = TextDirection.Content,
+                )
+            }
+        val density = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val rowHorizontalPaddingPx = with(density) { (12.dp + SHAPED_HORIZONTAL_OVERSCAN).roundToPx() * 2 }
+        val contentWidthPx = (constraints.maxWidth - rowHorizontalPaddingPx).coerceAtLeast(1)
+        val geometryCache =
+            remember(entriesWithWords, mainLyricTextStyle, contentWidthPx, textMeasurer) {
+                ShapedLyricsGeometryCache(
+                    measurer = textMeasurer,
+                    style = mainLyricTextStyle,
+                    exactWidthPx = contentWidthPx,
+                )
+            }
+        val headSpacerHeight = (maxHeight * LYRIC_FOCAL_RATIO - 28.dp).coerceAtLeast(120.dp)
+        val tailSpacerHeight = (maxHeight * (1f - LYRIC_FOCAL_RATIO)).coerceAtLeast(300.dp)
+
+        LaunchedEffect(entriesWithWords, entryEndTimes, isSynced, geometryCache) {
+            if (!isSynced || entriesWithWords.isEmpty()) return@LaunchedEffect
+            snapshotFlow { currentLineIndex }.collectLatest { anchor ->
+                val center = anchor.coerceIn(0, entriesWithWords.lastIndex)
+                val start = (center - GEOMETRY_PREWARM_BEHIND).coerceAtLeast(0)
+                val end = (center + GEOMETRY_PREWARM_AHEAD).coerceAtMost(entriesWithWords.lastIndex)
+                geometryCache.retainRange(start..end)
+                for (idx in start..end) {
+                    val entry = entriesWithWords[idx]
+                    if (entry == HEAD_LYRICS_ENTRY || entry.isInstrumental || entry.text.isBlank()) continue
+                    if (geometryCache.get(idx) != null) continue
+                    val timeline = LyricsTextTimelineBuilder.fromEntry(entry, entryEndTimes.getOrElse(idx) { entry.time })
+                    if (timeline.displayText.isNotBlank()) {
+                        geometryCache.getOrBuild(idx, timeline)
+                        withFrameNanos { }
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier =
@@ -635,16 +775,24 @@ fun LyricsV2(
                 },
             ) { index, item ->
                 if (item == HEAD_LYRICS_ENTRY) {
-                    Spacer(modifier = Modifier.height(120.dp))
+                    Spacer(modifier = Modifier.height(headSpacerHeight))
                     return@itemsIndexed
                 }
 
                 // ── Instrumental break icon ──
                 if (item.isInstrumental && isSynced) {
                     val startTimeMs = item.time
-                    val endTimeMs = item.time + item.durationMs
-                    val isActive = playbackPositionMs in startTimeMs until endTimeMs
-                    if (!isActive) {
+                    val isActive = index in activeInstrumentalIndices
+                    val animatedInstrHeight by animateDpAsState(
+                        targetValue = if (isActive) 64.dp else 0.dp,
+                        animationSpec =
+                            spring(
+                                dampingRatio = 0.85f,
+                                stiffness = 260f,
+                            ),
+                        label = "v2InstrumentalHeight",
+                    )
+                    if (animatedInstrHeight <= 0.5.dp) {
                         Spacer(modifier = Modifier.height(0.dp))
                         return@itemsIndexed
                     }
@@ -700,11 +848,11 @@ fun LyricsV2(
                                         if (index == 0 || (index == 1 && entriesWithWords[0] == HEAD_LYRICS_ENTRY)) {
                                             0.dp
                                         } else {
-                                            (lyricsLineSpacing * 8).dp
+                                            (lyricsLineSpacing * 4.5f).dp
                                         },
-                                    bottom = (lyricsLineSpacing * 8).dp,
+                                    bottom = (lyricsLineSpacing * 4.5f).dp,
                                 ).then(
-                                    if (lyricsLineBlur) {
+                                    if (lyricsLineBlur && animatedInstrBlur > 0.05f) {
                                         Modifier.blur(
                                             radiusX = animatedInstrBlur.dp,
                                             radiusY = animatedInstrBlur.dp,
@@ -734,10 +882,11 @@ fun LyricsV2(
                     ) {
                         InstrumentalBreakItem(
                             durationMs = item.durationMs,
-                            currentPositionMs = playbackPositionMs,
+                            positionState = positionState,
                             startTimeMs = startTimeMs,
                             textColor = textColor,
                             isPlaying = effectiveIsPlaying,
+                            height = animatedInstrHeight,
                         )
                     }
                     return@itemsIndexed
@@ -749,12 +898,7 @@ fun LyricsV2(
                 val horizontalAlignment = Alignment.CenterHorizontally
 
                 val entryEndMs = entryEndTimes.getOrElse(index) { item.time }
-                val isActive =
-                    isSynced &&
-                        !item.isInstrumental &&
-                        item.time >= 0L &&
-                        currentPositionMs >= item.time &&
-                        currentPositionMs < entryEndMs
+                val isActive = isSynced && index in activeVocalIndices
                 val isSelected = selectedIndices.contains(index)
 
                 // Overlapping vocals can be active together; focus depth follows the nearest active line.
@@ -781,11 +925,12 @@ fun LyricsV2(
 
                         else -> LyricsMotionPhysics.lineAlpha(distanceFromActive)
                     }
+                val blurBucket = distanceFromActive.coerceIn(0, 3)
                 val targetBlur =
                     if (!isSynced || isActive || (isSelectionModeActive && isSelected) || isManualScrolling) {
                         0f
                     } else {
-                        LyricsMotionPhysics.lineBlurDp(distanceFromActive)
+                        LyricsMotionPhysics.lineBlurDp(blurBucket)
                     }
                 val animatedBlur by androidx.compose.animation.core.animateFloatAsState(
                     targetValue = targetBlur,
@@ -835,11 +980,11 @@ fun LyricsV2(
                                         ) {
                                             0.dp
                                         } else {
-                                            (lyricsLineSpacing * 8).dp
+                                            (lyricsLineSpacing * 4.5f).dp
                                         },
-                                    bottom = (lyricsLineSpacing * 8).dp,
+                                    bottom = (lyricsLineSpacing * 4.5f).dp,
                                 ).then(
-                                    if (lyricsLineBlur) {
+                                    if (lyricsLineBlur && animatedBlur > 0.05f) {
                                         Modifier.blur(
                                             radiusX = animatedBlur.dp,
                                             radiusY = animatedBlur.dp,
@@ -931,19 +1076,16 @@ fun LyricsV2(
                                 remember(item, entryEndMs) {
                                     LyricsTextTimelineBuilder.fromEntry(item, entryEndMs)
                                 }
-                            val releaseEndMs =
-                                if (entryEndMs >= Long.MAX_VALUE - 700L) Long.MAX_VALUE else entryEndMs + 700L
-                            val useAnimatedRenderer =
-                                item.time >= 0L && currentPositionMs >= item.time && currentPositionMs < releaseEndMs
+                            val useAnimatedRenderer = index in animatedVocalIndices
                             if (useAnimatedRenderer) {
                                 LyricsLineV2(
+                                    lineIndex = index,
                                     mainTimeline = mainTimeline,
-                                    currentPositionMs = currentPositionMs,
+                                    positionState = positionState,
+                                    textStyle = mainLyricTextStyle,
                                     textColor = textColor,
-                                    baseFontSize = lyricsTextSize,
-                                    textAlign = textAlign,
-                                    lyricsFontFamily = lyricsFontFamily,
                                     isPlaying = effectiveIsPlaying,
+                                    geometryCache = geometryCache,
                                     // Desktop SpicyPane has fixed spring/glow tuning. Do not let
                                     // old Android-only tuning preferences distort parity mode.
                                     bounceFactor = 1f,
@@ -952,16 +1094,7 @@ fun LyricsV2(
                             } else {
                                 Text(
                                     text = item.text,
-                                    style =
-                                        MaterialTheme.typography.headlineMedium.copy(
-                                            fontSize = lyricsTextSize.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            lineHeight = (lyricsTextSize * 1.35f).sp,
-                                            fontFamily = lyricsFontFamily ?: MaterialTheme.typography.headlineMedium.fontFamily,
-                                            letterSpacing = 0.sp,
-                                            textAlign = TextAlign.Center,
-                                            textDirection = TextDirection.Content,
-                                        ),
+                                    style = mainLyricTextStyle,
                                     color = textColor,
                                     textAlign = TextAlign.Center,
                                     // ShapedLyricsLine reserves this inset while the line is in
@@ -1011,7 +1144,7 @@ fun LyricsV2(
 
             // Bottom spacer for overscroll
             item {
-                Spacer(modifier = Modifier.height(300.dp))
+                Spacer(modifier = Modifier.height(tailSpacerHeight))
             }
         }
 
@@ -1235,38 +1368,29 @@ fun LyricsV2(
 
 @Composable
 private fun LyricsLineV2(
+    lineIndex: Int,
     mainTimeline: LyricsTextTimeline,
-    currentPositionMs: Long,
+    positionState: State<Long>,
+    textStyle: TextStyle,
     textColor: Color,
-    baseFontSize: Float,
-    textAlign: TextAlign,
-    lyricsFontFamily: FontFamily?,
     isPlaying: Boolean,
+    geometryCache: ShapedLyricsGeometryCache?,
     bounceFactor: Float,
     glowFactor: Float,
 ) {
     // Shape the provider's complete line once. Like desktop CharTimeline, every provider timed
     // token may map into that authoritative text; unmatched background tokens simply disappear.
     if (mainTimeline.displayText.isNotBlank()) {
-        val mainBaseStyle = MaterialTheme.typography.headlineMedium
         ShapedLyricsLine(
+            lineIndex = lineIndex,
             timeline = mainTimeline,
-            currentPositionMs = currentPositionMs,
+            positionState = positionState,
             isPlaying = isPlaying,
-            textStyle =
-                mainBaseStyle.copy(
-                    fontSize = baseFontSize.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontStyle = FontStyle.Normal,
-                    lineHeight = (baseFontSize * 1.35f).sp,
-                    fontFamily = lyricsFontFamily ?: mainBaseStyle.fontFamily,
-                    letterSpacing = 0.sp,
-                    textAlign = textAlign,
-                    textDirection = TextDirection.Content,
-                ),
+            textStyle = textStyle,
             textColor = textColor,
             bounceFactor = bounceFactor,
             glowFactor = glowFactor,
+            geometryCache = geometryCache,
             modifier = Modifier.fillMaxWidth(),
         )
     }
@@ -1279,23 +1403,24 @@ private fun LyricsLineV2(
 @Composable
 private fun InstrumentalBreakItem(
     durationMs: Long,
-    currentPositionMs: Long,
+    positionState: State<Long>,
     startTimeMs: Long,
     textColor: Color,
     isPlaying: Boolean,
+    height: Dp = 64.dp,
 ) {
-    val latestPosition = rememberUpdatedState(currentPositionMs)
     val springState = remember(startTimeMs, durationMs) { LyricsInterludeSpringState() }
-    var frame by remember(startTimeMs, durationMs) { mutableStateOf(springState.snapshot()) }
-    val pausedPositionKey = if (isPlaying) Long.MIN_VALUE else currentPositionMs
+    val drawTick = remember(startTimeMs, durationMs) { mutableIntStateOf(0) }
 
-    LaunchedEffect(startTimeMs, durationMs, isPlaying, pausedPositionKey) {
+    LaunchedEffect(startTimeMs, durationMs, isPlaying, positionState) {
         if (!isPlaying) {
-            springState.setTarget(
-                LyricsInterludeMotion.springTarget(startTimeMs, durationMs, latestPosition.value),
-                snap = true,
-            )
-            frame = springState.snapshot()
+            snapshotFlow { positionState.value }.collect { posMs ->
+                springState.setTarget(
+                    LyricsInterludeMotion.springTarget(startTimeMs, durationMs, posMs),
+                    snap = true,
+                )
+                drawTick.intValue++
+            }
             return@LaunchedEffect
         }
 
@@ -1311,10 +1436,10 @@ private fun InstrumentalBreakItem(
                 lastFrameNanos = frameNanos
                 val dt = (elapsedNanos / 1e9).coerceIn(0.001, 0.10)
                 springState.setTarget(
-                    LyricsInterludeMotion.springTarget(startTimeMs, durationMs, latestPosition.value),
+                    LyricsInterludeMotion.springTarget(startTimeMs, durationMs, positionState.value),
                 )
                 springState.step(dt)
-                frame = springState.snapshot()
+                drawTick.intValue++
             }
         }
     }
@@ -1323,8 +1448,10 @@ private fun InstrumentalBreakItem(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .height(64.dp),
+                .height(height),
     ) {
+        drawTick.intValue
+        val frame = springState.snapshot()
         val baseRadius = 7.5.dp.toPx()
         val gap = 9.dp.toPx()
         val step = baseRadius * 2f + gap

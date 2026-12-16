@@ -80,6 +80,7 @@ import moe.rukamori.archivetune.constants.EnablePaxsenixLyricsKey
 import moe.rukamori.archivetune.constants.EnablePaxsenixMusixmatchLyricsKey
 import moe.rukamori.archivetune.constants.EnablePaxsenixSpotifyLyricsKey
 import moe.rukamori.archivetune.constants.EnableSimpMusicLyricsKey
+import moe.rukamori.archivetune.constants.EnableSpicyLyricsKey
 import moe.rukamori.archivetune.constants.EnableUnisonLyricsKey
 import moe.rukamori.archivetune.constants.EnableWebAiLyricsKey
 import moe.rukamori.archivetune.constants.EnableYouLyPlusLyricsKey
@@ -192,6 +193,7 @@ fun LyricsSettings(
             defaultValue = true,
         )
     val (enableUnisonLyrics, onEnableUnisonLyricsChange) = rememberPreference(key = EnableUnisonLyricsKey, defaultValue = true)
+    val (enableSpicyLyrics, onEnableSpicyLyricsChange) = rememberPreference(key = EnableSpicyLyricsKey, defaultValue = true)
     val (enableWebAiLyrics, onEnableWebAiLyricsChange) = rememberPreference(key = EnableWebAiLyricsKey, defaultValue = true)
     val (providerOrderStr, onProviderOrderStrChange) =
         rememberPreference(
@@ -547,6 +549,15 @@ fun LyricsSettings(
 
             item {
                 SwitchPreference(
+                    title = { Text(stringResource(R.string.enable_spicy_lyrics)) },
+                    icon = { Icon(painterResource(R.drawable.lyrics), null) },
+                    checked = enableSpicyLyrics,
+                    onCheckedChange = onEnableSpicyLyricsChange,
+                )
+            }
+
+            item {
+                SwitchPreference(
                     title = { Text(stringResource(R.string.enable_simpmusic_lyrics)) },
                     icon = { Icon(painterResource(R.drawable.lyrics), null) },
                     checked = enableSimpMusicLyrics,
@@ -732,6 +743,7 @@ private fun PreferredLyricsProvider.displayName(): String =
         PreferredLyricsProvider.PAXSENIX_SPOTIFY -> stringResource(R.string.paxsenix_spotify)
         PreferredLyricsProvider.PAXSENIX_MUSIXMATCH -> stringResource(R.string.paxsenix_musixmatch)
         PreferredLyricsProvider.UNISON -> "Unison"
+        PreferredLyricsProvider.SPICY_LYRICS -> "SpicyLyrics"
         PreferredLyricsProvider.WEB_AI -> "Web Search + AI"
     }
 

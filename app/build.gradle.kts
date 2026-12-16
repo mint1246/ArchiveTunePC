@@ -502,6 +502,7 @@ dependencies {
     implementation(project(":lyrics:paxsenix"))
     implementation(project(":lyrics:betterlyrics"))
     implementation(project(":lyrics:unison"))
+    implementation(project(":lyrics:spicylyrics"))
     implementation(project(":lyrics:youlyplus"))
     implementation(project(":lastfm"))
     implementation(project(":canvas"))
