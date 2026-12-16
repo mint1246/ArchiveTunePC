@@ -8,6 +8,11 @@
 package moe.rukamori.archivetune.chords
 
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
@@ -78,6 +83,16 @@ data class AndroidChordCqtPlan(
         check(octaves.all { octave -> octave.fftSize == AndroidChordContract.FFT_SIZE })
         check(rowOffsets.size == nBins + 1)
         check(coefficients.size == fftBins.size * 2)
+        val spectrumBins = AndroidChordContract.FFT_SIZE / 2 + 1
+        for (o in octaves) {
+            check(o.hopLength > 0) { "Invalid CQT octave hop length" }
+            check(o.binStart >= 0 && o.binCount >= 0 && o.binStart + o.binCount <= nBins)
+        }
+        for (bin in 0 until nBins) {
+            val s = rowOffsets[bin]; val e = rowOffsets[bin + 1]
+            check(s in 0..e && e <= fftBins.size) { "Invalid CQT coefficient row" }
+        }
+        for (b in fftBins) check(b in 0 until spectrumBins) { "CQT plan references FFT bin $b outside spectrum" }
     }
 
     companion object {
@@ -153,6 +168,18 @@ data class AndroidChordCqtPlan(
     }
 }
 
+private val chordDspPool =
+    Executors.newFixedThreadPool(
+        Runtime.getRuntime().availableProcessors().coerceIn(2, 6),
+        object : ThreadFactory {
+            private val counter = AtomicInteger(1)
+            override fun newThread(r: Runnable): Thread =
+                Thread(r, "ChordDsp-${counter.getAndIncrement()}").apply { isDaemon = true }
+        },
+    )
+
+private val sharedChordRealFft = AndroidChordRealFft(AndroidChordContract.FFT_SIZE)
+
 fun computeAndroidChordCqt(
     audio: FloatArray,
     plan: AndroidChordCqtPlan,
@@ -169,67 +196,135 @@ fun computeAndroidChordCqt(
         plan.octaves.minOfOrNull { octave ->
             val level = plan.earlyDownsampleCount + octave.index
             check(level in levels.indices) { "CQT octave references unavailable downsample level" }
-            check(octave.hopLength > 0) { "Invalid CQT octave hop length" }
             1 + levels[level].size / octave.hopLength
         } ?: 0
     if (frameCount == 0) return FloatArray(0)
-    val output = FloatArray(frameCount * plan.nBins)
-    val fft = AndroidChordFft(AndroidChordContract.FFT_SIZE)
-    val real = FloatArray(AndroidChordContract.FFT_SIZE)
-    val imag = FloatArray(AndroidChordContract.FFT_SIZE)
-    val spectrumBins = AndroidChordContract.FFT_SIZE / 2 + 1
 
-    for (octave in plan.octaves) {
+    val output = FloatArray(frameCount * plan.nBins)
+    val nBins = plan.nBins
+    val rowOffsets = plan.rowOffsets
+    val fftBins = plan.fftBins
+    val coeffs = plan.coefficients
+    val fftSize = AndroidChordContract.FFT_SIZE
+    val halfFft = fftSize ushr 1
+
+    val processOctave: (AndroidChordOctavePlan) -> Unit = { octave ->
         val level = levels[plan.earlyDownsampleCount + octave.index]
-        check(octave.binStart >= 0 && octave.binCount >= 0 && octave.binStart + octave.binCount <= plan.nBins)
+        val levelLen = level.size; val hop = octave.hopLength
+        val binStart = octave.binStart; val binCount = octave.binCount
+        val zRe = FloatArray(halfFft); val zIm = FloatArray(halfFft)
+        val specRe = FloatArray(halfFft + 1); val specIm = FloatArray(halfFft + 1)
+
         for (frameIndex in 0 until frameCount) {
             if (frameIndex and 0x1f == 0) cancellationCheck()
-            for (sample in 0 until AndroidChordContract.FFT_SIZE) {
-                val offset = frameIndex * octave.hopLength + sample - AndroidChordContract.FFT_SIZE / 2
-                real[sample] = if (offset in level.indices) level[offset] else 0f
-                imag[sample] = 0f
-            }
-            fft.forward(real, imag)
-            for (localBin in 0 until octave.binCount) {
-                val globalBin = octave.binStart + localBin
-                val start = plan.rowOffsets[globalBin]
-                val end = plan.rowOffsets[globalBin + 1]
-                check(start in 0..end && end <= plan.fftBins.size) { "Invalid CQT coefficient row" }
-                var sumRe = 0f
-                var sumIm = 0f
-                for (coefficientIndex in start until end) {
-                    val fftBin = plan.fftBins[coefficientIndex]
-                    check(fftBin in 0 until spectrumBins) { "CQT plan references FFT bin $fftBin outside spectrum" }
-                    val coefficientRe = plan.coefficients[coefficientIndex * 2]
-                    val coefficientIm = plan.coefficients[coefficientIndex * 2 + 1]
-                    val spectrumRe = real[fftBin]
-                    val spectrumIm = imag[fftBin]
-                    sumRe += coefficientRe * spectrumRe - coefficientIm * spectrumIm
-                    sumIm += coefficientRe * spectrumIm + coefficientIm * spectrumRe
+            val baseOffset = frameIndex * hop - halfFft
+            if (baseOffset >= 0 && baseOffset + fftSize <= levelLen) {
+                var k = 0; var s = baseOffset
+                while (k < halfFft) { zRe[k] = level[s]; zIm[k] = level[s + 1]; s += 2; k++ }
+            } else {
+                var k = 0; var s = baseOffset
+                while (k < halfFft) {
+                    zRe[k] = if (s in 0 until levelLen) level[s] else 0f
+                    val s1 = s + 1
+                    zIm[k] = if (s1 in 0 until levelLen) level[s1] else 0f
+                    s += 2; k++
                 }
-                val magnitude = sqrt(sumRe * sumRe + sumIm * sumIm)
-                output[frameIndex * plan.nBins + globalBin] = ln((magnitude + 1e-6f).toDouble()).toFloat()
+            }
+            sharedChordRealFft.forwardPacked(zRe, zIm, specRe, specIm)
+            val outBase = frameIndex * nBins + binStart
+            for (localBin in 0 until binCount) {
+                val globalBin = binStart + localBin
+                val start = rowOffsets[globalBin]; val end = rowOffsets[globalBin + 1]
+                var sumRe = 0f; var sumIm = 0f; var cIdx = start; var c2 = start shl 1
+                while (cIdx < end) {
+                    val fb = fftBins[cIdx]
+                    val cRe = coeffs[c2]; val cIm = coeffs[c2 + 1]
+                    val sRe = specRe[fb]; val sIm = specIm[fb]
+                    sumRe += cRe * sRe - cIm * sIm
+                    sumIm += cRe * sIm + cIm * sRe
+                    cIdx++; c2 += 2
+                }
+                output[outBase + localBin] = ln(sqrt(sumRe * sumRe + sumIm * sumIm) + 1e-6f)
             }
         }
+    }
+
+    val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 5)
+    if (workers >= 2 && frameCount >= 32) {
+        val futures = ArrayList<Future<*>>(plan.octaves.size - 1)
+        for (i in 1 until plan.octaves.size) {
+            val oct = plan.octaves[i]
+            futures += chordDspPool.submit(Callable { processOctave(oct) })
+        }
+        processOctave(plan.octaves[0])
+        for (f in futures) f.get()
+    } else {
+        for (oct in plan.octaves) processOctave(oct)
     }
     return output
 }
 
 internal fun downsampleAndroidChord(input: FloatArray, plan: AndroidChordCqtPlan): FloatArray {
-    val outputCount = (input.size + 1) / 2
+    val inputSize = input.size
+    val outputCount = (inputSize + 1) / 2
     val delay = (plan.tapCount - 1) / 2
     val gain = sqrt(2f)
-    return FloatArray(outputCount) { outputIndex ->
-        val center = outputIndex * 2
-        var sum = 0f
-        for (tap in 0 until plan.tapCount) {
-            val source = center + tap - delay
-            if (source !in input.indices) continue
-            val distance = abs(tap - delay)
-            sum += input[source] * plan.downsampleHalfCoefficients[distance]
+    val half = plan.downsampleHalfCoefficients
+    val h0 = half[0]
+    val out = FloatArray(outputCount)
+
+    val computeRange: (Int, Int) -> Unit = { from, until ->
+        val safeStart = ((delay + 1) / 2).coerceIn(from, until)
+        val safeEnd = ((inputSize - 1 - delay) / 2 + 1).coerceIn(safeStart, until)
+        for (oi in from until safeStart) {
+            val center = oi shl 1
+            var sum = if (center < inputSize) input[center] * h0 else 0f
+            for (d in 1..delay) {
+                var pair = 0f
+                val l = center - d; if (l >= 0) pair += input[l]
+                val r = center + d; if (r < inputSize) pair += input[r]
+                sum += pair * half[d]
+            }
+            out[oi] = sum * gain
         }
-        sum * gain
+        for (oi in safeStart until safeEnd) {
+            val center = oi shl 1
+            var sum = input[center] * h0
+            var d = 1
+            while (d <= delay) {
+                sum += (input[center - d] + input[center + d]) * half[d]
+                d++
+            }
+            out[oi] = sum * gain
+        }
+        for (oi in safeEnd until until) {
+            val center = oi shl 1
+            var sum = if (center < inputSize) input[center] * h0 else 0f
+            for (d in 1..delay) {
+                var pair = 0f
+                val l = center - d; if (l >= 0) pair += input[l]
+                val r = center + d; if (r < inputSize) pair += input[r]
+                sum += pair * half[d]
+            }
+            out[oi] = sum * gain
+        }
     }
+
+    val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 5)
+    if (workers >= 2 && outputCount >= 4096) {
+        val chunk = (outputCount + workers - 1) / workers
+        val futures = ArrayList<Future<*>>(workers - 1)
+        for (w in 1 until workers) {
+            val from = w * chunk
+            val until = minOf(outputCount, from + chunk)
+            if (from < until) futures += chordDspPool.submit(Callable { computeRange(from, until) })
+        }
+        computeRange(0, minOf(outputCount, chunk))
+        for (f in futures) f.get()
+    } else {
+        computeRange(0, outputCount)
+    }
+    return out
 }
 
 fun smoothAndroidChordArgmax(
@@ -240,25 +335,40 @@ fun smoothAndroidChordArgmax(
     val sequenceLength = AndroidChordModelSpec.SEQUENCE_LENGTH
     val classes = AndroidChordModelSpec.OUTPUT_CLASSES
     require(logits.size == windowCount * sequenceLength * classes) { "Invalid chord logits buffer" }
-    return IntArray(frameCount) { frameIndex ->
-        val window = frameIndex / sequenceLength
-        val local = frameIndex % sequenceLength
-        var bestClass = 0
-        var bestValue = Float.NEGATIVE_INFINITY
-        for (clazz in 0 until classes) {
-            var total = 0f
-            for (offset in -4..4) {
-                val neighbor = local + offset
-                if (neighbor !in 0 until sequenceLength) continue
-                total += logits[(window * sequenceLength + neighbor) * classes + clazz]
-            }
-            if (total > bestValue) {
-                bestValue = total
-                bestClass = clazz
-            }
+    val out = IntArray(frameCount)
+    val running = FloatArray(classes)
+    for (window in 0 until windowCount) {
+        val winStart = window * sequenceLength
+        if (winStart >= frameCount) break
+        val localCount = minOf(frameCount, winStart + sequenceLength) - winStart
+        val winBase = window * sequenceLength * classes
+        running.fill(0f)
+        for (n in 0..minOf(4, sequenceLength - 1)) {
+            val row = winBase + n * classes
+            for (c in 0 until classes) running[c] += logits[row + c]
         }
-        bestClass
+        for (local in 0 until localCount) {
+            if (local > 0) {
+                val rem = local - 5
+                if (rem >= 0) {
+                    val row = winBase + rem * classes
+                    for (c in 0 until classes) running[c] -= logits[row + c]
+                }
+                val add = local + 4
+                if (add < sequenceLength) {
+                    val row = winBase + add * classes
+                    for (c in 0 until classes) running[c] += logits[row + c]
+                }
+            }
+            var bestClass = 0; var bestVal = running[0]
+            for (c in 1 until classes) {
+                val v = running[c]
+                if (v > bestVal) { bestVal = v; bestClass = c }
+            }
+            out[winStart + local] = bestClass
+        }
     }
+    return out
 }
 
 fun androidChordPredictionsToEvents(
@@ -347,55 +457,62 @@ internal fun prettyAndroidChord(raw: String): String {
 internal fun androidChordFrameToMs(frame: Int): Long =
     frame.toLong() * AndroidChordContract.HOP_LENGTH * 1_000L / AndroidChordModelSpec.SAMPLE_RATE
 
-private class AndroidChordFft(private val size: Int) {
-    private val twiddleReal = FloatArray(size / 2) { index -> cos(2.0 * PI * index / size).toFloat() }
-    private val twiddleImag = FloatArray(size / 2) { index -> (-sin(2.0 * PI * index / size)).toFloat() }
-
-    init {
-        require(size > 0 && size and (size - 1) == 0)
+private class AndroidChordRealFft(size: Int) {
+    private val half = size ushr 1
+    private val cosHalf = FloatArray(half / 2 + 1) { k -> cos(2.0 * PI * k / size).toFloat() }
+    private val sinHalf = FloatArray(half / 2 + 1) { k -> sin(2.0 * PI * k / size).toFloat() }
+    private val twR = FloatArray(half / 2) { i -> cos(2.0 * PI * i / half).toFloat() }
+    private val twI = FloatArray(half / 2) { i -> (-sin(2.0 * PI * i / half)).toFloat() }
+    private val bitRev = IntArray(half).also { t ->
+        var j = 0
+        for (i in 1 until half) {
+            var bit = half ushr 1
+            while (j and bit != 0) { j = j xor bit; bit = bit ushr 1 }
+            j = j xor bit; t[i] = j
+        }
     }
 
-    fun forward(real: FloatArray, imag: FloatArray) {
-        require(real.size == size && imag.size == size)
-        var j = 0
-        for (i in 1 until size) {
-            var bit = size ushr 1
-            while (j and bit != 0) {
-                j = j xor bit
-                bit = bit ushr 1
-            }
-            j = j xor bit
+    fun forwardPacked(zRe: FloatArray, zIm: FloatArray, outRe: FloatArray, outIm: FloatArray) {
+        val rev = bitRev
+        for (i in 1 until half) {
+            val j = rev[i]
             if (i < j) {
-                val re = real[i]
-                real[i] = real[j]
-                real[j] = re
-                val im = imag[i]
-                imag[i] = imag[j]
-                imag[j] = im
+                val tr = zRe[i]; zRe[i] = zRe[j]; zRe[j] = tr
+                val ti = zIm[i]; zIm[i] = zIm[j]; zIm[j] = ti
             }
         }
         var length = 2
-        while (length <= size) {
-            val half = length / 2
-            val step = size / length
-            var base = 0
-            while (base < size) {
-                for (offset in 0 until half) {
-                    val twiddle = offset * step
-                    val wr = twiddleReal[twiddle]
-                    val wi = twiddleImag[twiddle]
-                    val odd = base + offset + half
-                    val even = base + offset
-                    val tr = wr * real[odd] - wi * imag[odd]
-                    val ti = wr * imag[odd] + wi * real[odd]
-                    real[odd] = real[even] - tr
-                    imag[odd] = imag[even] - ti
-                    real[even] += tr
-                    imag[even] += ti
+        while (length <= half) {
+            val h = length ushr 1; val step = half / length; var base = 0
+            while (base < half) {
+                var twIdx = 0
+                for (offset in 0 until h) {
+                    val wr = twR[twIdx]; val wi = twI[twIdx]
+                    val even = base + offset; val odd = even + h
+                    val or = zRe[odd]; val oi = zIm[odd]
+                    val tr = wr * or - wi * oi; val ti = wr * oi + wi * or
+                    val er = zRe[even]; val ei = zIm[even]
+                    zRe[odd] = er - tr; zIm[odd] = ei - ti
+                    zRe[even] = er + tr; zIm[even] = ei + ti
+                    twIdx += step
                 }
                 base += length
             }
             length = length shl 1
+        }
+        val z0r = zRe[0]; val z0i = zIm[0]
+        outRe[0] = z0r + z0i; outIm[0] = 0f
+        outRe[half] = z0r - z0i; outIm[half] = 0f
+        val quarter = half ushr 1
+        for (k in 1..quarter) {
+            val mk = half - k
+            val zkr = zRe[k]; val zki = zIm[k]; val zmkr = zRe[mk]; val zmki = zIm[mk]
+            val ar = 0.5f * (zkr + zmkr); val ai = 0.5f * (zki - zmki)
+            val br = 0.5f * (zki + zmki); val bi = -0.5f * (zkr - zmkr)
+            val c = cosHalf[k]; val s = -sinHalf[k]
+            val tr = c * br - s * bi; val ti = c * bi + s * br
+            outRe[k] = ar + tr; outIm[k] = ai + ti
+            outRe[mk] = ar - tr; outIm[mk] = -ai + ti
         }
     }
 }

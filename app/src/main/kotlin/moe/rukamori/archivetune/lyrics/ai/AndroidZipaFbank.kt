@@ -180,10 +180,14 @@ object AndroidZipaFbank {
         val n = audio.size
         val halfWin = FRAME_LEN / 2
 
+        val halfFft = FFT_SIZE ushr 1
         val frame = FloatArray(FRAME_LEN)
-        val real = FloatArray(FFT_SIZE)
-        val imag = FloatArray(FFT_SIZE)
-        val power = FloatArray(FFT_SIZE / 2 + 1)
+        val zRe = FloatArray(halfFft)
+        val zIm = FloatArray(halfFft)
+        val specRe = FloatArray(halfFft + 1)
+        val specIm = FloatArray(halfFft + 1)
+        val power = FloatArray(halfFft + 1)
+        val invFrameLen = 1f / FRAME_LEN.toFloat()
 
         for (f in startFrame until endFrame) {
             if ((f and 0xFF) == 0) onCheckActive()
@@ -200,39 +204,43 @@ object AndroidZipaFbank {
             } else {
                 for (i in 0 until FRAME_LEN) {
                     var idx = start + i
-                    if (idx < 0) {
-                        idx = (-idx).coerceAtMost(n - 1)
-                    } else if (idx >= n) {
-                        idx = (2 * n - 1 - idx).coerceIn(0, n - 1)
-                    }
+                    if (idx < 0) idx = (-idx).coerceAtMost(n - 1)
+                    else if (idx >= n) idx = (2 * n - 1 - idx).coerceIn(0, n - 1)
                     val v = audio[idx]
                     frame[i] = v
                     mean += v
                 }
             }
-            mean /= FRAME_LEN.toFloat()
+            mean *= invFrameLen
 
-            // Remove DC offset + preemphasis + Povey window
             var prev = frame[0] - mean
-            real[0] = (prev - PREEMPH * prev) * window[0]
-            imag[0] = 0f
-            for (i in 1 until FRAME_LEN) {
-                val cur = frame[i] - mean
-                real[i] = (cur - PREEMPH * prev) * window[i]
-                imag[i] = 0f
-                prev = cur
+            zRe[0] = (prev - PREEMPH * prev) * window[0]
+            var cur1 = frame[1] - mean
+            zIm[0] = (cur1 - PREEMPH * prev) * window[1]
+            prev = cur1
+            val halfFrame = FRAME_LEN ushr 1
+            var k = 1
+            while (k < halfFrame) {
+                val i0 = k shl 1
+                val c0 = frame[i0] - mean
+                zRe[k] = (c0 - PREEMPH * prev) * window[i0]
+                val c1 = frame[i0 + 1] - mean
+                zIm[k] = (c1 - PREEMPH * c0) * window[i0 + 1]
+                prev = c1
+                k++
             }
-            for (i in FRAME_LEN until FFT_SIZE) {
-                real[i] = 0f
-                imag[i] = 0f
+            while (k < halfFft) {
+                zRe[k] = 0f
+                zIm[k] = 0f
+                k++
             }
 
-            fft512InPlace(real, imag)
+            realFft512(zRe, zIm, specRe, specIm)
 
-            for (k in 0..FFT_SIZE / 2) {
-                val re = real[k]
-                val im = imag[k]
-                power[k] = re * re + im * im
+            for (bin in 0..halfFft) {
+                val re = specRe[bin]
+                val im = specIm[bin]
+                power[bin] = re * re + im * im
             }
 
             val dstBase = f * NUM_BINS
@@ -244,7 +252,7 @@ object AndroidZipaFbank {
                 for (j in bins.indices) {
                     energy += weights[j] * power[bins[j]]
                 }
-                features[dstBase + m] = ln(energy.coerceAtLeast(LOG_FLOOR).toDouble()).toFloat()
+                features[dstBase + m] = ln(energy.coerceAtLeast(LOG_FLOOR))
             }
         }
     }
@@ -252,48 +260,61 @@ object AndroidZipaFbank {
     private fun hzToMel(hz: Float): Float =
         (1127.0 * ln(1.0 + hz.toDouble() / 700.0)).toFloat()
 
-    /** Standard Cooley-Tukey iterative radix-2 FFT for N = 512. */
-    private fun fft512InPlace(real: FloatArray, imag: FloatArray) {
-        val rev = bitReverse512
-        for (i in 0 until FFT_SIZE) {
+    private val bitReverse256 = IntArray(256).also { t ->
+        var j = 0
+        for (i in 1 until 256) {
+            var bit = 128
+            while (j and bit != 0) { j = j xor bit; bit = bit ushr 1 }
+            j = j xor bit; t[i] = j
+        }
+    }
+    private val cosTable256 = FloatArray(128) { i -> kotlin.math.cos(2.0 * Math.PI * i / 256.0).toFloat() }
+    private val sinTable256 = FloatArray(128) { i -> (-kotlin.math.sin(2.0 * Math.PI * i / 256.0)).toFloat() }
+    private val cosUnpack512 = FloatArray(129) { i -> kotlin.math.cos(2.0 * Math.PI * i / 512.0).toFloat() }
+    private val sinUnpack512 = FloatArray(129) { i -> kotlin.math.sin(2.0 * Math.PI * i / 512.0).toFloat() }
+
+    /** Half-size Real FFT for N = 512 using a 256-point complex FFT. */
+    private fun realFft512(zRe: FloatArray, zIm: FloatArray, outRe: FloatArray, outIm: FloatArray) {
+        val rev = bitReverse256
+        for (i in 1 until 256) {
             val j = rev[i]
             if (i < j) {
-                val tr = real[i]
-                real[i] = real[j]
-                real[j] = tr
-                val ti = imag[i]
-                imag[i] = imag[j]
-                imag[j] = ti
+                val tr = zRe[i]; zRe[i] = zRe[j]; zRe[j] = tr
+                val ti = zIm[i]; zIm[i] = zIm[j]; zIm[j] = ti
             }
         }
-
-        val cosT = cosTable512
-        val sinT = sinTable512
+        val twR = cosTable256; val twI = sinTable256
         var len = 2
-        while (len <= FFT_SIZE) {
-            val halfLen = len ushr 1
-            val step = FFT_SIZE / len
-            var i = 0
-            while (i < FFT_SIZE) {
+        while (len <= 256) {
+            val halfLen = len ushr 1; val step = 256 / len; var i = 0
+            while (i < 256) {
                 var twIdx = 0
                 for (j in 0 until halfLen) {
-                    val uRe = real[i + j]
-                    val uIm = imag[i + j]
-                    val wr = cosT[twIdx]
-                    val wi = sinT[twIdx]
-                    val vRe0 = real[i + j + halfLen]
-                    val vIm0 = imag[i + j + halfLen]
-                    val vRe = vRe0 * wr - vIm0 * wi
-                    val vIm = vRe0 * wi + vIm0 * wr
-                    real[i + j] = uRe + vRe
-                    imag[i + j] = uIm + vIm
-                    real[i + j + halfLen] = uRe - vRe
-                    imag[i + j + halfLen] = uIm - vIm
+                    val wr = twR[twIdx]; val wi = twI[twIdx]
+                    val even = i + j; val odd = even + halfLen
+                    val or = zRe[odd]; val oi = zIm[odd]
+                    val vr = or * wr - oi * wi; val vi = or * wi + oi * wr
+                    val ur = zRe[even]; val ui = zIm[even]
+                    zRe[odd] = ur - vr; zIm[odd] = ui - vi
+                    zRe[even] = ur + vr; zIm[even] = ui + vi
                     twIdx += step
                 }
                 i += len
             }
             len = len shl 1
+        }
+        val z0r = zRe[0]; val z0i = zIm[0]
+        outRe[0] = z0r + z0i; outIm[0] = 0f
+        outRe[256] = z0r - z0i; outIm[256] = 0f
+        for (k in 1..128) {
+            val mk = 256 - k
+            val zkr = zRe[k]; val zki = zIm[k]; val zmkr = zRe[mk]; val zmki = zIm[mk]
+            val ar = 0.5f * (zkr + zmkr); val ai = 0.5f * (zki - zmki)
+            val br = 0.5f * (zki + zmki); val bi = -0.5f * (zkr - zmkr)
+            val c = cosUnpack512[k]; val s = -sinUnpack512[k]
+            val tr = c * br - s * bi; val ti = c * bi + s * br
+            outRe[k] = ar + tr; outIm[k] = ai + ti
+            outRe[mk] = ar - tr; outIm[mk] = -ai + ti
         }
     }
 }

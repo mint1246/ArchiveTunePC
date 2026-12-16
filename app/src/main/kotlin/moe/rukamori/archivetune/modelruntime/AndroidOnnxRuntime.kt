@@ -19,6 +19,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import java.io.File
 import java.util.EnumSet
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -103,7 +104,7 @@ class AndroidOnnxRuntime(
     fun createAcceleratedSession(
         model: File,
         contract: AndroidOnnxModelContract? = null,
-        enableArenaAndThreads: Boolean = false,
+        enableArenaAndThreads: Boolean = true,
     ): AndroidOnnxSession {
         require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
         val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
@@ -119,8 +120,19 @@ class AndroidOnnxRuntime(
             }
         val attempts = mutableListOf<AndroidOnnxProviderAttempt>()
         val totalStarted = System.nanoTime()
-        for (allowDefaultCpuFallback in listOf(false, true)) {
-            for (provider in providerOrder()) {
+        val cacheKey = "${model.absolutePath}:${model.length()}"
+        val cachedChoice = selectedProviderCache[cacheKey]
+        val candidatePairs =
+            buildList {
+                if (cachedChoice != null) add(cachedChoice)
+                for (allowCpu in listOf(false, true)) {
+                    for (prov in providerOrder()) {
+                        val pair = prov to allowCpu
+                        if (pair != cachedChoice) add(pair)
+                    }
+                }
+            }
+        for ((provider, allowDefaultCpuFallback) in candidatePairs) {
                 val ortProvider = provider.ortProvider()
                 val platformReason = provider.platformRejectionReason(abi, Build.VERSION.SDK_INT, hasVulkan11)
                 val providerPackaged =
@@ -176,6 +188,7 @@ class AndroidOnnxRuntime(
                         )
                     _diagnostics.value = diagnostics
                     Timber.tag(LOG_TAG).i("provider selected in %d ms: %s", diagnostics.sessionCreateMs, diagnostics.summary())
+                    selectedProviderCache[cacheKey] = provider to allowDefaultCpuFallback
                     return AndroidOnnxSession(session, diagnostics)
                 } catch (error: Throwable) {
                     val fallbackSuffix =
@@ -196,7 +209,6 @@ class AndroidOnnxRuntime(
                 } finally {
                     options.close()
                 }
-            }
         }
         val diagnostics = publishDiagnostics(environment.version, abi, availableProviderNames, attempts, null, totalStarted)
         throw AndroidOnnxNoAcceleratorException(diagnostics)
@@ -212,30 +224,18 @@ class AndroidOnnxRuntime(
     fun createQuantizedCpuSession(
         model: File,
         contract: AndroidOnnxModelContract? = null,
-        maxThreads: Int = 4,
+        maxThreads: Int = 6,
     ): AndroidOnnxSession {
         require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
         val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
         val environment = OrtEnvironment.getEnvironment()
         val available = OrtEnvironment.getAvailableProviders()
         val availableNames = available.map(OrtProvider::name).toSet()
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, maxThreads.coerceAtLeast(2))
+        val threads = optimalComputeThreads(maxCap = maxThreads.coerceAtLeast(2))
         val started = System.nanoTime()
-        val options = OrtSession.SessionOptions()
+        val hasXnnpack = OrtProvider.XNNPACK in available
+        val session = createCpuSessionWithOptCache(environment, model, threads, hasXnnpack)
         try {
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-            options.setMemoryPatternOptimization(true)
-            options.setCPUArenaAllocator(true)
-            options.setInterOpNumThreads(1)
-            options.setIntraOpNumThreads(threads)
-            options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
-            val hasXnnpack = OrtProvider.XNNPACK in available
-            if (hasXnnpack) {
-                runCatching {
-                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                }
-            }
-            val session = environment.createSession(model.absolutePath, options)
             val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
             val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
             if (missingInputs.isNotEmpty() || missingOutputs.isNotEmpty()) {
@@ -249,7 +249,7 @@ class AndroidOnnxRuntime(
                     provider = selected,
                     available = hasXnnpack,
                     selected = true,
-                    message = "loaded quantized CPU (${if (hasXnnpack) "XNNPACK+MLAS" else "MLAS"}, threads=$threads, BASIC_OPT)",
+                    message = "loaded quantized CPU (${if (hasXnnpack) "XNNPACK+MLAS" else "MLAS"}, threads=$threads, ALL_OPT)",
                     durationMs = durationMs,
                 )
             val diagnostics =
@@ -264,15 +264,12 @@ class AndroidOnnxRuntime(
             _diagnostics.value = diagnostics
             Timber.tag(LOG_TAG).i("quantized CPU session ready in %d ms: %s", durationMs, diagnostics.summary())
             return AndroidOnnxSession(session, diagnostics)
-        } finally {
-            options.close()
+        } catch (t: Throwable) {
+            runCatching { session.close() }
+            throw t
         }
     }
 
-    /**
-     * Lightweight CPU/XNNPACK session for small auxiliary models (e.g. Mini-Jev link scorer and
-     * ReNikud Hebrew G2P) where GPU shader compilation would cost more than the entire inference.
-     */
     fun createFastCpuSession(
         model: File,
         contract: AndroidOnnxModelContract? = null,
@@ -280,30 +277,77 @@ class AndroidOnnxRuntime(
         require(model.isFile) { "ONNX model does not exist: ${model.absolutePath}" }
         val environment = OrtEnvironment.getEnvironment()
         val available = OrtEnvironment.getAvailableProviders()
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        val options = OrtSession.SessionOptions()
-        try {
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-            options.setMemoryPatternOptimization(true)
-            options.setCPUArenaAllocator(true)
-            options.setInterOpNumThreads(1)
-            options.setIntraOpNumThreads(threads)
-            options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
-            if (OrtProvider.XNNPACK in available) {
+        val threads = optimalComputeThreads(maxCap = 6)
+        val session = createCpuSessionWithOptCache(environment, model, threads, OrtProvider.XNNPACK in available)
+        val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
+        val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
+        if (missingInputs.isNotEmpty() || missingOutputs.isNotEmpty()) {
+            session.close()
+            error("Unexpected ONNX graph contract; missing inputs=$missingInputs outputs=$missingOutputs")
+        }
+        return session
+    }
+
+    private fun createCpuSessionWithOptCache(
+        environment: OrtEnvironment,
+        model: File,
+        threads: Int,
+        hasXnnpack: Boolean,
+    ): OrtSession {
+        val cacheDir = appContext?.cacheDir?.let { File(it, "ort-opt") }
+        val optFile =
+            cacheDir?.let { dir ->
+                val ver = (environment.version ?: "ort").replace(Regex("[^A-Za-z0-9._-]"), "_")
+                File(dir, "${model.name}_${model.length()}_${model.lastModified()}_$ver.opt.onnx")
+            }
+        if (optFile != null && optFile.isFile && optFile.length() > 0L) {
+            val cachedSession =
                 runCatching {
-                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                    OrtSession.SessionOptions().use { opts ->
+                        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                        opts.setMemoryPatternOptimization(true)
+                        opts.setCPUArenaAllocator(true)
+                        opts.setInterOpNumThreads(1)
+                        opts.setIntraOpNumThreads(threads)
+                        opts.addConfigEntry(INTRA_OP_SPINNING_KEY, "1")
+                        if (hasXnnpack) {
+                            runCatching { opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
+                        }
+                        environment.createSession(optFile.absolutePath, opts)
+                    }
+                }.onFailure {
+                    runCatching { optFile.delete() }
+                }.getOrNull()
+            if (cachedSession != null) return cachedSession
+        }
+
+        val tmpFile =
+            if (optFile != null && cacheDir != null) {
+                runCatching { cacheDir.mkdirs() }
+                File(cacheDir, "${optFile.name}.${System.nanoTime()}.tmp")
+            } else {
+                null
+            }
+        return OrtSession.SessionOptions().use { opts ->
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            opts.setMemoryPatternOptimization(true)
+            opts.setCPUArenaAllocator(true)
+            opts.setInterOpNumThreads(1)
+            opts.setIntraOpNumThreads(threads)
+            opts.addConfigEntry(INTRA_OP_SPINNING_KEY, "1")
+            if (tmpFile != null) {
+                runCatching { opts.setOptimizedModelFilePath(tmpFile.absolutePath) }
+            }
+            if (hasXnnpack) {
+                runCatching { opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
+            }
+            environment.createSession(model.absolutePath, opts).also {
+                if (tmpFile != null && optFile != null && tmpFile.isFile && tmpFile.length() > 0L) {
+                    if (!tmpFile.renameTo(optFile)) runCatching { tmpFile.delete() }
+                } else {
+                    runCatching { tmpFile?.delete() }
                 }
             }
-            val session = environment.createSession(model.absolutePath, options)
-            val missingInputs = contract?.expectedInputs.orEmpty() - session.inputNames
-            val missingOutputs = contract?.expectedOutputs.orEmpty() - session.outputNames
-            if (missingInputs.isNotEmpty() || missingOutputs.isNotEmpty()) {
-                session.close()
-                error("Unexpected ONNX graph contract; missing inputs=$missingInputs outputs=$missingOutputs")
-            }
-            return session
-        } finally {
-            options.close()
         }
     }
 
@@ -329,18 +373,14 @@ class AndroidOnnxRuntime(
         allowDefaultCpuFallback: Boolean,
         enableArenaAndThreads: Boolean,
     ) {
+        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         options.setMemoryPatternOptimization(enableArenaAndThreads)
         options.setCPUArenaAllocator(enableArenaAndThreads)
         options.setInterOpNumThreads(1)
-        val intraThreads =
-            if (enableArenaAndThreads) {
-                Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            } else {
-                1
-            }
+        val intraThreads = if (enableArenaAndThreads) optimalComputeThreads(maxCap = 6) else 1
         options.setIntraOpNumThreads(intraThreads)
         if (!allowDefaultCpuFallback) options.addConfigEntry(DISABLE_CPU_FALLBACK_KEY, "1")
-        options.addConfigEntry(INTRA_OP_SPINNING_KEY, "0")
+        options.addConfigEntry(INTRA_OP_SPINNING_KEY, if (enableArenaAndThreads) "1" else "0")
     }
 
     private fun configureProvider(
@@ -388,7 +428,7 @@ class AndroidOnnxRuntime(
             AndroidOnnxProvider.XNNPACK ->
                 options.addXnnpack(
                     mapOf(
-                        "intra_op_num_threads" to Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
+                        "intra_op_num_threads" to optimalComputeThreads(maxCap = 6).toString(),
                     ),
                 )
         }
@@ -403,6 +443,35 @@ class AndroidOnnxRuntime(
         const val INTRA_OP_SPINNING_KEY = "session.intra_op.allow_spinning"
 
         private val webGpuPluginAttempted = AtomicBoolean(false)
+        private val selectedProviderCache = ConcurrentHashMap<String, Pair<AndroidOnnxProvider, Boolean>>()
+        private val detectedPerformanceCores: Int by lazy { detectPerformanceCoreCount() }
+
+        fun optimalComputeThreads(maxCap: Int = 6): Int =
+            detectedPerformanceCores.coerceIn(2, maxCap.coerceAtLeast(2))
+
+        private fun detectPerformanceCoreCount(): Int {
+            val total = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+            val freqs =
+                runCatching {
+                    (0 until total).mapNotNull { cpu ->
+                        File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq")
+                            .takeIf(File::isFile)
+                            ?.readText()
+                            ?.trim()
+                            ?.toLongOrNull()
+                    }
+                }.getOrDefault(emptyList())
+            if (freqs.size == total) {
+                val peak = freqs.maxOrNull() ?: 0L
+                val min = freqs.minOrNull() ?: 0L
+                if (peak > min && peak > 0L) {
+                    val threshold = (peak * 0.80).toLong()
+                    val bigCores = freqs.count { it >= threshold }
+                    if (bigCores in 2..total) return bigCores
+                }
+            }
+            return (total - 2).coerceIn(2, 6)
+        }
 
         private val _diagnostics =
             MutableStateFlow(

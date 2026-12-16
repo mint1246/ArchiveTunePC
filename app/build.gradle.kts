@@ -530,6 +530,8 @@ dependencies {
     // Local JVM tests exercise JSON parsing rather than Android stub methods.
     testImplementation(libs.json)
     testImplementation(libs.turbine)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
     implementation(libs.translator)
     implementation("androidx.lifecycle:lifecycle-process:2.11.0")
     implementation("androidx.compose.material3.adaptive:adaptive:1.3.0-rc01")

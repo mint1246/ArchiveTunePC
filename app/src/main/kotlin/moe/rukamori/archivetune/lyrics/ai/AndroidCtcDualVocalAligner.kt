@@ -56,7 +56,7 @@ data class ZipaWindowedOutput(
 object AndroidCtcDualVocalAligner {
     const val WINDOW_FRAMES = 1000 // 10.0 s at 10ms/frame
     const val OVERLAP_FRAMES = 200 // 2.0 s overlap
-    const val DEFAULT_BATCH_SIZE = 2 // optimal per-window throughput on ARM64 XNNPACK with frequent UI/cancel yields
+    const val DEFAULT_BATCH_SIZE = 4 // optimal per-window throughput on ARM64 XNNPACK big cores
     private const val NEG_INF_THRESHOLD = -1e30f
 
     fun stripNonSungSectionTags(line: String): String? {
@@ -437,26 +437,59 @@ object AndroidCtcDualVocalAligner {
                 s = 2
             }
 
-            while (s <= sMax) {
-                var best = prev[s] + stayPenalties[s]
+            val blankLp = logProbs[rowBase]
+            // Align to even (blank) state first if s is odd
+            if ((s and 1) == 1 && s <= sMax) {
+                var best = prev[s]
                 var step: Byte = 0
                 val p1 = prev[s - 1]
-                if (p1 > best) {
-                    best = p1
-                    step = 1
-                }
+                if (p1 > best) { best = p1; step = 1 }
                 if (canSkip[s]) {
                     val p2 = prev[s - 2]
-                    if (p2 > best) {
-                        best = p2
-                        step = 2
-                    }
+                    if (p2 > best) { best = p2; step = 2 }
                 }
                 if (best > NEG_INF_THRESHOLD) {
                     curr[s] = best + logProbs[rowBase + states[s]]
                     back[bpBase + s] = step
                 }
                 s++
+            }
+            // Main unrolled loop: even s (blank: canSkip=false, emit=blankLp) + odd s+1 (token: stayPenalty=0)
+            while (s + 1 <= sMax) {
+                // Even state s (blank)
+                var bestB = prev[s] + stayPenalties[s]
+                var stepB: Byte = 0
+                val prevTokBefore = prev[s - 1]
+                if (prevTokBefore > bestB) { bestB = prevTokBefore; stepB = 1 }
+                if (bestB > NEG_INF_THRESHOLD) {
+                    curr[s] = bestB + blankLp
+                    back[bpBase + s] = stepB
+                }
+                // Odd state s + 1 (token)
+                val sOdd = s + 1
+                var bestT = prev[sOdd]
+                var stepT: Byte = 0
+                val p1 = prev[s]
+                if (p1 > bestT) { bestT = p1; stepT = 1 }
+                if (canSkip[sOdd]) {
+                    val p2 = prevTokBefore
+                    if (p2 > bestT) { bestT = p2; stepT = 2 }
+                }
+                if (bestT > NEG_INF_THRESHOLD) {
+                    curr[sOdd] = bestT + logProbs[rowBase + states[sOdd]]
+                    back[bpBase + sOdd] = stepT
+                }
+                s += 2
+            }
+            if (s == sMax) {
+                var bestB = prev[s] + stayPenalties[s]
+                var stepB: Byte = 0
+                val p1 = prev[s - 1]
+                if (p1 > bestB) { bestB = p1; stepB = 1 }
+                if (bestB > NEG_INF_THRESHOLD) {
+                    curr[s] = bestB + blankLp
+                    back[bpBase + s] = stepB
+                }
             }
             val tmp = prev
             prev = curr

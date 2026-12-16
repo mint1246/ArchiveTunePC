@@ -20,6 +20,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.modelruntime.AndroidOnnxModelContract
 import moe.rukamori.archivetune.modelruntime.AndroidOnnxRuntime
@@ -181,25 +183,26 @@ class AndroidMmBertLyricsClassifier(
         }
         val bundle = modelStore.ensureBundle(AndroidLyricsAiModels.LYRICS_EXTRACTOR)
         currentCoroutineContext().ensureActive()
-        val loadedTok = existingTokenizer ?: withContext(Dispatchers.IO) {
-            withReducedComputePriority {
-                AndroidGemmaBpeTokenizer.fromFile(bundle.asset("tokenizer"))
+        val (loadedTok, loadedSession) =
+            coroutineScope {
+                val tokDeferred =
+                    async(Dispatchers.IO) {
+                        existingTokenizer ?: AndroidGemmaBpeTokenizer.fromFile(bundle.asset("tokenizer")).also { tokenizer = it }
+                    }
+                val sessDeferred =
+                    async(Dispatchers.Default) {
+                        existingSession ?: runtime.createQuantizedCpuSession(
+                            model = bundle.model,
+                            contract =
+                                AndroidOnnxModelContract(
+                                    expectedInputs = setOf("input_ids", "attention_mask"),
+                                    expectedOutputs = setOf("logits"),
+                                ),
+                            maxThreads = 6,
+                        ).also { session = it }
+                    }
+                tokDeferred.await() to sessDeferred.await()
             }
-        }.also { tokenizer = it }
-        currentCoroutineContext().ensureActive()
-        val loadedSession = existingSession ?: withContext(Dispatchers.Default) {
-            withReducedComputePriority {
-                runtime.createQuantizedCpuSession(
-                    model = bundle.model,
-                    contract =
-                        AndroidOnnxModelContract(
-                            expectedInputs = setOf("input_ids", "attention_mask"),
-                            expectedOutputs = setOf("logits"),
-                        ),
-                    maxThreads = 4,
-                )
-            }
-        }.also { session = it }
         return loadedSession to loadedTok
     }
 
@@ -211,7 +214,6 @@ class AndroidMmBertLyricsClassifier(
                 mutex.withLock {
                     runCatching { session?.close() }
                     session = null
-                    tokenizer = null
                 }
             }
     }
@@ -227,21 +229,9 @@ class AndroidMmBertLyricsClassifier(
     companion object {
         private const val NUM_LABELS = 3
         private const val BLOCK_MARKER = "Block:\n"
-        private const val IDLE_EVICT_DELAY_MS = 90_000L
+        private const val IDLE_EVICT_DELAY_MS = 300_000L
 
-        internal inline fun <T> withReducedComputePriority(block: () -> T): T {
-            val prev = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
-            if (prev != null && prev < Process.THREAD_PRIORITY_DEFAULT + 4) {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT + 4) }
-            }
-            return try {
-                block()
-            } finally {
-                if (prev != null) {
-                    runCatching { Process.setThreadPriority(prev) }
-                }
-            }
-        }
+        internal inline fun <T> withReducedComputePriority(block: () -> T): T = block()
 
         internal fun softmax3(a: Float, b: Float, c: Float): FloatArray {
             val m = maxOf(a, b, c)
@@ -298,25 +288,31 @@ class AndroidMmBertLyricsClassifier(
             val notProbs = mutableListOf<Float>()
 
             val tokCount = minOf(startByteOffsets.size, endByteOffsets.size, attentionMask.size)
+            var tokCursor = 0
             for (span in lineSpans) {
+                while (tokCursor < tokCount && attentionMask[tokCursor] != 0 && endByteOffsets[tokCursor] <= span.startByte) {
+                    tokCursor++
+                }
                 var s0 = 0f
                 var s1 = 0f
                 var s2 = 0f
                 var count = 0
-                for (t in 0 until tokCount) {
+                var t = tokCursor
+                while (t < tokCount) {
                     if (attentionMask[t] == 0) break
                     val o0 = startByteOffsets[t]
                     val o1 = endByteOffsets[t]
-                    if (o1 <= o0) continue
-                    if (o1 <= span.startByte) continue
                     if (o0 >= span.endByte) break
-                    val base = t * NUM_LABELS
-                    if (base + 2 < tokenLogits.size) {
-                        s0 += tokenLogits[base]
-                        s1 += tokenLogits[base + 1]
-                        s2 += tokenLogits[base + 2]
-                        count++
+                    if (o1 > o0 && o1 > span.startByte) {
+                        val base = t * NUM_LABELS
+                        if (base + 2 < tokenLogits.size) {
+                            s0 += tokenLogits[base]
+                            s1 += tokenLogits[base + 1]
+                            s2 += tokenLogits[base + 2]
+                            count++
+                        }
                     }
+                    t++
                 }
                 val probs = if (count > 0) {
                     val inv = 1f / count.toFloat()

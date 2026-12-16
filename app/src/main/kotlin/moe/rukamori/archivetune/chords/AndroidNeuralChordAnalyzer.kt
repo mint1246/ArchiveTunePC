@@ -24,6 +24,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.constants.AudioQuality
 import moe.rukamori.archivetune.modelruntime.AndroidOnnxModelContract
@@ -47,6 +49,10 @@ internal class AndroidNeuralChordAnalyzer(
     private val decoder = AndroidChordAudioDecoder(appContext)
     private val analysisMutex = Mutex()
     @Volatile private var session: AndroidOnnxSession? = null
+    @Volatile private var cachedConfigKey: String? = null
+    @Volatile private var cachedConfig: AndroidChordConfig? = null
+    @Volatile private var cachedPlanKey: String? = null
+    @Volatile private var cachedPlan: AndroidChordCqtPlan? = null
     @Volatile private var closed = false
 
     suspend fun analyze(
@@ -65,17 +71,22 @@ internal class AndroidNeuralChordAnalyzer(
 
                 val bundle = modelStore.ensureBundle()
                 currentCoroutineContext().ensureActive()
-                val config =
-                    withContext(Dispatchers.IO) {
-                        AndroidChordConfig.parseAndValidate(bundle.config.readText(Charsets.UTF_8))
+                val (config, plan, activeSession, audio) =
+                    coroutineScope {
+                        val configDeferred = async(Dispatchers.IO) { loadCachedConfig(bundle.config) }
+                        val planDeferred = async(Dispatchers.IO) { loadCachedPlan(bundle.cqtPlan) }
+                        val sessionDeferred = async(Dispatchers.Default) { ensureSession(bundle.model) }
+                        val audioDeferred = async(Dispatchers.IO) {
+                            val input = resolveAudioInput(mediaItem, request)
+                            decoder.decode(input)
+                        }
+                        Quad(
+                            configDeferred.await(),
+                            planDeferred.await(),
+                            sessionDeferred.await(),
+                            audioDeferred.await(),
+                        )
                     }
-                val plan =
-                    withContext(Dispatchers.IO) {
-                        AndroidChordCqtPlan.decode(bundle.cqtPlan.readBytes()).validate()
-                    }
-                val activeSession = withContext(Dispatchers.Default) { ensureSession(bundle.model) }
-                val input = resolveAudioInput(mediaItem, request)
-                val audio = withContext(Dispatchers.IO) { decoder.decode(input) }
                 currentCoroutineContext().ensureActive()
                 val durationMs = audio.size.toLong() * 1_000L / AndroidChordModelSpec.SAMPLE_RATE
                 val coroutineContext = currentCoroutineContext()
@@ -157,40 +168,89 @@ internal class AndroidNeuralChordAnalyzer(
             ).also { session = it }
     }
 
+    private fun loadCachedConfig(file: File): AndroidChordConfig {
+        val key = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        cachedConfig?.takeIf { cachedConfigKey == key }?.let { return it }
+        return AndroidChordConfig.parseAndValidate(file.readText(Charsets.UTF_8)).also {
+            cachedConfig = it
+            cachedConfigKey = key
+        }
+    }
+
+    private fun loadCachedPlan(file: File): AndroidChordCqtPlan {
+        val key = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        cachedPlan?.takeIf { cachedPlanKey == key }?.let { return it }
+        return AndroidChordCqtPlan.decode(file.readBytes()).validate().also {
+            cachedPlan = it
+            cachedPlanKey = key
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
     private fun runModel(
-        session: AndroidOnnxSession,
+        activeSession: AndroidOnnxSession,
         padded: FloatArray,
         windowCount: Int,
     ): FloatArray {
         val environment = OrtEnvironment.getEnvironment()
-        val inputPerWindow = AndroidChordModelSpec.SEQUENCE_LENGTH * AndroidChordModelSpec.INPUT_BINS
-        val outputPerWindow = AndroidChordModelSpec.SEQUENCE_LENGTH * AndroidChordModelSpec.OUTPUT_CLASSES
-        check(padded.size == windowCount * inputPerWindow) {
-            "Unexpected padded chord feature size ${padded.size} for $windowCount windows"
+        val windowFeatures = AndroidChordModelSpec.SEQUENCE_LENGTH * AndroidChordModelSpec.INPUT_BINS
+        val windowLogits = AndroidChordModelSpec.SEQUENCE_LENGTH * AndroidChordModelSpec.OUTPUT_CLASSES
+        val output = FloatArray(windowCount * windowLogits)
+        var maxBatch = if (windowCount > 1) 4 else 1
+        var windowIndex = 0
+        while (windowIndex < windowCount) {
+            val batch = minOf(maxBatch, windowCount - windowIndex)
+            val ranBatch =
+                if (batch > 1) {
+                    runCatching {
+                        runWindowBatch(environment, activeSession, padded, windowIndex, batch, windowFeatures, windowLogits, output)
+                        true
+                    }.onFailure { err ->
+                        Timber.tag(LOG_TAG).w(err, "ChordMini batch=%d rejected by EP; falling back to batch=1", batch)
+                        maxBatch = 1
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+            if (!ranBatch) {
+                for (b in 0 until batch) {
+                    runWindowBatch(environment, activeSession, padded, windowIndex + b, 1, windowFeatures, windowLogits, output)
+                }
+            }
+            windowIndex += batch
         }
-        val logits = FloatArray(windowCount * outputPerWindow)
+        return output
+    }
+
+    private fun runWindowBatch(
+        environment: OrtEnvironment,
+        activeSession: AndroidOnnxSession,
+        padded: FloatArray,
+        startWindow: Int,
+        batchSize: Int,
+        windowFeatures: Int,
+        windowLogits: Int,
+        output: FloatArray,
+    ) {
+        val buffer = FloatBuffer.wrap(padded, startWindow * windowFeatures, batchSize * windowFeatures)
         val shape =
             longArrayOf(
-                1L,
+                batchSize.toLong(),
                 AndroidChordModelSpec.SEQUENCE_LENGTH.toLong(),
                 AndroidChordModelSpec.INPUT_BINS.toLong(),
             )
-        for (windowIndex in 0 until windowCount) {
-            val inputOffset = windowIndex * inputPerWindow
-            val input = FloatBuffer.wrap(padded, inputOffset, inputPerWindow).slice()
-            OnnxTensor.createTensor(environment, input, shape).use { tensor ->
-                session.run(mapOf("features" to tensor)).use { result ->
-                    val value = result.get("logits").orElseThrow { IllegalStateException("ChordMini did not return logits") }
-                    val output = value as? OnnxTensor ?: error("ChordMini logits output is not a tensor")
-                    val buffer = output.floatBuffer.duplicate().apply { rewind() }
-                    check(buffer.remaining() == outputPerWindow) {
-                        "Unexpected chord model output size ${buffer.remaining()} (expected $outputPerWindow)"
-                    }
-                    buffer.get(logits, windowIndex * outputPerWindow, outputPerWindow)
+        OnnxTensor.createTensor(environment, buffer, shape).use { inputTensor ->
+            activeSession.run(mapOf("features" to inputTensor)).use { result ->
+                val tensor = result.get("logits").orElseThrow() as OnnxTensor
+                val logitsBuffer = tensor.floatBuffer.duplicate().apply { rewind() }
+                val expected = batchSize * windowLogits
+                check(logitsBuffer.remaining() == expected) {
+                    "Unexpected ChordMini logits size ${logitsBuffer.remaining()}; expected $expected"
                 }
+                logitsBuffer.get(output, startWindow * windowLogits, expected)
             }
         }
-        return logits
     }
 
     private suspend fun resolveAudioInput(

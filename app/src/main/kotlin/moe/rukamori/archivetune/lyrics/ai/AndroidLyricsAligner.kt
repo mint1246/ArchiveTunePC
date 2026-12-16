@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.betterlyrics.TTMLParser
 import moe.rukamori.archivetune.constants.AudioQuality
@@ -184,33 +186,18 @@ class AndroidLyricsAligner
 
                     _state.value = AndroidLyricsAlignmentState.Aligning(mediaId, "Loading ONNX model…", 0.36f)
                     val loadStarted = System.nanoTime()
-                    val activeZipa =
-                        withContext(Dispatchers.Default) {
-                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
-                                ensureZipaSession(zipaBundle.model)
-                            }
-                        }
-                    val activeRenikud =
-                        if (renikudBundle != null) {
-                            withContext(Dispatchers.Default) {
-                                AndroidMmBertLyricsClassifier.withReducedComputePriority {
-                                    ensureRenikud(renikudBundle.model)
+                    val audioStarted = System.nanoTime()
+                    val (activeZipa, activeRenikud, audio) =
+                        coroutineScope {
+                            val zipaDeferred = async(Dispatchers.Default) { ensureZipaSession(zipaBundle.model) }
+                            val renikudDeferred =
+                                async(Dispatchers.Default) {
+                                    renikudBundle?.let { ensureRenikud(it.model) }
                                 }
-                            }
-                        } else {
-                            null
+                            val audioDeferred = async(Dispatchers.IO) { decodeTrackAudio16kMono(mediaId, mediaItem) }
+                            Triple(zipaDeferred.await(), renikudDeferred.await(), audioDeferred.await())
                         }
                     val loadMs = elapsedMs(loadStarted)
-                    currentCoroutineContext().ensureActive()
-
-                    _state.value = AndroidLyricsAlignmentState.Aligning(mediaId, "Reading audio…", 0.40f)
-                    val audioStarted = System.nanoTime()
-                    val audio =
-                        withContext(Dispatchers.IO) {
-                            AndroidMmBertLyricsClassifier.withReducedComputePriority {
-                                decodeTrackAudio16kMono(mediaId, mediaItem)
-                            }
-                        }
                     val audioMs = elapsedMs(audioStarted)
                     currentCoroutineContext().ensureActive()
 
@@ -231,7 +218,7 @@ class AndroidLyricsAligner
                     _state.value = AndroidLyricsAlignmentState.Aligning(mediaId, "Extracting vocal features…", 0.58f)
                     val fbankStarted = System.nanoTime()
                     val coroutineCtx = currentCoroutineContext()
-                    val fbankWorkers = Runtime.getRuntime().availableProcessors().coerceIn(1, 3)
+                    val fbankWorkers = AndroidOnnxRuntime.optimalComputeThreads(maxCap = 5)
                     val fbank =
                         withContext(Dispatchers.Default) {
                             AndroidMmBertLyricsClassifier.withReducedComputePriority {
@@ -330,10 +317,33 @@ class AndroidLyricsAligner
         ): Pair<List<AlignWordRecord>, IntArray> {
             val wordRecords = ArrayList<AlignWordRecord>(lines.size * 6)
             val flatTokens = ArrayList<Int>(lines.size * 24)
+            val splitLines = lines.map { AndroidCtcDualVocalAligner.splitDisplayWords(it) }
             val renikudCache = HashMap<String, String>(lines.size)
+            if (renikud != null) {
+                val uniqueRuns = LinkedHashSet<String>()
+                for (words in splitLines) {
+                    var i = 0
+                    while (i < words.size) {
+                        if (words[i].any(AndroidRenikudG2p::isHebrewChar)) {
+                            val start = i
+                            while (i < words.size && words[i].any(AndroidRenikudG2p::isHebrewChar)) i++
+                            uniqueRuns += words.subList(start, i).joinToString(" ")
+                        } else {
+                            i++
+                        }
+                    }
+                }
+                if (uniqueRuns.isNotEmpty()) {
+                    val runList = uniqueRuns.toList()
+                    val ipas = runCatching { renikud.phonemizeBatch(runList) }.getOrNull()
+                    if (ipas != null && ipas.size == runList.size) {
+                        for (idx in runList.indices) renikudCache[runList[idx]] = ipas[idx]
+                    }
+                }
+            }
 
             for (lineIdx in lines.indices) {
-                val words = AndroidCtcDualVocalAligner.splitDisplayWords(lines[lineIdx])
+                val words = splitLines[lineIdx]
                 val ipaWords = phonemizeLineMixed(words, renikud, renikudCache)
                 for (wIdx in words.indices) {
                     val wordText = words[wIdx]
@@ -409,7 +419,7 @@ class AndroidLyricsAligner
                             expectedInputs = setOf("x", "x_lens"),
                             expectedOutputs = setOf("log_probs", "log_probs_len"),
                         ),
-                    maxThreads = 4,
+                    maxThreads = 6,
                 )
             zipaSession = created
             return created
@@ -1004,7 +1014,7 @@ class AndroidLyricsAligner
 
         internal companion object {
             private const val LOG_TAG = "LyricsAligner"
-            private const val IDLE_EVICT_DELAY_MS = 90_000L
+            private const val IDLE_EVICT_DELAY_MS = 300_000L
             private const val INV_SHORT_SCALE = 1f / 32768f
             private const val HALF_INV_SHORT_SCALE = 0.5f / 32768f
             private val WHITESPACE_REGEX = Regex("\\s+")

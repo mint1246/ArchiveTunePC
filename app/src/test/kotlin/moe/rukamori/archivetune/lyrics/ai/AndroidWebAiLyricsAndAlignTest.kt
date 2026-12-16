@@ -392,6 +392,6 @@ class AndroidWebAiLyricsAndAlignTest {
             reconstructed += wLines
         }
         assertEquals(longLines, reconstructed)
-        assertEquals(2, AndroidCtcDualVocalAligner.DEFAULT_BATCH_SIZE)
+        assertEquals(4, AndroidCtcDualVocalAligner.DEFAULT_BATCH_SIZE)
     }
 }

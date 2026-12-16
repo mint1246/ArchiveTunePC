@@ -58,65 +58,102 @@ object BeatTracker {
         )
     }
 
+    private val halfFft = FFT_SIZE ushr 1
+    private val hannFloat = FloatArray(FFT_SIZE) { i -> (0.5 - 0.5 * cos((2.0 * PI * i) / (FFT_SIZE - 1))).toFloat() }
+    private val cosHalf = FloatArray(halfFft / 2 + 1) { k -> cos(2.0 * PI * k / FFT_SIZE).toFloat() }
+    private val sinHalf = FloatArray(halfFft / 2 + 1) { k -> sin(2.0 * PI * k / FFT_SIZE).toFloat() }
+    private val twR = FloatArray(halfFft / 2) { i -> cos(2.0 * PI * i / halfFft).toFloat() }
+    private val twI = FloatArray(halfFft / 2) { i -> (-sin(2.0 * PI * i / halfFft)).toFloat() }
+    private val bitRev = IntArray(halfFft).also { t ->
+        var j = 0
+        for (i in 1 until halfFft) {
+            var bit = halfFft ushr 1
+            while (j and bit != 0) { j = j xor bit; bit = bit ushr 1 }
+            j = j xor bit; t[i] = j
+        }
+    }
+    private val firstBinConst = max(1, (MIN_ANALYSIS_HZ * FFT_SIZE / SAMPLE_RATE).roundToInt())
+    private val lastBinConst = (MAX_ANALYSIS_HZ * FFT_SIZE / SAMPLE_RATE).roundToInt().coerceAtMost(FFT_SIZE / 2)
+    private val binWeights = FloatArray(FFT_SIZE / 2 + 1) { bin ->
+        val hz = bin.toDouble() * SAMPLE_RATE / FFT_SIZE
+        if (hz <= BASS_WEIGHT_MAX_HZ) BASS_WEIGHT.toFloat() else 1f
+    }
+
     private fun spectralFlux(samples: FloatArray): FloatArray {
-        val frameCount = ((samples.size - 1) / HOP_SIZE) + 1
+        val sampleCount = samples.size
+        val frameCount = ((sampleCount - 1) / HOP_SIZE) + 1
         val raw = FloatArray(frameCount)
-        val real = DoubleArray(FFT_SIZE)
-        val imaginary = DoubleArray(FFT_SIZE)
-        val previousSpectrum = DoubleArray((FFT_SIZE / 2) + 1)
-        val hann = DoubleArray(FFT_SIZE) { index -> 0.5 - 0.5 * cos((2.0 * PI * index) / (FFT_SIZE - 1)) }
-        val firstBin = max(1, (MIN_ANALYSIS_HZ * FFT_SIZE / SAMPLE_RATE).roundToInt())
-        val lastBin = (MAX_ANALYSIS_HZ * FFT_SIZE / SAMPLE_RATE).roundToInt().coerceAtMost(FFT_SIZE / 2)
-        var previousLogRms = 0.0
+        val zRe = FloatArray(halfFft)
+        val zIm = FloatArray(halfFft)
+        val specRe = FloatArray(halfFft + 1)
+        val specIm = FloatArray(halfFft + 1)
+        val previousSpectrum = FloatArray(halfFft + 1)
+        val firstBin = firstBinConst
+        val lastBin = lastBinConst
+        val invBinCount = 1f / (lastBin - firstBin + 1).coerceAtLeast(1)
+        val invFftSize = 1f / FFT_SIZE.toFloat()
+        var previousLogRms = 0f
 
         for (frameIndex in 0 until frameCount) {
             val start = frameIndex * HOP_SIZE
-            var mean = 0.0
-            var actual = 0
+            val actual = minOf(FFT_SIZE, sampleCount - start)
+            if (actual <= 0) break
+            var meanSum = 0f
             var i = 0
-            while (i < FFT_SIZE && start + i < samples.size) {
-                mean += samples[start + i]
-                actual++
+            while (i < actual) {
+                meanSum += samples[start + i]
                 i++
             }
-            if (actual == 0) break
-            mean /= actual
+            val mean = meanSum / actual.toFloat()
 
-            var sumSquares = 0.0
-            for (sampleIndex in 0 until FFT_SIZE) {
-                val sourceIndex = start + sampleIndex
-                val sample = if (sourceIndex < samples.size) samples[sourceIndex].toDouble() - mean else 0.0
-                sumSquares += sample * sample
-                real[sampleIndex] = sample * hann[sampleIndex]
-                imaginary[sampleIndex] = 0.0
-            }
-            fft(real, imaginary)
-
-            var flux = 0.0
-            for (bin in firstBin..lastBin) {
-                val magnitude = ln1p(hypot(real[bin], imaginary[bin]))
-                val delta = magnitude - previousSpectrum[bin]
-                if (delta > 0.0) {
-                    val hz = bin.toDouble() * SAMPLE_RATE / FFT_SIZE
-                    val weight = if (hz <= BASS_WEIGHT_MAX_HZ) BASS_WEIGHT else 1.0
-                    flux += delta * weight
+            var sumSquares = 0f
+            if (actual == FFT_SIZE) {
+                var k = 0; var srcIdx = start
+                while (k < halfFft) {
+                    val s0 = samples[srcIdx] - mean
+                    val s1 = samples[srcIdx + 1] - mean
+                    sumSquares += s0 * s0 + s1 * s1
+                    val n0 = k shl 1
+                    zRe[k] = s0 * hannFloat[n0]
+                    zIm[k] = s1 * hannFloat[n0 + 1]
+                    srcIdx += 2; k++
                 }
+            } else {
+                var k = 0
+                while (k < halfFft) {
+                    val n0 = k shl 1
+                    val s0 = if (n0 < actual) samples[start + n0] - mean else 0f
+                    val s1 = if (n0 + 1 < actual) samples[start + n0 + 1] - mean else 0f
+                    sumSquares += s0 * s0 + s1 * s1
+                    zRe[k] = s0 * hannFloat[n0]
+                    zIm[k] = s1 * hannFloat[n0 + 1]
+                    k++
+                }
+            }
+            realFft1024(zRe, zIm, specRe, specIm)
+
+            var flux = 0f
+            for (bin in firstBin..lastBin) {
+                val re = specRe[bin]; val im = specIm[bin]
+                val magnitude = ln1p(sqrt(re * re + im * im))
+                val delta = magnitude - previousSpectrum[bin]
+                if (delta > 0f) flux += delta * binWeights[bin]
                 previousSpectrum[bin] = magnitude
             }
-            flux /= (lastBin - firstBin + 1).coerceAtLeast(1)
+            flux *= invBinCount
 
-            val rms = sqrt(sumSquares / FFT_SIZE)
-            val logRms = ln1p(rms * 32.0)
-            val transient = max(0.0, logRms - previousLogRms)
+            val logRms = ln1p(sqrt(sumSquares * invFftSize) * 32f)
+            val transient = max(0f, logRms - previousLogRms)
             previousLogRms = logRms
-            raw[frameIndex] = if (frameIndex == 0) 0f else (flux + transient * RMS_TRANSIENT_WEIGHT).toFloat()
+            raw[frameIndex] = if (frameIndex == 0) 0f else flux + transient * RMS_TRANSIENT_WEIGHT.toFloat()
         }
 
         val prefix = DoubleArray(raw.size + 1)
         val prefixSquares = DoubleArray(raw.size + 1)
         for (index in raw.indices) {
-            prefix[index + 1] = prefix[index] + raw[index]
-            prefixSquares[index + 1] = prefixSquares[index] + raw[index] * raw[index]
+            val v = raw[index].toDouble()
+            prefix[index + 1] = prefix[index] + v
+            prefixSquares[index + 1] = prefixSquares[index] + v * v
         }
         val normalized = FloatArray(raw.size)
         for (index in raw.indices) {
@@ -145,21 +182,27 @@ object BeatTracker {
         val maxLag = (framesPerSecond * 60.0 / MIN_BPM).roundToInt().coerceAtMost(novelty.size / 2)
         if (minLag > maxLag) return null
 
+        val n = novelty.size
+        val prefixSq = DoubleArray(n + 1)
+        for (i in 0 until n) {
+            val v = novelty[i].toDouble()
+            prefixSq[i + 1] = prefixSq[i] + v * v
+        }
+        val totalSq = prefixSq[n]
         val correlations = DoubleArray(maxLag + 1)
         fun correlation(lag: Int): Double {
-            if (lag !in 1..maxLag || lag >= novelty.size) return 0.0
-            var product = 0.0
-            var leftEnergy = 0.0
-            var rightEnergy = 0.0
-            for (index in lag until novelty.size) {
-                val left = novelty[index].toDouble()
-                val right = novelty[index - lag].toDouble()
-                product += left * right
-                leftEnergy += left * left
-                rightEnergy += right * right
-            }
+            if (lag !in 1..maxLag || lag >= n) return 0.0
+            val leftEnergy = totalSq - prefixSq[lag]
+            val rightEnergy = prefixSq[n - lag]
             if (leftEnergy <= 1e-12 || rightEnergy <= 1e-12) return 0.0
-            return product / sqrt(leftEnergy * rightEnergy)
+            var product = 0f
+            var i = lag
+            var j = 0
+            while (i < n) {
+                product += novelty[i] * novelty[j]
+                i++; j++
+            }
+            return product.toDouble() / sqrt(leftEnergy * rightEnergy)
         }
 
         for (lag in minLag..maxLag) correlations[lag] = correlation(lag)
@@ -281,56 +324,47 @@ object BeatTracker {
         return novelty[index] >= left && novelty[index] >= right
     }
 
-    private fun fft(real: DoubleArray, imaginary: DoubleArray) {
-        val n = real.size
-        require(n > 0 && n and (n - 1) == 0)
-        var j = 0
-        for (i in 1 until n) {
-            var bit = n shr 1
-            while (j and bit != 0) {
-                j = j xor bit
-                bit = bit shr 1
-            }
-            j = j xor bit
+    private fun realFft1024(zRe: FloatArray, zIm: FloatArray, outRe: FloatArray, outIm: FloatArray) {
+        val rev = bitRev
+        for (i in 1 until halfFft) {
+            val j = rev[i]
             if (i < j) {
-                val realSwap = real[i]
-                real[i] = real[j]
-                real[j] = realSwap
-                val imaginarySwap = imaginary[i]
-                imaginary[i] = imaginary[j]
-                imaginary[j] = imaginarySwap
+                val tr = zRe[i]; zRe[i] = zRe[j]; zRe[j] = tr
+                val ti = zIm[i]; zIm[i] = zIm[j]; zIm[j] = ti
             }
         }
-
         var length = 2
-        while (length <= n) {
-            val angle = -2.0 * PI / length
-            val stepReal = cos(angle)
-            val stepImaginary = sin(angle)
-            var block = 0
-            while (block < n) {
-                var weightReal = 1.0
-                var weightImaginary = 0.0
-                val half = length shr 1
-                for (offset in 0 until half) {
-                    val even = block + offset
-                    val odd = even + half
-                    val oddReal = real[odd] * weightReal - imaginary[odd] * weightImaginary
-                    val oddImaginary = real[odd] * weightImaginary + imaginary[odd] * weightReal
-                    val evenReal = real[even]
-                    val evenImaginary = imaginary[even]
-                    real[even] = evenReal + oddReal
-                    imaginary[even] = evenImaginary + oddImaginary
-                    real[odd] = evenReal - oddReal
-                    imaginary[odd] = evenImaginary - oddImaginary
-
-                    val nextWeightReal = weightReal * stepReal - weightImaginary * stepImaginary
-                    weightImaginary = weightReal * stepImaginary + weightImaginary * stepReal
-                    weightReal = nextWeightReal
+        while (length <= halfFft) {
+            val h = length ushr 1; val step = halfFft / length; var base = 0
+            while (base < halfFft) {
+                var twIdx = 0
+                for (offset in 0 until h) {
+                    val wr = twR[twIdx]; val wi = twI[twIdx]
+                    val even = base + offset; val odd = even + h
+                    val or = zRe[odd]; val oi = zIm[odd]
+                    val tr = wr * or - wi * oi; val ti = wr * oi + wi * or
+                    val er = zRe[even]; val ei = zIm[even]
+                    zRe[odd] = er - tr; zIm[odd] = ei - ti
+                    zRe[even] = er + tr; zIm[even] = ei + ti
+                    twIdx += step
                 }
-                block += length
+                base += length
             }
             length = length shl 1
+        }
+        val z0r = zRe[0]; val z0i = zIm[0]
+        outRe[0] = z0r + z0i; outIm[0] = 0f
+        outRe[halfFft] = z0r - z0i; outIm[halfFft] = 0f
+        val quarter = halfFft ushr 1
+        for (k in 1..quarter) {
+            val mk = halfFft - k
+            val zkr = zRe[k]; val zki = zIm[k]; val zmkr = zRe[mk]; val zmki = zIm[mk]
+            val ar = 0.5f * (zkr + zmkr); val ai = 0.5f * (zki - zmki)
+            val br = 0.5f * (zki + zmki); val bi = -0.5f * (zkr - zmkr)
+            val c = cosHalf[k]; val s = -sinHalf[k]
+            val tr = c * br - s * bi; val ti = c * bi + s * br
+            outRe[k] = ar + tr; outIm[k] = ai + ti
+            outRe[mk] = ar - tr; outIm[mk] = -ai + ti
         }
     }
 

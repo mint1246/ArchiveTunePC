@@ -19,6 +19,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.modelruntime.AndroidModelStore
 import moe.rukamori.archivetune.modelruntime.AndroidOnnxDiagnostics
@@ -130,48 +133,92 @@ internal class AndroidStemSeparationCenter(
                         val dsp = AndroidDemucsDsp()
                         val blend = triangularDemucsWeight()
                         writer = RollingStemPcm16WavWriter(work, originalLength, mean, std)
-                        var offset = 0
-                        var chunkIndex = 0
-                        while (offset < shiftedLength) {
-                            currentCoroutineContext().ensureActive()
-                            val chunkLength = minOf(AndroidDemucsContract.SEGMENT, shiftedLength - offset)
-                            val padLeft = (AndroidDemucsContract.SEGMENT - chunkLength) / 2
-                            val chunk = Array(AndroidDemucsContract.CHANNELS) { FloatArray(AndroidDemucsContract.SEGMENT) }
-                            val originalStart = (offset - AndroidDemucsContract.SHIFT_CONTEXT).coerceAtLeast(0)
-                            val shiftedEnd = offset + chunkLength
-                            val originalEnd =
-                                (shiftedEnd - AndroidDemucsContract.SHIFT_CONTEXT)
-                                    .coerceAtLeast(0)
-                                    .coerceAtMost(originalLength)
-                            if (originalStart < originalEnd) {
-                                val destinationStart =
-                                    padLeft + originalStart + AndroidDemucsContract.SHIFT_CONTEXT - offset
-                                reader.fillNormalized(
-                                    startFrame = originalStart,
-                                    endFrame = originalEnd,
-                                    mean = mean,
-                                    std = std,
-                                    destination = chunk,
-                                    destinationStart = destinationStart,
-                                )
+                        class PreparedChunk(
+                            val offset: Int,
+                            val chunkLength: Int,
+                            val padLeft: Int,
+                            val mag: FloatArray,
+                            val mix: FloatArray,
+                        )
+                        class SeparatedChunk(
+                            val offset: Int,
+                            val chunkLength: Int,
+                            val padLeft: Int,
+                            val output: ModelOutput,
+                        )
+                        val activeWriter = writer!!
+                        coroutineScope {
+                            val preparedChan = Channel<PreparedChunk>(capacity = 1)
+                            val separatedChan = Channel<SeparatedChunk>(capacity = 1)
+
+                            // Stage 1: Disk read + STFT on CPU ahead of ONNX
+                            val producer = launch(Dispatchers.Default) {
+                                try {
+                                    var offset = 0
+                                    while (offset < shiftedLength) {
+                                        currentCoroutineContext().ensureActive()
+                                        val chunkLength = minOf(AndroidDemucsContract.SEGMENT, shiftedLength - offset)
+                                        val padLeft = (AndroidDemucsContract.SEGMENT - chunkLength) / 2
+                                        val chunk = Array(AndroidDemucsContract.CHANNELS) { FloatArray(AndroidDemucsContract.SEGMENT) }
+                                        val originalStart = (offset - AndroidDemucsContract.SHIFT_CONTEXT).coerceAtLeast(0)
+                                        val shiftedEnd = offset + chunkLength
+                                        val originalEnd =
+                                            (shiftedEnd - AndroidDemucsContract.SHIFT_CONTEXT)
+                                                .coerceAtLeast(0)
+                                                .coerceAtMost(originalLength)
+                                        if (originalStart < originalEnd) {
+                                            val destinationStart =
+                                                padLeft + originalStart + AndroidDemucsContract.SHIFT_CONTEXT - offset
+                                            reader.fillNormalized(
+                                                startFrame = originalStart,
+                                                endFrame = originalEnd,
+                                                mean = mean,
+                                                std = std,
+                                                destination = chunk,
+                                                destinationStart = destinationStart,
+                                            )
+                                        }
+                                        val mag = dsp.stftMagnitude(chunk)
+                                        val mix = interleavedDemucsMix(chunk)
+                                        preparedChan.send(PreparedChunk(offset, chunkLength, padLeft, mag, mix))
+                                        offset += AndroidDemucsContract.STRIDE
+                                    }
+                                } finally {
+                                    preparedChan.close()
+                                }
                             }
 
-                            val mag = dsp.stftMagnitude(chunk)
-                            val mix = interleavedDemucsMix(chunk)
-                            val output = runModel(activeSession, mag, mix)
-                            currentCoroutineContext().ensureActive()
-                            val stems = dsp.reconstruct(output.freqStems, output.timeStems)
-                            writer!!.addChunk(offset, chunkLength, padLeft, stems, blend)
-                            writer!!.flushUntil(minOf(offset + AndroidDemucsContract.STRIDE, shiftedLength))
-                            chunkIndex++
-                            val separationRatio = chunkIndex.toFloat() / chunks.toFloat()
-                            emit(
-                                onProgress,
-                                AndroidStemSeparationStage.SEPARATING,
-                                DECODE_END + separationRatio * SEPARATION_SHARE,
-                                "Separating stems ${chunkIndex}/$chunks",
-                            )
-                            offset += AndroidDemucsContract.STRIDE
+                            // Stage 3: Parallel ISTFT reconstruct + WAV write overlapping next ONNX run
+                            val consumer = launch(Dispatchers.Default) {
+                                var chunkIndex = 0
+                                for (item in separatedChan) {
+                                    currentCoroutineContext().ensureActive()
+                                    val stems = dsp.reconstruct(item.output.freqStems, item.output.timeStems)
+                                    activeWriter.addChunk(item.offset, item.chunkLength, item.padLeft, stems, blend)
+                                    activeWriter.flushUntil(minOf(item.offset + AndroidDemucsContract.STRIDE, shiftedLength))
+                                    chunkIndex++
+                                    val separationRatio = chunkIndex.toFloat() / chunks.toFloat()
+                                    emit(
+                                        onProgress,
+                                        AndroidStemSeparationStage.SEPARATING,
+                                        DECODE_END + separationRatio * SEPARATION_SHARE,
+                                        "Separating stems ${chunkIndex}/$chunks",
+                                    )
+                                }
+                            }
+
+                            // Stage 2: Dedicated ONNX inference loop
+                            try {
+                                for (prep in preparedChan) {
+                                    currentCoroutineContext().ensureActive()
+                                    val output = runModel(activeSession, prep.mag, prep.mix)
+                                    separatedChan.send(SeparatedChunk(prep.offset, prep.chunkLength, prep.padLeft, output))
+                                }
+                            } finally {
+                                separatedChan.close()
+                            }
+                            producer.join()
+                            consumer.join()
                         }
                         writer!!.flushUntil(shiftedLength)
                         writer!!.finish()
