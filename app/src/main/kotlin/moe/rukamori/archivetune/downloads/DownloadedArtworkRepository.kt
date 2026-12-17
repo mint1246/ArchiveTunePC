@@ -24,6 +24,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import moe.rukamori.archivetune.innertube.YouTube
 import moe.rukamori.archivetune.storage.StorageFolderKind
+import moe.rukamori.archivetune.ui.utils.YtimgResizePolicy
+import moe.rukamori.archivetune.ui.utils.resize
 import moe.rukamori.archivetune.storage.StorageLocationRepository
 import okhttp3.Call
 import okhttp3.Callback
@@ -76,6 +78,12 @@ class DownloadedArtworkRepository
                 resolveLocalFile(data)
             }
 
+        fun hasCachedArtwork(mediaId: String): Boolean {
+            if (mediaId.isBlank()) return false
+            val entry = snapshot().entriesByMediaId[mediaId] ?: return false
+            return artworkDirectory().resolve(entry.fileName).isUsableArtworkFile()
+        }
+
         suspend fun cache(
             mediaId: String,
             sourceUrls: Collection<String?>,
@@ -92,18 +100,38 @@ class DownloadedArtworkRepository
                     val directory = artworkDirectory().apply { mkdirs() }
                     val currentSnapshot = snapshot()
                     val currentEntry = currentSnapshot.entriesByMediaId[mediaId]
-                    val destination = directory.resolve(currentEntry?.fileName ?: mediaId.toArtworkFileName())
+                    val normalizedCandidates = downloadCandidates.mapNotNull(::normalizeArtworkUrl)
+                    val sharedFileName =
+                        normalizedCandidates.firstNotNullOfOrNull { normalized ->
+                            currentSnapshot.fileNameBySourceUrl[normalized]?.takeIf { candidateName ->
+                                directory.resolve(candidateName).isUsableArtworkFile()
+                            }
+                        }
+                    val targetFileName =
+                        currentEntry?.fileName?.takeIf { directory.resolve(it).isUsableArtworkFile() }
+                            ?: sharedFileName
+                            ?: mediaId.toArtworkFileName()
+                    val destination = directory.resolve(targetFileName)
                     val wasAlreadyCached = destination.isUsableArtworkFile()
                     val aliases =
                         buildSet {
                             currentEntry?.sourceUrls.orEmpty().forEach(::add)
-                            downloadCandidates.mapNotNullTo(this, ::normalizeArtworkUrl)
+                            addAll(normalizedCandidates)
                             normalizeArtworkUrl(youtubeThumbnailAlias(mediaId))?.let(::add)
                         }
 
                     if (!wasAlreadyCached) {
+                        val sizedCandidates =
+                            downloadCandidates
+                                .map { url ->
+                                    url.resize(
+                                        width = OFFLINE_ARTWORK_MAX_PX,
+                                        height = OFFLINE_ARTWORK_MAX_PX,
+                                        ytimgResizePolicy = YtimgResizePolicy.PreserveOriginal,
+                                    )
+                                }.distinct()
                         val downloaded =
-                            downloadCandidates.any { sourceUrl ->
+                            sizedCandidates.any { sourceUrl ->
                                 downloadArtwork(sourceUrl, destination)
                             }
                         if (!downloaded) return@withLock false
@@ -134,10 +162,15 @@ class DownloadedArtworkRepository
                     if (removedEntries.isEmpty()) return@withLock
 
                     val directory = artworkDirectory()
-                    removedEntries.values.forEach { entry ->
-                        directory.resolve(entry.fileName).delete()
-                    }
                     val retainedEntries = currentSnapshot.entriesByMediaId - removedEntries.keys
+                    val retainedFileNames = retainedEntries.values.mapTo(HashSet()) { it.fileName }
+                    removedEntries.values
+                        .map { it.fileName }
+                        .distinct()
+                        .filter { it !in retainedFileNames }
+                        .forEach { fileName ->
+                            directory.resolve(fileName).delete()
+                        }
                     updateSnapshot(retainedEntries)
                     persistIndex(retainedEntries.values)
                 }
@@ -148,8 +181,11 @@ class DownloadedArtworkRepository
                 updateMutex.withLock {
                     val currentSnapshot = snapshot()
                     val entry = currentSnapshot.entriesByMediaId[mediaId] ?: return@withLock
-                    artworkDirectory().resolve(entry.fileName).delete()
                     val updatedEntries = currentSnapshot.entriesByMediaId - mediaId
+                    val stillReferenced = updatedEntries.values.any { it.fileName == entry.fileName }
+                    if (!stillReferenced) {
+                        artworkDirectory().resolve(entry.fileName).delete()
+                    }
                     updateSnapshot(updatedEntries)
                     persistIndex(updatedEntries.values)
                 }
@@ -393,6 +429,7 @@ class DownloadedArtworkRepository
             const val ARTWORK_USER_AGENT = "ArchiveTune Android"
             const val NETWORK_TIMEOUT_SECONDS = 30L
             const val MAX_ARTWORK_BYTES = 10L * 1024L * 1024L
+            const val OFFLINE_ARTWORK_MAX_PX = 544
             const val COPY_BUFFER_SIZE_BYTES = 32 * 1024
             val GOOGLE_IMAGE_SIZE_SUFFIX_REGEX = Regex("=(?:w\\d+-h\\d+|s\\d+)[^/?]*$")
         }

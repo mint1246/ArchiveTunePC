@@ -28,10 +28,8 @@ import moe.rukamori.archivetune.downloads.DownloadStatus
 import moe.rukamori.archivetune.downloads.PartialCleanupPolicy
 import moe.rukamori.archivetune.desktop.settings.DesktopPartialCleanupPolicy
 import moe.rukamori.archivetune.desktop.settings.DesktopSettingsStore
-import moe.rukamori.archivetune.innertube.AudioStreamProbeHttpException
 import moe.rukamori.archivetune.innertube.ArchiveTuneJvmClient
 import moe.rukamori.archivetune.innertube.ResolvedAudioStream
-import moe.rukamori.archivetune.innertube.probeResolvedAudioStreamCancellable
 import moe.rukamori.archivetune.innertube.models.SongItem
 
 internal data class RetryableDownloadSpec(
@@ -103,13 +101,14 @@ class DesktopDownloadServices(
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mutableDownloads = MutableStateFlow(manager.downloads.value)
     private var downloadsJob: Job = observe(manager)
-    private val enqueueMutex = Mutex()
+    private val mediaEnqueueMutexes = ConcurrentHashMap<String, Mutex>()
     private val operationLock = Any()
     private val batchLock = Any()
     private val batchQueue = ArrayDeque<SongItem>()
     private val batchQueuedIds = linkedSetOf<String>()
-    private var batchJob: Job? = null
-    @Volatile private var activeResolutionMediaId: String? = null
+    private val batchJobs = linkedSetOf<Job>()
+    private val activeResolutionMediaIds = linkedSetOf<String>()
+    private val activeResolutionTitles = linkedMapOf<String, String>()
     private val mutableResolutionQueue = MutableStateFlow(DownloadResolutionQueueState())
     private var inFlightEnqueues = 0
 
@@ -122,8 +121,10 @@ class DesktopDownloadServices(
     fun completedFileFor(mediaId: String): Path? = manager.completedFileFor(mediaId)
     fun completedFileForDownload(id: String): Path? = manager.completedFileForDownload(id)
 
-    suspend fun enqueue(song: SongItem): Result<String> = enqueueMutex.withLock {
-        synchronized(operationLock) { inFlightEnqueues++ }
+    suspend fun enqueue(song: SongItem): Result<String> {
+        val mediaMutex = mediaEnqueueMutexes.computeIfAbsent(song.id) { Mutex() }
+        return mediaMutex.withLock {
+            synchronized(operationLock) { inFlightEnqueues++ }
         try {
             // Download actions are idempotent: reuse active work, or the exact journal entry
             // that owns the completed local file, without resolving another signed URL.
@@ -144,6 +145,8 @@ class DesktopDownloadServices(
             )
         } finally {
             synchronized(operationLock) { inFlightEnqueues-- }
+            if (!mediaMutex.isLocked) mediaEnqueueMutexes.remove(song.id, mediaMutex)
+        }
         }
     }
 
@@ -169,38 +172,15 @@ class DesktopDownloadServices(
      * rejected by the media CDN even though the player response itself succeeded; on those concrete
      * 403/404/410/416 responses, back off that client/proof generation and resolve once more.
      */
-    private suspend fun resolveValidatedStream(spec: RetryableDownloadSpec): ResolvedAudioStream {
-        var stream =
-            backend.resolveAudioStreamWithMetadataFallback(
-                videoId = spec.videoId,
-                title = spec.title,
-                artistNames = spec.artistNames,
-                albumTitle = spec.albumTitle,
-                durationHintMs = spec.durationMs,
-            ).getOrThrow()
-
-        if (stream.clientName == "YT_DLP") return stream // Already range-validated by the extractor.
-        val initialProbeFailure = probeResolvedAudioStreamCancellable(stream).exceptionOrNull()
-        val httpFailure = initialProbeFailure as? AudioStreamProbeHttpException
-        if (httpFailure == null || httpFailure.httpStatus !in RETRYABLE_STREAM_RESPONSE_CODES) {
-            if (initialProbeFailure != null) throw initialProbeFailure
-            return stream
-        }
-
-        backend.prepareStreamHttpRecovery(
-            videoId = stream.videoId,
-            clientKey = stream.clientKey,
-            httpStatusCode = httpFailure.httpStatus,
-            authFingerprint = stream.authFingerprint,
-            failedUrlHadPoToken = stream.url.hasQueryParameter("pot"),
-        )
-        stream = backend.resolveAudioStream(stream.videoId).getOrThrow()
-        probeResolvedAudioStreamCancellable(stream).getOrThrow()
-        return stream
-    }
-
-    private fun String.hasQueryParameter(name: String): Boolean =
-        contains("?$name=") || contains("&$name=")
+    private suspend fun resolveValidatedStream(spec: RetryableDownloadSpec): ResolvedAudioStream =
+        backend.resolveAudioStreamWithMetadataFallback(
+            videoId = spec.videoId,
+            title = spec.title,
+            artistNames = spec.artistNames,
+            albumTitle = spec.albumTitle,
+            durationHintMs = spec.durationMs,
+            forDownload = true,
+        ).getOrThrow()
 
     /**
      * Queue every distinct song immediately. Signed stream resolution happens in the background,
@@ -221,24 +201,37 @@ class DesktopDownloadServices(
         )
     }
 
+    private fun resolutionWorkerLimit(): Int =
+        settings.snapshot().downloadConcurrency.coerceIn(MIN_RESOLUTION_WORKERS, MAX_RESOLUTION_WORKERS)
+
     private fun scheduleResolution(song: SongItem): Boolean = synchronized(batchLock) {
-        val alreadyQueued = song.id in batchQueuedIds || activeResolutionMediaId == song.id
+        val alreadyQueued = song.id in batchQueuedIds || song.id in activeResolutionMediaIds
         val alreadyManaged = manager.downloads.value.any {
             it.mediaId == song.id && it.status in setOf(DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED)
         }
         if (alreadyQueued || alreadyManaged) return@synchronized true
 
-        if (batchJob?.isActive != true && batchQueue.isEmpty() && activeResolutionMediaId == null) {
+        batchJobs.removeAll { !it.isActive }
+        if (batchJobs.isEmpty() && batchQueue.isEmpty() && activeResolutionMediaIds.isEmpty()) {
             mutableResolutionQueue.value = DownloadResolutionQueueState()
         }
         batchQueue.addLast(song)
         batchQueuedIds += song.id
         publishResolutionQueue()
-        if (batchJob?.isActive != true) {
-            val worker = serviceScope.launch(start = CoroutineStart.LAZY) {
-                runResolutionQueue()
+        val desiredWorkers = minOf(resolutionWorkerLimit(), batchQueue.size + activeResolutionMediaIds.size)
+        while (batchJobs.size < desiredWorkers) {
+            lateinit var worker: Job
+            worker = serviceScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    runResolutionQueue()
+                } finally {
+                    synchronized(batchLock) {
+                        batchJobs -= worker
+                        publishResolutionQueue()
+                    }
+                }
             }
-            batchJob = worker
+            batchJobs += worker
             worker.start()
         }
         true
@@ -247,35 +240,31 @@ class DesktopDownloadServices(
     private suspend fun runResolutionQueue() {
         while (true) {
             val song = synchronized(batchLock) {
-                val next = batchQueue.pollFirst()
-                if (next == null) {
-                    activeResolutionMediaId = null
-                    batchJob = null
-                    publishResolutionQueue(currentTitle = null)
-                    return
-                }
+                val next = batchQueue.pollFirst() ?: return
                 batchQueuedIds -= next.id
-                activeResolutionMediaId = next.id
-                publishResolutionQueue(currentTitle = next.title)
+                activeResolutionMediaIds += next.id
+                activeResolutionTitles[next.id] = next.title
+                publishResolutionQueue()
                 next
             }
 
             val result = enqueue(song)
             synchronized(batchLock) {
-                activeResolutionMediaId = null
+                activeResolutionMediaIds -= song.id
+                activeResolutionTitles.remove(song.id)
                 val previous = mutableResolutionQueue.value
                 mutableResolutionQueue.value = if (result.isSuccess) {
                     previous.copy(
                         pending = batchQueue.size,
-                        resolving = 0,
-                        currentTitle = null,
+                        resolving = activeResolutionMediaIds.size,
+                        currentTitle = activeResolutionTitles.values.firstOrNull(),
                         prepared = previous.prepared + 1,
                     )
                 } else {
                     previous.copy(
                         pending = batchQueue.size,
-                        resolving = 0,
-                        currentTitle = null,
+                        resolving = activeResolutionMediaIds.size,
+                        currentTitle = activeResolutionTitles.values.firstOrNull(),
                         failed = previous.failed + 1,
                         lastError = "${song.title}: ${result.exceptionOrNull()?.message ?: "Could not resolve a stream"}",
                     )
@@ -284,30 +273,34 @@ class DesktopDownloadServices(
         }
     }
 
-    private fun publishResolutionQueue(currentTitle: String? = mutableResolutionQueue.value.currentTitle) {
+    private fun publishResolutionQueue() {
         val previous = mutableResolutionQueue.value
         mutableResolutionQueue.value = previous.copy(
             pending = batchQueue.size,
-            resolving = if (activeResolutionMediaId != null) 1 else 0,
-            currentTitle = currentTitle,
+            resolving = activeResolutionMediaIds.size,
+            currentTitle = activeResolutionTitles.values.firstOrNull(),
         )
     }
 
     private fun hasPendingResolutions(): Boolean = synchronized(batchLock) {
-        batchQueue.isNotEmpty() || activeResolutionMediaId != null || batchJob?.isActive == true
+        batchQueue.isNotEmpty() || activeResolutionMediaIds.isNotEmpty() || batchJobs.any { it.isActive }
     }
 
     /** Retry only within this process; every retry resolves a new signed stream first. */
-    suspend fun retry(id: String): Result<String>? = enqueueMutex.withLock {
-        synchronized(operationLock) { inFlightEnqueues++ }
-        try {
-            retryAttempts.retry(
-                id = id,
-                resolve = ::resolveRequest,
-                enqueue = { manager.enqueue(it) },
-            )
-        } finally {
-            synchronized(operationLock) { inFlightEnqueues-- }
+    suspend fun retry(id: String): Result<String>? {
+        val retryMutex = mediaEnqueueMutexes.computeIfAbsent("retry:$id") { Mutex() }
+        return retryMutex.withLock {
+            synchronized(operationLock) { inFlightEnqueues++ }
+            try {
+                retryAttempts.retry(
+                    id = id,
+                    resolve = ::resolveRequest,
+                    enqueue = { manager.enqueue(it) },
+                )
+            } finally {
+                synchronized(operationLock) { inFlightEnqueues-- }
+                if (!retryMutex.isLocked) mediaEnqueueMutexes.remove("retry:$id", retryMutex)
+            }
         }
     }
     fun cancel(id: String): Boolean = synchronized(operationLock) { manager.cancel(id) }
@@ -388,11 +381,12 @@ class DesktopDownloadServices(
 
     override fun close() = synchronized(operationLock) {
         synchronized(batchLock) {
-            batchJob?.cancel()
-            batchJob = null
+            batchJobs.forEach { it.cancel() }
+            batchJobs.clear()
             batchQueue.clear()
             batchQueuedIds.clear()
-            activeResolutionMediaId = null
+            activeResolutionMediaIds.clear()
+            activeResolutionTitles.clear()
         }
         downloadsJob.cancel()
         manager.close()
@@ -400,7 +394,8 @@ class DesktopDownloadServices(
     }
 
     private companion object {
-        val RETRYABLE_STREAM_RESPONSE_CODES = setOf(403, 404, 410, 416)
+        const val MIN_RESOLUTION_WORKERS = 2
+        const val MAX_RESOLUTION_WORKERS = 4
     }
 }
 

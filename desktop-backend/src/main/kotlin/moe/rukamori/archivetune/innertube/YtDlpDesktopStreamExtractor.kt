@@ -27,6 +27,9 @@ import java.net.URLEncoder
 /** Null at the client constructor selects the legacy extractor for controlled comparisons only. */
 fun interface DesktopAudioStreamExtractor {
     suspend fun resolve(videoId: String, quality: JvmAudioQuality, authState: PlaybackAuthState): ResolvedAudioStream
+
+    suspend fun resolveForDownload(videoId: String, quality: JvmAudioQuality, authState: PlaybackAuthState): ResolvedAudioStream =
+        resolve(videoId, quality, authState)
 }
 
 class YtDlpDesktopStreamExtractor(
@@ -38,16 +41,28 @@ class YtDlpDesktopStreamExtractor(
         YtDlpConfiguration(cacheDirectory = cacheDirectory?.toPath()?.resolve("yt-dlp")),
     ))
 
-    override suspend fun resolve(videoId: String, quality: JvmAudioQuality, authState: PlaybackAuthState): ResolvedAudioStream = coroutineScope {
-        // This metadata request never extracts/deciphers a stream. Keep the existing gain controls
-        // useful without delaying resolution when metadata is absent or its endpoint is unhealthy.
-        val audioConfig = async {
-            withTimeoutOrNull(2_000) {
-                try { audioConfigProvider(videoId, authState) }
-                catch (cancellation: CancellationException) { throw cancellation }
-                catch (_: Exception) { null }
+    override suspend fun resolve(videoId: String, quality: JvmAudioQuality, authState: PlaybackAuthState): ResolvedAudioStream =
+        resolveInternal(videoId, quality, authState, includeAudioConfig = true, includeTailProbe = true)
+
+    override suspend fun resolveForDownload(videoId: String, quality: JvmAudioQuality, authState: PlaybackAuthState): ResolvedAudioStream =
+        resolveInternal(videoId, quality, authState, includeAudioConfig = false, includeTailProbe = false)
+
+    private suspend fun resolveInternal(
+        videoId: String,
+        quality: JvmAudioQuality,
+        authState: PlaybackAuthState,
+        includeAudioConfig: Boolean,
+        includeTailProbe: Boolean,
+    ): ResolvedAudioStream = coroutineScope {
+        val audioConfig = if (includeAudioConfig) {
+            async {
+                withTimeoutOrNull(2_000) {
+                    try { audioConfigProvider(videoId, authState) }
+                    catch (cancellation: CancellationException) { throw cancellation }
+                    catch (_: Exception) { null }
+                }
             }
-        }
+        } else null
         val excluded = mutableSetOf<String>()
         var probeFailure: Throwable? = null
         repeat(2) { attempt ->
@@ -70,12 +85,12 @@ class YtDlpDesktopStreamExtractor(
                     extractedFormatId = extracted.formatId
                     ResolvedAudioStream(
                         videoId = extracted.videoId, url = extracted.url, format = extracted.format,
-                        videoDetails = extracted.videoDetails, playbackTracking = null, audioConfig = audioConfig.await(),
+                        videoDetails = extracted.videoDetails, playbackTracking = null, audioConfig = audioConfig?.await(),
                         clientName = "YT_DLP", clientVersion = resolver.verifyToolchain().ytDlpVersion,
                         requestHeaders = extracted.headers, expiresAtEpochMillis = extracted.expiresAtEpochMillis,
                         authFingerprint = authState.fingerprint,
                     ).let { candidate ->
-                        val probed = probeResolvedAudioStreamCancellable(candidate).getOrThrow()
+                        val probed = probeResolvedAudioStreamCancellable(candidate, includeTailProbe = includeTailProbe).getOrThrow()
                         val resolvedUrl = probed.resolvedUrl
                         if (!resolvedUrl.isNullOrBlank() && resolvedUrl != candidate.url) {
                             candidate.copy(url = resolvedUrl)

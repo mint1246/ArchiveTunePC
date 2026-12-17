@@ -99,7 +99,7 @@ class DownloadUtil
         private val playbackCacheReuseIds = ConcurrentHashMap.newKeySet<String>()
         private val persistedMetadata = ConcurrentHashMap<String, DownloadMetadataSignature>()
 
-        private var downloadPreloadTargetId: String? = null
+        private var downloadPreloadTargetIds: List<String> = emptyList()
         private var downloadPreloadJob: Job? = null
 
         private val mediaOkHttpClient: OkHttpClient by lazy {
@@ -280,8 +280,10 @@ class DownloadUtil
                 }
                 downloadedArtworkRepository.retainForDownloads(result.keys)
                 for (download in result.values) {
-                    if (download.state == Download.STATE_COMPLETED) {
-                        scheduleDownloadedArtwork(download.request.id).join()
+                    if (download.state == Download.STATE_COMPLETED &&
+                        !downloadedArtworkRepository.hasCachedArtwork(download.request.id)
+                    ) {
+                        scheduleDownloadedArtwork(download.request.id)
                     }
                 }
             }
@@ -416,38 +418,34 @@ class DownloadUtil
         }
 
         private fun updateNextDownloadPreload(downloadManager: DownloadManager) {
-            val currentDownloads = downloadManager.currentDownloads
-            val activeDownloadCount =
-                currentDownloads.count { download ->
-                    download.state == Download.STATE_DOWNLOADING ||
-                        download.state == Download.STATE_RESTARTING
-                }
-            val nextTargetId =
-                if (activeDownloadCount >= DEFAULT_MAX_PARALLEL_DOWNLOADS) {
-                    currentDownloads
-                        .firstOrNull { download -> download.state == Download.STATE_QUEUED }
-                        ?.request
-                        ?.id
-                } else {
-                    null
-                }
+            val nextTargetIds =
+                downloadManager.currentDownloads
+                    .asSequence()
+                    .filter { download -> download.state == Download.STATE_QUEUED }
+                    .map { it.request.id }
+                    .take(DOWNLOAD_PRELOAD_LOOKAHEAD)
+                    .toList()
             val jobs =
                 synchronized(downloadPreloadLock) {
-                    if (downloadPreloadTargetId == nextTargetId) return
+                    if (downloadPreloadTargetIds == nextTargetIds) return
 
                     val previousJob = downloadPreloadJob
                     val nextJob =
-                        nextTargetId?.let { mediaId ->
+                        if (nextTargetIds.isNotEmpty()) {
                             downloadScope.launch(start = CoroutineStart.LAZY) {
                                 try {
-                                    val request = createDownloadStreamRequest(mediaId)
-                                    if (resolveAudioStream.peek(request) == null) {
-                                        resolveAudioStream.preload(request)
+                                    for (mediaId in nextTargetIds) {
+                                        try {
+                                            val request = createDownloadStreamRequest(mediaId)
+                                            if (resolveAudioStream.peek(request) == null) {
+                                                resolveAudioStream.preload(request)
+                                            }
+                                        } catch (exception: CancellationException) {
+                                            throw exception
+                                        } catch (exception: Exception) {
+                                            Timber.w(exception, "Failed to preload queued download stream for %s", mediaId)
+                                        }
                                     }
-                                } catch (exception: CancellationException) {
-                                    throw exception
-                                } catch (exception: Exception) {
-                                    Timber.w(exception, "Failed to preload queued download stream for %s", mediaId)
                                 } finally {
                                     val runningJob = currentCoroutineContext()[Job]
                                     synchronized(downloadPreloadLock) {
@@ -457,9 +455,11 @@ class DownloadUtil
                                     }
                                 }
                             }
+                        } else {
+                            null
                         }
 
-                    downloadPreloadTargetId = nextTargetId
+                    downloadPreloadTargetIds = nextTargetIds
                     downloadPreloadJob = nextJob
                     previousJob to nextJob
                 }
@@ -760,6 +760,7 @@ class DownloadUtil
             private const val DOWNLOAD_FORMAT_ID_METADATA_KEY = "archivetune_download_format_id"
             private const val DOWNLOAD_CONTENT_LENGTH_METADATA_KEY = "archivetune_download_content_length"
             private const val DEFAULT_MAX_PARALLEL_DOWNLOADS = 6
+            private const val DOWNLOAD_PRELOAD_LOOKAHEAD = 3
             private const val DOWNLOAD_MIN_RETRY_COUNT = 10
             private const val MAX_IDLE_DOWNLOAD_CONNECTIONS = 12
             private const val MAX_DOWNLOAD_HTTP_REQUESTS = 24

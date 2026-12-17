@@ -722,6 +722,7 @@ class ArchiveTuneJvmClient(
         videoId: String,
         playlistId: String? = null,
         quality: JvmAudioQuality = JvmAudioQuality.HIGH,
+        forDownload: Boolean = false,
     ): Result<ResolvedAudioStream> =
         try {
             prepareProvidedSession()
@@ -729,16 +730,21 @@ class ArchiveTuneJvmClient(
             val resolvedPlaylistId = playlistId?.trim()?.takeIf(String::isNotEmpty)
             val stream = resolveStreamWithinTimeout(STREAM_RESOLUTION_TIMEOUT_MILLIS) {
                 val upstream = audioStreamExtractor
-                if (upstream == null) resolveAudioStreamOrThrow(resolvedVideoId, resolvedPlaylistId, quality)
+                if (upstream == null) resolveAudioStreamOrThrow(resolvedVideoId, resolvedPlaylistId, quality, includeTailProbe = !forDownload)
                 else resolveDesktopStream(
                     mode = streamResolutionMode,
+                    nativeTimeoutMillis = if (forDownload) DOWNLOAD_NATIVE_FAST_PATH_TIMEOUT_MILLIS else PLAYBACK_NATIVE_FAST_PATH_TIMEOUT_MILLIS,
                     native = {
                         if (streamResolutionMode == DesktopStreamResolutionMode.HYBRID) {
-                            resolveDirectAudioFastPath(resolvedVideoId, resolvedPlaylistId, quality)
-                        } else resolveAudioStreamOrThrow(resolvedVideoId, resolvedPlaylistId, quality)
+                            resolveDirectAudioFastPath(resolvedVideoId, resolvedPlaylistId, quality, includeTailProbe = !forDownload)
+                        } else resolveAudioStreamOrThrow(resolvedVideoId, resolvedPlaylistId, quality, includeTailProbe = !forDownload)
                     },
                     // Native auth repair can update the session before failing. Read it again.
-                    upstream = { upstream.resolve(resolvedVideoId, quality, YouTube.currentPlaybackAuthState()) },
+                    upstream = {
+                        val auth = YouTube.currentPlaybackAuthState()
+                        if (forDownload) upstream.resolveForDownload(resolvedVideoId, quality, auth)
+                        else upstream.resolve(resolvedVideoId, quality, auth)
+                    },
                 )
             }
             Result.success(stream)
@@ -765,8 +771,9 @@ class ArchiveTuneJvmClient(
         durationHintMs: Long? = null,
         playlistId: String? = null,
         quality: JvmAudioQuality = JvmAudioQuality.HIGH,
+        forDownload: Boolean = false,
     ): Result<ResolvedAudioStream> {
-        val original = resolveAudioStream(videoId, playlistId, quality)
+        val original = resolveAudioStream(videoId, playlistId, quality, forDownload = forDownload)
         val originalFailure = original.exceptionOrNull() ?: return original
         if (!isExplicitlyUnavailableStreamFailure(originalFailure)) return original
 
@@ -801,7 +808,7 @@ class ArchiveTuneJvmClient(
                 .toList()
 
         for (candidate in candidates) {
-            val replacement = resolveAudioStream(candidate.id, playlistId, quality)
+            val replacement = resolveAudioStream(candidate.id, playlistId, quality, forDownload = forDownload)
             if (replacement.isSuccess) return replacement
         }
         return original
@@ -811,6 +818,7 @@ class ArchiveTuneJvmClient(
         videoId: String,
         playlistId: String?,
         quality: JvmAudioQuality,
+        includeTailProbe: Boolean = true,
     ): ResolvedAudioStream {
         val auth = YouTube.currentPlaybackAuthState()
         if (!allowsDirectAudioFastPath(quality, auth)) {
@@ -823,13 +831,14 @@ class ArchiveTuneJvmClient(
         // neither Web proof nor a signature timestamp. Its failures belong to yt-dlp, not a
         // growing list of native fallback clients or a locally maintained JS solver.
         return resolveAudioStreamForClient(YouTubeClient.VISIONOS, videoId, playlistId, quality,
-            auth, signatureTimestamp = null, directOnly = true).also { lastSuccessfulStreamClientKey = it.clientKey }
+            auth, signatureTimestamp = null, directOnly = true, includeTailProbe = includeTailProbe).also { lastSuccessfulStreamClientKey = it.clientKey }
     }
 
     private suspend fun resolveAudioStreamOrThrow(
         videoId: String,
         playlistId: String?,
         quality: JvmAudioQuality,
+        includeTailProbe: Boolean = true,
     ): ResolvedAudioStream {
         var authState = ensureSessionAuthContext(YouTube.currentPlaybackAuthState())
         authState = preparePlaybackAuth(videoId, authState)
@@ -950,6 +959,7 @@ class ArchiveTuneJvmClient(
         authState: PlaybackAuthState,
         signatureTimestamp: Int?,
         directOnly: Boolean = false,
+        includeTailProbe: Boolean = true,
     ): ResolvedAudioStream {
         if (client.loginRequired && !authState.hasPlaybackLoginContext) {
             throw StreamPlaybackUnavailableException(videoId, client.clientName, "LOGIN_REQUIRED", null)
@@ -998,7 +1008,7 @@ class ArchiveTuneJvmClient(
                 expiresAtEpochMillis = System.currentTimeMillis() + expiresInSeconds * 1_000L,
                 authFingerprint = authState.fingerprint,
             )
-            val probeResult = probeResolvedAudioStreamCancellable(stream)
+            val probeResult = probeResolvedAudioStreamCancellable(stream, includeTailProbe = includeTailProbe)
             val probeFailure = probeResult.exceptionOrNull()
             if (probeFailure == null) {
                 val resolvedUrl = probeResult.getOrNull()?.resolvedUrl
@@ -1576,6 +1586,8 @@ private val ARTIST_ALBUM_RECOVERY_LOCALE = YouTubeLocale(gl = "US", hl = "en")
 private const val MAX_STREAM_REPLACEMENT_CANDIDATES = 3
 private const val STREAM_REPLACEMENT_DURATION_TOLERANCE_MS = 12_000L
 private const val STREAM_RESOLUTION_TIMEOUT_MILLIS = 45_000L
+private const val PLAYBACK_NATIVE_FAST_PATH_TIMEOUT_MILLIS = 6_000L
+private const val DOWNLOAD_NATIVE_FAST_PATH_TIMEOUT_MILLIS = 3_500L
 private const val STREAM_CLIENT_TIMEOUT_MILLIS = 12_000L
 private const val SIGNATURE_TIMESTAMP_TIMEOUT_MILLIS = 5_000L
 private const val PLAYBACK_AUTH_PREP_TIMEOUT_MILLIS = 15_000L

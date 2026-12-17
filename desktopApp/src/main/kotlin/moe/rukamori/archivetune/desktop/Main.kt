@@ -36,7 +36,10 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
 import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -90,8 +93,8 @@ import kotlin.math.min
 fun main() {
     System.setProperty("awt.useSystemAAFontSettings", "lcd")
     System.setProperty("swing.aatext", "true")
-    configureDesktopImageLoader()
     val runtime = DesktopRuntime.start()
+    configureDesktopImageLoader(runtime.paths.cache)
     val musicServices = runtime.own(DesktopMusicServices(runtime))
     val runtimeBenchmark = DesktopRuntimeBenchmark.startIfRequested(runtime, musicServices)
     val downloadServices = runtime.own(
@@ -638,7 +641,8 @@ private fun loadOrCreateDesktopSocialDeviceId(file: java.nio.file.Path): String 
     return generated
 }
 
-private fun configureDesktopImageLoader() {
+private fun configureDesktopImageLoader(cacheRoot: java.nio.file.Path) {
+    val imageCacheDir = cacheRoot.resolve("images").toFile().apply { mkdirs() }
     SingletonImageLoader.setSafe { context ->
         ImageLoader.Builder(context)
             .memoryCache {
@@ -646,6 +650,13 @@ private fun configureDesktopImageLoader() {
                     .maxSizeBytes(DESKTOP_IMAGE_MEMORY_CACHE_BYTES)
                     .build()
             }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(imageCacheDir)
+                    .maxSizeBytes(DESKTOP_IMAGE_DISK_CACHE_BYTES)
+                    .build()
+            }
+            .diskCachePolicy(CachePolicy.ENABLED)
             .build()
     }
 }
@@ -679,7 +690,8 @@ private fun hasVisibleTitlebar(x: Float, y: Float): Boolean = runCatching {
 
 private const val MIN_VISIBLE_TITLEBAR_WIDTH_DP = 96f
 private const val MIN_VISIBLE_TITLEBAR_HEIGHT_DP = 32f
-private const val DESKTOP_IMAGE_MEMORY_CACHE_BYTES = 32L * 1024L * 1024L
+private const val DESKTOP_IMAGE_MEMORY_CACHE_BYTES = 48L * 1024L * 1024L
+private const val DESKTOP_IMAGE_DISK_CACHE_BYTES = 128L * 1024L * 1024L
 private const val WORKING_SET_TRIM_INTERVAL_MS = 60_000L
 private const val MINIMIZED_WORKING_SET_TRIM_DELAY_MS = 30_000L
 private const val LEAVING_LYRICS_WORKING_SET_TRIM_DELAY_MS = 2_000L

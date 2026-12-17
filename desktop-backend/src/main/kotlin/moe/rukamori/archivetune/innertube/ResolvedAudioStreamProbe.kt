@@ -41,13 +41,13 @@ class AudioStreamProbeHttpException(
  * The probe follows the same HTTP redirects as libVLC's range transport, and never includes the
  * signed URL, headers, cookies, or tokens in an exception message.
  */
-fun probeResolvedAudioStream(stream: ResolvedAudioStream): Result<AudioStreamProbeResult> =
+fun probeResolvedAudioStream(stream: ResolvedAudioStream, includeTailProbe: Boolean = true): Result<AudioStreamProbeResult> =
     runCatching {
         val first = probeRange(stream.url, stream.requestHeaders, 0L, MAX_PROBE_BYTES)
         val effectiveUrl = adoptRedirectedMediaUrl(stream.url, first.finalUrl)
         val totalLength = first.contentRangeTotal
         val tailFinalUrl =
-            if (totalLength != null && totalLength > first.bytesRead) {
+            if (includeTailProbe && totalLength != null && totalLength > first.bytesRead) {
                 val tailStart = (totalLength - MAX_PROBE_BYTES).coerceAtLeast(first.bytesRead.toLong())
                 probeRange(effectiveUrl, stream.requestHeaders, tailStart, MAX_PROBE_BYTES).finalUrl
             } else {
@@ -62,12 +62,12 @@ fun probeResolvedAudioStream(stream: ResolvedAudioStream): Result<AudioStreamPro
     }
 
 /** The process resolver's CDN validation must also stop promptly on queue changes/cancellation. */
-suspend fun probeResolvedAudioStreamCancellable(stream: ResolvedAudioStream): Result<AudioStreamProbeResult> =
+suspend fun probeResolvedAudioStreamCancellable(stream: ResolvedAudioStream, includeTailProbe: Boolean = true): Result<AudioStreamProbeResult> =
     try {
         val first = probeRangeCancellable(stream.url, stream.requestHeaders, 0L)
         val effectiveUrl = adoptRedirectedMediaUrl(stream.url, first.finalUrl)
         val tailFinalUrl =
-            first.contentRangeTotal?.takeIf { it > first.bytesRead }?.let { length ->
+            first.contentRangeTotal?.takeIf { includeTailProbe && it > first.bytesRead }?.let { length ->
                 probeRangeCancellable(
                     effectiveUrl,
                     stream.requestHeaders,

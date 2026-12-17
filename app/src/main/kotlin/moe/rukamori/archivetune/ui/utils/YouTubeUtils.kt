@@ -7,7 +7,7 @@
 
 package moe.rukamori.archivetune.ui.utils
 
-private const val PlayerArtworkHighResPx = 1080
+private const val PlayerArtworkHighResPx = 720
 private const val YtimgFourThreeAspectRatio = 4f / 3f
 
 enum class YTThumbQuality(
