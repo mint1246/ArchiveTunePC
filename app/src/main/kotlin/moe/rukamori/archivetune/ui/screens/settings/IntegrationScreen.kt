@@ -165,6 +165,17 @@ fun IntegrationScreen(
                         },
                     )
                 }
+
+                item {
+                    PreferenceEntry(
+                        title = { Text(stringResource(R.string.hyper_island_title)) },
+                        description = stringResource(R.string.hyper_island_subtitle),
+                        icon = { Icon(painterResource(R.drawable.auto_awesome), null) },
+                        onClick = {
+                            navController.navigate(HyperIslandSettingsRoute)
+                        },
+                    )
+                }
             }
 
             PreferenceGroup(title = stringResource(R.string.external_service)) {

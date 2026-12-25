@@ -19,4 +19,9 @@
         <item name="android:backgroundDimEnabled">false</item>
         <item name="android:colorAccent">@android:color/white</item>
     </style>
+
+    <style name="Theme.ArchiveTune.HyperIslandOverlay" parent="Theme.ArchiveTune.Transparent">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
 </resources>

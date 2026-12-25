@@ -154,6 +154,7 @@ class LyricsMenuViewModel
         val database: MusicDatabase,
         private val networkConnectivity: NetworkConnectivityObserver,
         private val translateLyricsUseCase: TranslateLyricsUseCase,
+        private val hyperIslandAiTaskTracker: moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandAiTaskTracker,
     ) : ViewModel() {
         private var job: Job? = null
         private var translationJob: Job? = null
@@ -461,6 +462,14 @@ class LyricsMenuViewModel
             aiTranslationJob =
                 viewModelScope.launch(Dispatchers.IO) {
                     isAiTranslating.value = true
+                    val taskId = "ai_translate:${mediaMetadata.id}"
+                    val taskTitle = context.getString(R.string.hyper_island_ai_translating_title)
+                    hyperIslandAiTaskTracker.reportProgress(
+                        taskId = taskId,
+                        title = taskTitle,
+                        stage = "Translating ${mediaMetadata.title}\u2026",
+                        progress = null,
+                    )
                     try {
                         val prefs = context.dataStore.data.first()
                         val translatedLyrics =
@@ -483,6 +492,11 @@ class LyricsMenuViewModel
                             )
                         val usableLyrics = usableTranslatedLyrics(translatedLyrics)
                         if (usableLyrics == null) {
+                            hyperIslandAiTaskTracker.reportFailed(
+                                taskId = taskId,
+                                title = taskTitle,
+                                message = context.getString(R.string.translation_failed),
+                            )
                             _aiTranslationEvents.emit(context.getString(R.string.translation_failed))
                             return@launch
                         }
@@ -494,11 +508,22 @@ class LyricsMenuViewModel
                             )
                         }
                         val msg = context.getString(R.string.translation_success)
+                        hyperIslandAiTaskTracker.reportCompleted(
+                            taskId = taskId,
+                            title = taskTitle,
+                            summary = msg,
+                        )
                         _aiTranslationEvents.emit(msg)
                     } catch (e: CancellationException) {
+                        hyperIslandAiTaskTracker.clearIfMatches(taskId)
                         throw e
                     } catch (e: Exception) {
                         val msg = context.getString(R.string.translation_failed) + ": " + (e.localizedMessage ?: e.toString())
+                        hyperIslandAiTaskTracker.reportFailed(
+                            taskId = taskId,
+                            title = taskTitle,
+                            message = msg,
+                        )
                         _aiTranslationEvents.emit(msg)
                     } finally {
                         isAiTranslating.value = false

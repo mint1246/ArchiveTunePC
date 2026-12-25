@@ -14,6 +14,7 @@ import me.bush.translator.Language
 import moe.rukamori.archivetune.ai.AiLyricsDocumentParser
 import moe.rukamori.archivetune.ai.AiLyricsSegment
 import moe.rukamori.archivetune.lyrics.LyricsUtils
+import moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandAiTaskTracker
 import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
@@ -31,6 +32,7 @@ class TranslateLyricsUseCase
     constructor(
         private val translationRepository: StandardLyricsTranslationRepository,
         private val translatedLyricsRepository: TranslatedLyricsRepository,
+        private val hyperIslandAiTaskTracker: HyperIslandAiTaskTracker,
     ) {
         suspend operator fun invoke(
             mediaId: String,
@@ -41,29 +43,67 @@ class TranslateLyricsUseCase
             val document = withContext(Dispatchers.Default) { AiLyricsDocumentParser.parse(lyrics) }
             if (document.segments.isEmpty()) return TranslateLyricsResult.Empty
 
-            val translatedSegments = LinkedHashMap<Int, String>(document.segments.size)
-            document.segments.chunkedForTranslation().forEach { batch ->
-                coroutineContext.ensureActive()
-                val separator = uniqueTranslationSeparator(batch)
-                val joinedText = batch.joinToString(separator = separator) { segment -> segment.text }
-                val translatedText = translationRepository.translate(joinedText, targetLanguageCode)
-                val translatedBatch = translatedText.split(separator)
-                if (translatedBatch.size != batch.size) {
-                    throw StandardLyricsTranslationException("Translation service changed lyric segment boundaries")
-                }
-                batch.forEachIndexed { index, segment ->
-                    translatedSegments[segment.id] = translatedBatch[index]
-                }
-            }
+            val taskId = "translate:$mediaId"
+            val taskTitle = "Lyrics Translation"
+            val chunks = document.segments.chunkedForTranslation()
+            hyperIslandAiTaskTracker.reportProgress(
+                taskId = taskId,
+                title = taskTitle,
+                stage = "Translating lyrics…",
+                progress = 0.05f,
+            )
 
-            val rebuiltLyrics = withContext(Dispatchers.Default) { document.rebuild(translatedSegments) }
-            val usableLyrics =
-                LyricsUtils
-                    .normalizeLyricsText(rebuiltLyrics)
-                    .takeIf(LyricsUtils::hasMeaningfulLyricsContent)
-                    ?: return TranslateLyricsResult.Empty
-            translatedLyricsRepository.replaceLyrics(mediaId = mediaId, lyrics = usableLyrics)
-            return TranslateLyricsResult.Success
+            val translatedSegments = LinkedHashMap<Int, String>(document.segments.size)
+            try {
+                chunks.forEachIndexed { batchIndex, batch ->
+                    coroutineContext.ensureActive()
+                    val separator = uniqueTranslationSeparator(batch)
+                    val joinedText = batch.joinToString(separator = separator) { segment -> segment.text }
+                    val translatedText = translationRepository.translate(joinedText, targetLanguageCode)
+                    val translatedBatch = translatedText.split(separator)
+                    if (translatedBatch.size != batch.size) {
+                        throw StandardLyricsTranslationException("Translation service changed lyric segment boundaries")
+                    }
+                    batch.forEachIndexed { index, segment ->
+                        translatedSegments[segment.id] = translatedBatch[index]
+                    }
+                    val fraction = ((batchIndex + 1).toFloat() / chunks.size.coerceAtLeast(1).toFloat()).coerceIn(0.1f, 0.95f)
+                    hyperIslandAiTaskTracker.reportProgress(
+                        taskId = taskId,
+                        title = taskTitle,
+                        stage = "Translating (${batchIndex + 1}/${chunks.size})…",
+                        progress = fraction,
+                    )
+                }
+
+                val rebuiltLyrics = withContext(Dispatchers.Default) { document.rebuild(translatedSegments) }
+                val usableLyrics =
+                    LyricsUtils
+                        .normalizeLyricsText(rebuiltLyrics)
+                        .takeIf(LyricsUtils::hasMeaningfulLyricsContent)
+                        ?: run {
+                            hyperIslandAiTaskTracker.clearIfMatches(taskId)
+                            return TranslateLyricsResult.Empty
+                        }
+                translatedLyricsRepository.replaceLyrics(mediaId = mediaId, lyrics = usableLyrics)
+                hyperIslandAiTaskTracker.reportCompleted(
+                    taskId = taskId,
+                    title = taskTitle,
+                    summary = "Lyrics translated",
+                )
+                return TranslateLyricsResult.Success
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) {
+                    hyperIslandAiTaskTracker.clearIfMatches(taskId)
+                } else {
+                    hyperIslandAiTaskTracker.reportFailed(
+                        taskId = taskId,
+                        title = taskTitle,
+                        message = t.localizedMessage ?: "Translation failed",
+                    )
+                }
+                throw t
+            }
         }
 
         private fun resolveLanguageCode(language: String): String? {

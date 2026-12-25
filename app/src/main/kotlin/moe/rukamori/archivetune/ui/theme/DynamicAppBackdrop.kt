@@ -9,9 +9,16 @@ package moe.rukamori.archivetune.ui.theme
 
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.ColorSpace
+import android.graphics.HardwareRenderer
 import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.hardware.HardwareBuffer
+import android.media.ImageReader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
@@ -293,6 +300,131 @@ private fun PaletteFallbackBackdrop(
         colourBlob(secondary, w * (0.86f - dx * 0.08f), h * (0.32f - dy * 0.11f), 0.72f - breathing * 0.04f, 0.92f)
         colourBlob(tertiary, w * (0.38f - dx * 0.12f), h * (0.91f + dy * 0.05f), 0.82f + breathing * 0.03f, 0.90f)
         colourBlob(primary, w * (1.03f + dx * 0.04f), h * (0.94f - dy * 0.07f), 0.62f, 0.62f)
+    }
+}
+
+/**
+ * Renders a single 32-bit ARGB_8888 snapshot of ArchiveTune's exact Kawarp AGSL backdrop
+ * (`makeColourField` + `DESKTOP_KAWARP_AGSL` at 4.25x saturation, 0.88x brightness) on the GPU
+ * via [HardwareRenderer] (API 33+), so external surfaces like HyperIsland match the app's exact
+ * fluid colour field 1:1 with zero SystemUI lag.
+ */
+fun renderDynamicAppBackdropSnapshot(
+    artwork: Bitmap,
+    width: Int,
+    height: Int,
+    timeSec: Float = 2.4f,
+): Bitmap {
+    val safeSource =
+        if (artwork.config == Bitmap.Config.HARDWARE) {
+            artwork.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            artwork
+        }
+    val colourField = makeColourField(safeSource)
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val gpuBitmap = renderKawarpWithHardwareRenderer(colourField, width, height, timeSec)
+            if (gpuBitmap != null) return gpuBitmap
+        }
+        val scaled = Bitmap.createScaledBitmap(colourField, width.coerceAtLeast(1), height.coerceAtLeast(1), true)
+        val out = scaled.copy(Bitmap.Config.ARGB_8888, true)
+        if (scaled !== out) scaled.recycle()
+        val c = AndroidCanvas(out)
+        c.drawColor(android.graphics.Color.argb(64, 10, 7, 18))
+        return out
+    } finally {
+        if (colourField !== safeSource && !colourField.isRecycled) {
+            colourField.recycle()
+        }
+        if (safeSource !== artwork && !safeSource.isRecycled) {
+            safeSource.recycle()
+        }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun renderKawarpWithHardwareRenderer(
+    colourField: Bitmap,
+    width: Int,
+    height: Int,
+    timeSec: Float,
+): Bitmap? {
+    val safeWidth = width.coerceAtLeast(1)
+    val safeHeight = height.coerceAtLeast(1)
+    var imageReader: ImageReader? = null
+    var renderer: HardwareRenderer? = null
+    return try {
+        imageReader =
+            ImageReader.newInstance(
+                safeWidth,
+                safeHeight,
+                PixelFormat.RGBA_8888,
+                1,
+                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT,
+            )
+        val renderNode = RenderNode("ArchiveTuneKawarpSnapshot")
+        renderNode.setPosition(0, 0, safeWidth, safeHeight)
+        val canvas = renderNode.beginRecording()
+        try {
+            val runtimeShader = RuntimeShader(DESKTOP_KAWARP_AGSL)
+            val bitmapShader = BitmapShader(colourField, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            runtimeShader.setFloatUniform("time", timeSec)
+            runtimeShader.setFloatUniform("resolution", safeWidth.toFloat(), safeHeight.toFloat())
+            runtimeShader.setFloatUniform("saturation", 4.25f)
+            runtimeShader.setFloatUniform("beatPulse", 0.08f)
+            runtimeShader.setInputShader("content", bitmapShader)
+
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+                shader = runtimeShader
+            }
+            canvas.drawColor(0xFF0A0712.toInt())
+            canvas.drawRect(0f, 0f, safeWidth.toFloat(), safeHeight.toFloat(), paint)
+            val veil = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader =
+                    android.graphics.LinearGradient(
+                        0f,
+                        0f,
+                        0f,
+                        safeHeight.toFloat(),
+                        intArrayOf(
+                            android.graphics.Color.argb(16, 6, 8, 14),
+                            android.graphics.Color.argb(26, 6, 8, 14),
+                            android.graphics.Color.argb(96, 6, 8, 14),
+                        ),
+                        floatArrayOf(0f, 0.58f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+            }
+            canvas.drawRect(0f, 0f, safeWidth.toFloat(), safeHeight.toFloat(), veil)
+        } finally {
+            renderNode.endRecording()
+        }
+
+        renderer = HardwareRenderer().apply {
+            setSurface(imageReader.surface)
+            setOpaque(true)
+            setContentRoot(renderNode)
+        }
+        renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+
+        val image = imageReader.acquireNextImage() ?: return null
+        try {
+            val hardwareBuffer = image.hardwareBuffer ?: return null
+            try {
+                val wrapped = Bitmap.wrapHardwareBuffer(hardwareBuffer, ColorSpace.get(ColorSpace.Named.SRGB))
+                wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+            } finally {
+                hardwareBuffer.close()
+            }
+        } finally {
+            image.close()
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { renderer?.destroy() }
+        runCatching { imageReader?.close() }
     }
 }
 

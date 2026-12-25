@@ -488,6 +488,10 @@ fun NavGraphBuilder.navigationBuilder(
     composable("settings/integration") {
         IntegrationScreen(navController)
     }
+    composable(moe.rukamori.archivetune.ui.screens.settings.HyperIslandSettingsRoute) {
+        moe.rukamori.archivetune.ui.screens.settings
+            .HyperIslandSettings(navController)
+    }
     composable("settings/ai_integration") {
         AiIntegrationSettings(navController)
     }

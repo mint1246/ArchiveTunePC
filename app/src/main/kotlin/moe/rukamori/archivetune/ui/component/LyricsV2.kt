@@ -199,6 +199,9 @@ fun LyricsV2(
     modifier: Modifier = Modifier,
     textColorOverride: Color? = null,
     lyricsLineBlurOverride: Boolean? = null,
+    lyricsTextSizeOverride: Float? = null,
+    lyricsLineSpacingOverride: Float? = null,
+    fadingEdgeVerticalOverride: Dp? = null,
 ) {
     val playerConnection = LocalPlayerConnection.current ?: return
     val player = playerConnection.player
@@ -216,8 +219,13 @@ fun LyricsV2(
     // ── Preferences ──
     val (lyricsClick) = rememberPreference(LyricsClickKey, defaultValue = true)
     val (lyricsScroll) = rememberPreference(LyricsScrollKey, defaultValue = true)
-    val (lyricsTextSize) = rememberPreference(LyricsTextSizeKey, defaultValue = 26f)
-    val (lyricsLineSpacing) = rememberPreference(LyricsLineSpacingKey, defaultValue = 1.3f)
+    val (lyricsTextSizePref) = rememberPreference(LyricsTextSizeKey, defaultValue = 26f)
+    val (lyricsLineSpacingPref) = rememberPreference(LyricsLineSpacingKey, defaultValue = 1.3f)
+    val lyricsTextSize = lyricsTextSizeOverride ?: lyricsTextSizePref
+    val lyricsLineSpacing = lyricsLineSpacingOverride ?: lyricsLineSpacingPref
+    val fadingEdgeVertical = fadingEdgeVerticalOverride ?: 80.dp
+    val isCompactMode = fadingEdgeVerticalOverride != null
+    val rowSidePadding = if (isCompactMode) 4.dp else 12.dp
     val (lyricsLineBlurPreference) = rememberPreference(LyricsLineBlurKey, defaultValue = true)
     val (romanizeChinese) = rememberPreference(LyricsRomanizeChineseKey, defaultValue = true)
     val (romanizeHindi) = rememberPreference(LyricsRomanizeHindiKey, defaultValue = true)
@@ -662,7 +670,7 @@ fun LyricsV2(
         modifier =
             modifier
                 .fillMaxSize()
-                .padding(bottom = 12.dp),
+                .padding(bottom = if (isCompactMode) 0.dp else 12.dp),
     ) {
         if (lyrics == LYRICS_NOT_FOUND) {
             Box(
@@ -719,7 +727,7 @@ fun LyricsV2(
             }
         val density = LocalDensity.current
         val textMeasurer = rememberTextMeasurer()
-        val rowHorizontalPaddingPx = with(density) { (12.dp + SHAPED_HORIZONTAL_OVERSCAN).roundToPx() * 2 }
+        val rowHorizontalPaddingPx = with(density) { (rowSidePadding + SHAPED_HORIZONTAL_OVERSCAN).roundToPx() * 2 }
         val contentWidthPx = (constraints.maxWidth - rowHorizontalPaddingPx).coerceAtLeast(1)
         val geometryCache =
             remember(entriesWithWords, mainLyricTextStyle, contentWidthPx, textMeasurer) {
@@ -729,8 +737,18 @@ fun LyricsV2(
                     exactWidthPx = contentWidthPx,
                 )
             }
-        val headSpacerHeight = (maxHeight * LYRIC_FOCAL_RATIO - 28.dp).coerceAtLeast(120.dp)
-        val tailSpacerHeight = (maxHeight * (1f - LYRIC_FOCAL_RATIO)).coerceAtLeast(300.dp)
+        val headSpacerHeight =
+            if (isCompactMode) {
+                (maxHeight * LYRIC_FOCAL_RATIO - 14.dp).coerceAtLeast(16.dp)
+            } else {
+                (maxHeight * LYRIC_FOCAL_RATIO - 28.dp).coerceAtLeast(120.dp)
+            }
+        val tailSpacerHeight =
+            if (isCompactMode) {
+                (maxHeight * (1f - LYRIC_FOCAL_RATIO)).coerceAtLeast(64.dp)
+            } else {
+                (maxHeight * (1f - LYRIC_FOCAL_RATIO)).coerceAtLeast(300.dp)
+            }
 
         LaunchedEffect(entriesWithWords, entryEndTimes, isSynced, geometryCache) {
             if (!isSynced || entriesWithWords.isEmpty()) return@LaunchedEffect
@@ -758,7 +776,7 @@ fun LyricsV2(
                 Modifier
                     .fillMaxSize()
                     .nestedScroll(nestedScrollConnection)
-                    .smoothFadingEdge(vertical = 80.dp)
+                    .smoothFadingEdge(vertical = fadingEdgeVertical)
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -784,7 +802,7 @@ fun LyricsV2(
                     val startTimeMs = item.time
                     val isActive = index in activeInstrumentalIndices
                     val animatedInstrHeight by animateDpAsState(
-                        targetValue = if (isActive) 64.dp else 0.dp,
+                        targetValue = if (isActive) (if (isCompactMode) 36.dp else 64.dp) else 0.dp,
                         animationSpec =
                             spring(
                                 dampingRatio = 0.85f,
@@ -842,8 +860,8 @@ fun LyricsV2(
                             Modifier
                                 .fillMaxWidth()
                                 .padding(
-                                    start = 12.dp,
-                                    end = 12.dp,
+                                    start = rowSidePadding,
+                                    end = rowSidePadding,
                                     top =
                                         if (index == 0 || (index == 1 && entriesWithWords[0] == HEAD_LYRICS_ENTRY)) {
                                             0.dp
@@ -972,8 +990,8 @@ fun LyricsV2(
                                         },
                                     shape = RoundedCornerShape(8.dp),
                                 ).padding(
-                                    start = 12.dp,
-                                    end = 12.dp,
+                                    start = rowSidePadding,
+                                    end = rowSidePadding,
                                     top =
                                         if (index == 0 ||
                                             (index == 1 && entriesWithWords[0] == HEAD_LYRICS_ENTRY)

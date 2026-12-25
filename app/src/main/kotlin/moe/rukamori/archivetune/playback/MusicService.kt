@@ -383,6 +383,17 @@ class MusicService :
     @Inject
     lateinit var nextStreamPreloader: NextStreamPreloader
 
+    @Inject
+    lateinit var prepareLyricsUseCase: moe.rukamori.archivetune.lyrics.PrepareLyricsUseCase
+
+    @Inject
+    lateinit var androidLyricsAligner: moe.rukamori.archivetune.lyrics.ai.AndroidLyricsAligner
+
+    @Inject
+    lateinit var hyperIslandAiTaskTracker: moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandAiTaskTracker
+
+    private var hyperIslandCoordinator: moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandPlaybackCoordinator? = null
+
     private var playbackPreloadConfiguration: PlaybackPreloadConfiguration? = null
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -1034,6 +1045,10 @@ class MusicService :
         }.onFailure { error ->
             Timber.tag("Together").v(error, "Unable to show participant notification")
         }
+        hyperIslandCoordinator?.showTransientPartyEvent(
+            title = getString(R.string.music_together),
+            message = contentText,
+        )
     }
 
     private fun showTogetherInactivityNotification() {
@@ -1436,6 +1451,21 @@ class MusicService :
                 scope = scope,
                 loadWidgetInsights = loadWidgetInsightsUseCase,
             )
+        hyperIslandCoordinator =
+            moe.rukamori.archivetune.utils.oem.hyperisland
+                .HyperIslandPlaybackCoordinator(
+                    service = this,
+                    player = player,
+                    scope = scope,
+                    currentMediaMetadata = currentMediaMetadata,
+                    currentSong = currentSong,
+                    currentFormat = currentFormat,
+                    sleepTimerState = sleepTimer.stateFlow,
+                    togetherSessionState = togetherSessionState,
+                    prepareLyricsUseCase = prepareLyricsUseCase,
+                    androidLyricsAligner = androidLyricsAligner,
+                    aiTaskTracker = hyperIslandAiTaskTracker,
+                ).also { it.start() }
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         audioOutputResolver = AudioOutputResolver(audioManager)
@@ -7433,10 +7463,12 @@ if (
                         ),
                 )
         }
+        hyperIslandCoordinator?.onPlaybackStateOrPositionChanged()
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         super.onIsPlayingChanged(isPlaying)
+        hyperIslandCoordinator?.onPlaybackStateOrPositionChanged()
         sampleYouTubeListening(isPlaying)
         youtubeListenSamplingJob?.cancel()
         youtubeListenSamplingJob = if (!isPlaying) null else scope.launch {
@@ -7813,6 +7845,7 @@ if (
         if (!isCrossfading && !crossfadeHandoffInProgress) {
             scheduleCrossfade()
         }
+        hyperIslandCoordinator?.onPlaybackStateOrPositionChanged()
     }
 
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -8920,6 +8953,8 @@ if (
         if (::beatAnalysis.isInitialized) {
             runCatching { beatAnalysis.close() }
         }
+        runCatching { hyperIslandCoordinator?.close() }
+        hyperIslandCoordinator = null
         sponsorBlockPlaybackController.detach()
         discordServiceStopping = true
         requestDiscordSync(
@@ -9102,6 +9137,26 @@ if (
                     player.play()
                 }
             }
+
+            ACTION_HYPER_ISLAND_TOGGLE_LIKE -> {
+                toggleLike()
+            }
+
+            ACTION_HYPER_ISLAND_SLEEP_ADD_5M -> {
+                sleepTimer.extendMinutes(5)
+            }
+
+            ACTION_HYPER_ISLAND_SLEEP_END_TRACK -> {
+                sleepTimer.startEndOfTrack()
+            }
+
+            ACTION_HYPER_ISLAND_SLEEP_CANCEL -> {
+                sleepTimer.clear()
+            }
+
+            ACTION_HYPER_ISLAND_LEAVE_PARTY -> {
+                leaveTogether()
+            }
         }
         super.onStartCommand(intent, flags, startId)
         return START_NOT_STICKY
@@ -9128,6 +9183,12 @@ if (
     fun updateWidget() {
         widgetUpdater.update()
         widgetUpdater.updateProgressTracking()
+    }
+
+    internal fun refreshMediaNotificationForHyperIsland() {
+        if (::mediaSession.isInitialized) {
+            onUpdateNotification(mediaSession, false)
+        }
     }
 
     class MusicBinder internal constructor(service: MusicService) : Binder() {
@@ -9190,6 +9251,16 @@ if (
         const val CHANNEL_ID = "music_channel_01"
         const val ACTION_MEDIA_NOTIFICATION_DISMISSED =
             "moe.rukamori.archivetune.action.MEDIA_NOTIFICATION_DISMISSED"
+        const val ACTION_HYPER_ISLAND_TOGGLE_LIKE =
+            "moe.rukamori.archivetune.action.HYPER_ISLAND_TOGGLE_LIKE"
+        const val ACTION_HYPER_ISLAND_SLEEP_ADD_5M =
+            "moe.rukamori.archivetune.action.HYPER_ISLAND_SLEEP_ADD_5M"
+        const val ACTION_HYPER_ISLAND_SLEEP_END_TRACK =
+            "moe.rukamori.archivetune.action.HYPER_ISLAND_SLEEP_END_TRACK"
+        const val ACTION_HYPER_ISLAND_SLEEP_CANCEL =
+            "moe.rukamori.archivetune.action.HYPER_ISLAND_SLEEP_CANCEL"
+        const val ACTION_HYPER_ISLAND_LEAVE_PARTY =
+            "moe.rukamori.archivetune.action.HYPER_ISLAND_LEAVE_PARTY"
         const val EXTRA_MEDIA_NOTIFICATION_DELETE_INTENT =
             "moe.rukamori.archivetune.extra.MEDIA_NOTIFICATION_DELETE_INTENT"
         const val NOTIFICATION_ID = 888

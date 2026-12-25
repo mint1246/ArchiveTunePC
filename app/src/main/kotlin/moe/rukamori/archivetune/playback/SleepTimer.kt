@@ -13,7 +13,19 @@ import androidx.compose.runtime.setValue
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import moe.rukamori.archivetune.playback.api.SleepTimerController
+import kotlin.math.ceil
+
+data class SleepTimerSnapshot(
+    val triggerTime: Long = -1L,
+    val pauseWhenSongEnd: Boolean = false,
+) {
+    val isActive: Boolean
+        get() = triggerTime != -1L || pauseWhenSongEnd
+}
 
 class SleepTimer(
     scope: CoroutineScope,
@@ -27,16 +39,32 @@ class SleepTimer(
     val isActive: Boolean
         get() = triggerTime != -1L || pauseWhenSongEnd
 
+    private val _stateFlow = MutableStateFlow(SleepTimerSnapshot())
+    val stateFlow: StateFlow<SleepTimerSnapshot> = _stateFlow.asStateFlow()
+
     private val controller = SleepTimerController(
         scope = scope,
         pause = service::pauseFromSleepTimer,
         onStateChanged = { state ->
             triggerTime = state.triggerTime
             pauseWhenSongEnd = state.pauseWhenSongEnd
+            _stateFlow.value =
+                SleepTimerSnapshot(
+                    triggerTime = state.triggerTime,
+                    pauseWhenSongEnd = state.pauseWhenSongEnd,
+                )
         },
     )
 
     fun start(minute: Int) = controller.start(minute)
+
+    fun startEndOfTrack() = controller.start(-1)
+
+    fun extendMinutes(extraMinutes: Int) {
+        val remainingMs = (triggerTime - System.currentTimeMillis()).coerceAtLeast(0L)
+        val remainingMinutes = ceil(remainingMs / 60_000.0).toInt()
+        controller.start((remainingMinutes + extraMinutes).coerceAtLeast(1))
+    }
 
     fun clear() = controller.clear()
 

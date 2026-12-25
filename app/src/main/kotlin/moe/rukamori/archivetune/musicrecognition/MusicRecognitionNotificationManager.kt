@@ -13,15 +13,27 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import android.util.Base64
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import moe.rukamori.archivetune.MainActivity
 import moe.rukamori.archivetune.R
+import moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandPayloadBuilder
+import moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandPreferences
+import moe.rukamori.archivetune.utils.oem.hyperisland.IslandActionSpec
+import moe.rukamori.archivetune.utils.oem.hyperisland.IslandPictureAsset
+import moe.rukamori.archivetune.utils.oem.hyperisland.IslandSemanticTone
+import moe.rukamori.archivetune.utils.oem.hyperisland.IslandTextSlot
+import moe.rukamori.archivetune.utils.oem.hyperisland.IslandTimerSpec
 import javax.inject.Inject
 
 class MusicRecognitionNotificationManager
@@ -29,6 +41,18 @@ class MusicRecognitionNotificationManager
     constructor(
         @ApplicationContext private val context: Context,
     ) {
+        private val prefsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Volatile
+        private var hyperIslandPrefs: HyperIslandPreferences = HyperIslandPreferences()
+
+        init {
+            prefsScope.launch {
+                HyperIslandPreferences.observe(context).collect { prefs ->
+                    hyperIslandPrefs = prefs
+                }
+            }
+        }
         fun createChannel() {
             val channel =
                 NotificationChannel(
@@ -43,31 +67,117 @@ class MusicRecognitionNotificationManager
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
 
-        fun listening(): Notification =
-            baseBuilder(
-                title = context.getString(R.string.music_recognition_notification_listening_title),
-                text = context.getString(R.string.music_recognition_notification_listening_text),
-                status = R.string.music_recognition_notification_status_listening,
-                alert = true,
-            ).setProgress(0, 0, true)
-                .addAction(
-                    R.drawable.close,
-                    context.getString(R.string.cancel),
-                    cancelPendingIntent(),
-                ).build()
+        fun listening(): Notification {
+            val title = context.getString(R.string.music_recognition_notification_listening_title)
+            val text = context.getString(R.string.music_recognition_notification_listening_text)
+            val cancelLabel = context.getString(R.string.cancel)
+            val cancelIntent = cancelPendingIntent()
+            val builder =
+                baseBuilder(
+                    title = title,
+                    text = text,
+                    status = R.string.music_recognition_notification_status_listening,
+                    alert = true,
+                ).setOngoing(true)
+                    .setProgress(0, 0, true)
+                    .addAction(
+                        R.drawable.close,
+                        cancelLabel,
+                        cancelIntent,
+                    )
 
-        fun processing(): Notification =
-            baseBuilder(
-                title = context.getString(R.string.music_recognition_notification_processing_title),
-                text = context.getString(R.string.music_recognition_notification_processing_text),
-                status = R.string.music_recognition_notification_status_processing,
-                alert = false,
-            ).setProgress(0, 0, true)
-                .addAction(
-                    R.drawable.close,
-                    context.getString(R.string.cancel),
-                    cancelPendingIntent(),
-                ).build()
+            val prefs = hyperIslandPrefs
+            if (prefs.enabled && prefs.recognitionEnabled) {
+                val countUp = IslandTimerSpec.countUp()
+                val cancelAction =
+                    Notification.Action
+                        .Builder(
+                            Icon.createWithResource(context, R.drawable.close),
+                            cancelLabel,
+                            cancelIntent,
+                        ).build()
+                HyperIslandPayloadBuilder(
+                    business = "archivetune_recognition",
+                    ticker = title,
+                ).setEnableFloat(true)
+                    .setPriority(3)
+                    .setHighlightColor(IslandSemanticTone.NEUTRAL.fallbackHex)
+                    .setSmallWindowTarget(if (prefs.floatingWindowTap) MainActivity::class.java.name else null)
+                    .setSmallIsland(picKey = "mic", timer = countUp)
+                    .setBigIsland(
+                        left = IslandTextSlot(title = title, content = text, picKey = "mic"),
+                        rightTimer = countUp,
+                    ).setBaseInfo(title = title, content = text, picKey = "mic")
+                    .setHighlightInfo(title = title, content = text, timer = countUp)
+                    .addPicture(IslandPictureAsset.fromResource(context, "mic", R.drawable.mic))
+                    .addAction(
+                        IslandActionSpec(
+                            key = "cancel_rec",
+                            notificationAction = cancelAction,
+                            title = cancelLabel,
+                            isTextButton = true,
+                        ),
+                    ).setLiveUpdateFallback(shortText = "Listening", tone = IslandSemanticTone.NEUTRAL, promote = true)
+                    .applyTo(builder, includeCustomRemoteViews = false)
+            }
+
+            return builder.build()
+        }
+
+        fun processing(): Notification {
+            val title = context.getString(R.string.music_recognition_notification_processing_title)
+            val text = context.getString(R.string.music_recognition_notification_processing_text)
+            val cancelLabel = context.getString(R.string.cancel)
+            val cancelIntent = cancelPendingIntent()
+            val builder =
+                baseBuilder(
+                    title = title,
+                    text = text,
+                    status = R.string.music_recognition_notification_status_processing,
+                    alert = false,
+                ).setOngoing(true)
+                    .setProgress(0, 0, true)
+                    .addAction(
+                        R.drawable.close,
+                        cancelLabel,
+                        cancelIntent,
+                    )
+
+            val prefs = hyperIslandPrefs
+            if (prefs.enabled && prefs.recognitionEnabled) {
+                val cancelAction =
+                    Notification.Action
+                        .Builder(
+                            Icon.createWithResource(context, R.drawable.close),
+                            cancelLabel,
+                            cancelIntent,
+                        ).build()
+                HyperIslandPayloadBuilder(
+                    business = "archivetune_recognition",
+                    ticker = title,
+                ).setPriority(3)
+                    .setHighlightColor(IslandSemanticTone.WARNING.fallbackHex)
+                    .setSmallWindowTarget(if (prefs.floatingWindowTap) MainActivity::class.java.name else null)
+                    .setSmallIsland(picKey = "mic", title = "Matching")
+                    .setBigIsland(
+                        left = IslandTextSlot(title = title, content = text, picKey = "mic"),
+                        right = IslandTextSlot(title = "Matching…", showHighlightColor = true),
+                    ).setBaseInfo(title = title, content = text, picKey = "mic")
+                    .setHighlightInfo(title = title, content = text)
+                    .addPicture(IslandPictureAsset.fromResource(context, "mic", R.drawable.auto_awesome))
+                    .addAction(
+                        IslandActionSpec(
+                            key = "cancel_rec",
+                            notificationAction = cancelAction,
+                            title = cancelLabel,
+                            isTextButton = true,
+                        ),
+                    ).setLiveUpdateFallback(shortText = "Matching", tone = IslandSemanticTone.WARNING, promote = true)
+                    .applyTo(builder, includeCustomRemoteViews = false)
+            }
+
+            return builder.build()
+        }
 
         fun result(track: RecognizedTrack): Notification {
             val summary =
@@ -103,15 +213,59 @@ class MusicRecognitionNotificationManager
                         }
                 }.joinToString("\n")
 
-            return baseBuilder(
-                title = track.title,
-                text = summary,
-                status = R.string.music_recognition_notification_status_result,
-                alert = true,
-            ).setContentIntent(resultPendingIntent(track))
-                .setStyle(NotificationCompat.BigTextStyle().bigText(details))
-                .setTimeoutAfter(ResultNotificationTimeoutMillis)
-                .build()
+            val openResultIntent = resultPendingIntent(track)
+            val builder =
+                baseBuilder(
+                    title = track.title,
+                    text = summary,
+                    status = R.string.music_recognition_notification_status_result,
+                    alert = true,
+                ).setContentIntent(openResultIntent)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(details))
+                    .setTimeoutAfter(ResultNotificationTimeoutMillis)
+
+            val prefs = hyperIslandPrefs
+            if (prefs.enabled && prefs.recognitionEnabled) {
+                val openAction =
+                    Notification.Action
+                        .Builder(
+                            Icon.createWithResource(context, R.drawable.play),
+                            context.getString(R.string.play),
+                            openResultIntent,
+                        ).build()
+                HyperIslandPayloadBuilder(
+                    business = "archivetune_recognition_result",
+                    ticker = "${track.title} - ${track.artist}",
+                ).setEnableFloat(true)
+                    .setPriority(3)
+                    .setTimeout(15_000L)
+                    .setHighlightColor(IslandSemanticTone.SUCCESS.fallbackHex)
+                    .setSmallWindowTarget(if (prefs.floatingWindowTap) MainActivity::class.java.name else null)
+                    .setSmallIsland(picKey = "match", title = "Matched")
+                    .setBigIsland(
+                        left = IslandTextSlot(title = track.title, content = track.artist, picKey = "match"),
+                        right = IslandTextSlot(title = "Found", showHighlightColor = true),
+                    ).setBaseInfo(
+                        title = track.title,
+                        content = summary,
+                        picKey = "match",
+                    ).setHighlightInfo(
+                        title = track.title,
+                        content = track.artist,
+                        subContent = track.album,
+                    ).addPicture(IslandPictureAsset.fromResource(context, "match", R.drawable.music_note))
+                    .addAction(
+                        IslandActionSpec(
+                            key = "open_match",
+                            notificationAction = openAction,
+                            title = context.getString(R.string.play),
+                            isTextButton = true,
+                        ),
+                    ).setLiveUpdateFallback(shortText = "Matched", tone = IslandSemanticTone.SUCCESS, promote = false)
+                    .applyTo(builder, includeCustomRemoteViews = false)
+            }
+
+            return builder.build()
         }
 
         fun failure(failure: MusicRecognitionFailure): Notification {
@@ -152,14 +306,35 @@ class MusicRecognitionNotificationManager
                     }
                 }
 
-            return baseBuilder(
-                title = context.getString(title),
-                text = context.getString(text),
-                status = R.string.music_recognition_notification_status_result,
-                alert = true,
-            ).setStyle(NotificationCompat.BigTextStyle().bigText(context.getString(text)))
-                .setTimeoutAfter(ResultNotificationTimeoutMillis)
-                .build()
+            val titleStr = context.getString(title)
+            val textStr = context.getString(text)
+            val builder =
+                baseBuilder(
+                    title = titleStr,
+                    text = textStr,
+                    status = R.string.music_recognition_notification_status_result,
+                    alert = true,
+                ).setStyle(NotificationCompat.BigTextStyle().bigText(textStr))
+                    .setTimeoutAfter(ResultNotificationTimeoutMillis)
+
+            val prefs = hyperIslandPrefs
+            if (prefs.enabled && prefs.recognitionEnabled) {
+                HyperIslandPayloadBuilder(
+                    business = "archivetune_recognition_fail",
+                    ticker = titleStr,
+                ).setEnableFloat(true)
+                    .setTimeout(5_000L)
+                    .setHighlightColor(IslandSemanticTone.DANGER.fallbackHex)
+                    .setSmallIsland(picKey = "err", title = "No match")
+                    .setBigIsland(
+                        left = IslandTextSlot(title = titleStr, content = textStr, picKey = "err"),
+                    ).setBaseInfo(title = titleStr, content = textStr, picKey = "err")
+                    .addPicture(IslandPictureAsset.fromResource(context, "err", R.drawable.mic))
+                    .setLiveUpdateFallback(shortText = "No match", tone = IslandSemanticTone.DANGER, promote = false)
+                    .applyTo(builder, includeCustomRemoteViews = false)
+            }
+
+            return builder.build()
         }
 
         fun notify(notification: Notification) {

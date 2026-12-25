@@ -939,6 +939,22 @@ val TogetherOnlineEndpointLastCheckedAtKey = longPreferencesKey("together_online
 
 val RedownloadOnRestoreKey = booleanPreferencesKey("redownloadOnRestore")
 
+// Xiaomi HyperIsland (HyperOS 3/4+) & Android 16/17 Live Updates
+val HyperIslandEnabledKey = booleanPreferencesKey("hyper_island_enabled")
+val HyperIslandNowPlayingEnabledKey = booleanPreferencesKey("hyper_island_now_playing_enabled")
+val HyperIslandExpandedLyricsEnabledKey = booleanPreferencesKey("hyper_island_expanded_lyrics_enabled")
+val HyperIslandDynamicBackgroundEnabledKey = booleanPreferencesKey("hyper_island_dynamic_background_enabled")
+val HyperIslandShowTranslationKey = booleanPreferencesKey("hyper_island_show_translation")
+val HyperIslandSleepTimerEnabledKey = booleanPreferencesKey("hyper_island_sleep_timer_enabled")
+val HyperIslandDownloadsEnabledKey = booleanPreferencesKey("hyper_island_downloads_enabled")
+val HyperIslandPartyEnabledKey = booleanPreferencesKey("hyper_island_party_enabled")
+val HyperIslandRecognitionEnabledKey = booleanPreferencesKey("hyper_island_recognition_enabled")
+val HyperIslandAiTasksEnabledKey = booleanPreferencesKey("hyper_island_ai_tasks_enabled")
+val HyperIslandFloatingWindowTapKey = booleanPreferencesKey("hyper_island_floating_window_tap")
+val HyperIslandLyricsBroadcastEnabledKey = booleanPreferencesKey("hyper_island_lyrics_broadcast_enabled")
+val HyperIslandAnimatedLyricsEnabledKey = booleanPreferencesKey("hyper_island_animated_lyrics_enabled")
+val HyperIslandReplaceMediaNotifKey = booleanPreferencesKey("hyper_island_replace_media_notif")
+
 enum class UpdateChannel {
     STABLE,
     ARTIFACT,

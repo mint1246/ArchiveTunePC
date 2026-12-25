@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="72dp"
+            android:height="24dp"
+            android:viewportWidth="72"
+            android:viewportHeight="24">
+            <group
+                android:name="dot1"
+                android:pivotX="12"
+                android:pivotY="12">
+                <path
+                    android:name="dot1_path"
+                    android:fillColor="#FFFFFFFF"
+                    android:pathData="M12,7 A5,5 0 1,0 12,17 A5,5 0 1,0 12,7 Z" />
+            </group>
+            <group
+                android:name="dot2"
+                android:pivotX="36"
+                android:pivotY="12">
+                <path
+                    android:name="dot2_path"
+                    android:fillColor="#FFFFFFFF"
+                    android:pathData="M36,7 A5,5 0 1,0 36,17 A5,5 0 1,0 36,7 Z" />
+            </group>
+            <group
+                android:name="dot3"
+                android:pivotX="60"
+                android:pivotY="12">
+                <path
+                    android:name="dot3_path"
+                    android:fillColor="#FFFFFFFF"
+                    android:pathData="M60,7 A5,5 0 1,0 60,17 A5,5 0 1,0 60,7 Z" />
+            </group>
+        </vector>
+    </aapt:attr>
+
+    <target android:name="dot1">
+        <aapt:attr name="android:animation">
+            <set android:ordering="together">
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="translateY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:valueFrom="2"
+                    android:valueTo="-3"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleX"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+
+    <target android:name="dot2">
+        <aapt:attr name="android:animation">
+            <set android:ordering="together">
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="translateY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="240"
+                    android:valueFrom="2"
+                    android:valueTo="-3"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleX"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="240"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="240"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+
+    <target android:name="dot3">
+        <aapt:attr name="android:animation">
+            <set android:ordering="together">
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="translateY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="480"
+                    android:valueFrom="2"
+                    android:valueTo="-3"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleX"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="480"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="900"
+                    android:interpolator="@android:interpolator/accelerate_decelerate"
+                    android:propertyName="scaleY"
+                    android:repeatCount="infinite"
+                    android:repeatMode="reverse"
+                    android:startOffset="480"
+                    android:valueFrom="0.72"
+                    android:valueTo="1.12"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+</animated-vector>
