@@ -83,6 +83,7 @@ import coil3.toBitmap
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +93,7 @@ import moe.rukamori.archivetune.MainActivity
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
 import moe.rukamori.archivetune.db.MusicDatabase
+import moe.rukamori.archivetune.lyrics.LyricsHelper
 import moe.rukamori.archivetune.lyrics.PrepareLyricsUseCase
 import moe.rukamori.archivetune.lyrics.PreparedLyrics
 import moe.rukamori.archivetune.playback.MusicService
@@ -116,6 +118,9 @@ import javax.inject.Inject
 class HyperIslandLiveOverlayActivity : ComponentActivity() {
     @Inject
     lateinit var database: MusicDatabase
+
+    @Inject
+    lateinit var lyricsHelper: LyricsHelper
 
     @Inject
     lateinit var prepareLyricsUseCase: PrepareLyricsUseCase
@@ -161,6 +166,8 @@ class HyperIslandLiveOverlayActivity : ComponentActivity() {
                 ) {
                     HyperIslandLiveOverlayContent(
                         playerConnection = connection,
+                        database = database,
+                        lyricsHelper = lyricsHelper,
                         prepareLyricsUseCase = prepareLyricsUseCase,
                         onDismissFinished = { finishWithoutTransition() },
                         onOpenFullApp = {
@@ -216,6 +223,8 @@ private val EXPANDED_ISLAND_HEIGHT = 420.dp
 @Composable
 private fun HyperIslandLiveOverlayContent(
     playerConnection: PlayerConnection?,
+    database: MusicDatabase,
+    lyricsHelper: LyricsHelper,
     prepareLyricsUseCase: PrepareLyricsUseCase,
     onDismissFinished: () -> Unit,
     onOpenFullApp: () -> Unit,
@@ -301,6 +310,24 @@ private fun HyperIslandLiveOverlayContent(
         if (loaded != null) {
             artworkBitmap = loaded
             seedPalette = withContext(Dispatchers.Default) { loaded.extractThemeSeedPalette() }
+        }
+    }
+
+    LaunchedEffect(mediaMetadata?.id) {
+        val meta = mediaMetadata ?: return@LaunchedEffect
+        if (meta.isPodcast) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (database.lyrics(meta.id).first() == null) {
+                    val fetched = lyricsHelper.getLyrics(meta)
+                    database.query {
+                        insertLyricsIfAbsent(
+                            id = meta.id,
+                            lyrics = fetched,
+                        )
+                    }
+                }
+            }
         }
     }
 

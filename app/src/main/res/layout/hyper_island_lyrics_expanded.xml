@@ -3,7 +3,8 @@
     android:id="@+id/hyper_island_root"
     android:layout_width="match_parent"
     android:layout_height="185dp"
-    android:background="#FF0A0712">
+    android:background="@drawable/hyper_island_card_bg"
+    android:clipToOutline="true">
 
     <!-- Exact 1:1 GPU-rendered Kawarp DynamicAppBackdrop (single texture = ZERO SystemUI lag!) -->
     <ImageView

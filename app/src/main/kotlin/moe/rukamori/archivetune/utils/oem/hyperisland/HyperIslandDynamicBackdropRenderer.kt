@@ -53,6 +53,7 @@ object HyperIslandDynamicBackdropRenderer {
     private const val ARTWORK_SIZE_PX = 144
     private const val BACKDROP_WIDTH_PX = 640
     private const val BACKDROP_HEIGHT_PX = 300
+    private const val BACKDROP_CORNER_RADIUS_PX = 36f
 
     suspend fun render(
         cacheKey: String,
@@ -80,13 +81,17 @@ object HyperIslandDynamicBackdropRenderer {
             val lightBgArgb = PlayerBackgroundColorUtils.darkenColor(comfortablePrimary, 0.50f).toArgb()
 
             val roundedArt = createRoundedSquareBitmap(safeSource, ARTWORK_SIZE_PX, cornerRadiusFraction = 0.24f)
-            val kawarpBackdrop =
+            val rawBackdrop =
                 renderDynamicAppBackdropSnapshot(
                     artwork = safeSource,
                     width = BACKDROP_WIDTH_PX,
                     height = BACKDROP_HEIGHT_PX,
                     timeSec = 2.4f,
                 )
+            val kawarpBackdrop = createRoundedRectBitmap(rawBackdrop, cornerRadiusPx = BACKDROP_CORNER_RADIUS_PX)
+            if (kawarpBackdrop !== rawBackdrop && !rawBackdrop.isRecycled) {
+                rawBackdrop.recycle()
+            }
 
             if (safeSource !== sourceBitmap && !safeSource.isRecycled) {
                 safeSource.recycle()
@@ -144,6 +149,20 @@ object HyperIslandDynamicBackdropRenderer {
         val srcRect = Rect(left, top, left + minDim, top + minDim)
         val dstRect = Rect(0, 0, targetSize, targetSize)
         canvas.drawBitmap(source, srcRect, dstRect, paint)
+        return output
+    }
+
+    private fun createRoundedRectBitmap(
+        source: Bitmap,
+        cornerRadiusPx: Float,
+    ): Bitmap {
+        val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val rect = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat())
+        canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, paint)
+        paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        canvas.drawBitmap(source, 0f, 0f, paint)
         return output
     }
 }

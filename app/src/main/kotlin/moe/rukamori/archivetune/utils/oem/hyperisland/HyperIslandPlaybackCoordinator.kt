@@ -547,6 +547,22 @@ internal class HyperIslandPlaybackCoordinator(
                 liveOverlayIntent = liveOverlayIntent,
             )
 
+        val nowEpochMs = System.currentTimeMillis()
+        val bigPillTimer =
+            if (isPlaying) {
+                if (durationMs > 0L) {
+                    val remainingMs = (durationMs - positionMs).coerceAtLeast(0L)
+                    IslandTimerSpec.countDown(
+                        targetEpochMs = nowEpochMs + remainingMs,
+                        totalDurationMs = durationMs,
+                    )
+                } else {
+                    IslandTimerSpec.countUp(startEpochMs = (nowEpochMs - positionMs).coerceAtLeast(0L))
+                }
+            } else {
+                null
+            }
+
         val payload =
             HyperIslandPayloadBuilder(
                 business = "archivetune_music",
@@ -564,10 +580,9 @@ internal class HyperIslandPlaybackCoordinator(
                 .setMediaShareData(title = metadata.title, content = artistText)
                 .setTickerPic("artwork")
                 .setAod(title = metadata.title, picKey = "artwork")
-                // Collapsed pill: rounded album art + circular progress ring in dynamic cover color
+                // Split collapsed pill: rounded album art + circular progress ring in dynamic cover color
                 .setSmallIsland(
                     picKey = "artwork",
-                    title = badge?.substringBefore(" · ")?.takeIf { it.contains("x") || it.contains("st") },
                     progress =
                         IslandProgressSpec(
                             progress = progressPercent,
@@ -575,7 +590,8 @@ internal class HyperIslandPlaybackCoordinator(
                             bgColorHex = "#38FFFFFF",
                         ),
                 )
-                // Big Island around punch-hole: artwork + track/artist on left, live lyric/badge + circular progress on right
+                // Main minimized pill around punch-hole: album art + song title on left,
+                // live native ticking remaining/elapsed timer on right (or "Paused" when paused)
                 .setBigIsland(
                     left =
                         IslandTextSlot(
@@ -584,22 +600,15 @@ internal class HyperIslandPlaybackCoordinator(
                             picKey = "artwork",
                         ),
                     right =
-                        IslandTextSlot(
-                            title =
-                                if (prefs.expandedLyricsEnabled && lyricSnapshot != null) {
-                                    lyricSnapshot.primaryLine
-                                } else {
-                                    badge ?: "$progressPercent%"
-                                },
-                            content = badge,
-                            showHighlightColor = true,
-                        ),
-                    rightProgress =
-                        IslandProgressSpec(
-                            progress = progressPercent,
-                            colorHex = accentHex,
-                            bgColorHex = "#38FFFFFF",
-                        ),
+                        if (bigPillTimer == null) {
+                            IslandTextSlot(
+                                title = "Paused",
+                                showHighlightColor = true,
+                            )
+                        } else {
+                            null
+                        },
+                    rightTimer = bigPillTimer,
                 )
                 // Expanded Focus Card structured template (HyperOS 4+ native card + dynamic bgInfo)
                 .setBaseInfo(

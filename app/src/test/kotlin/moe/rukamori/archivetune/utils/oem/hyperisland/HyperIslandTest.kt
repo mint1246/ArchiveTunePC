@@ -65,9 +65,15 @@ class HyperIslandTest {
                 .buildJsonParam()
 
         val root = JSONObject(jsonStr)
+        assertTrue(root.getBoolean("isShowNotification"))
         val paramV2 = root.getJSONObject("param_v2")
+        assertEquals(3, paramV2.getInt("protocol"))
         assertEquals("archivetune_music", paramV2.getString("business"))
         assertTrue(paramV2.getBoolean("updatable"))
+        assertEquals(
+            "moe.rukamori.archivetune.MainActivity",
+            paramV2.getJSONObject("smallWindowInfo").getString("targetPage"),
+        )
 
         // Dynamic background block
         val bgInfo = paramV2.getJSONObject("bgInfo")
@@ -83,9 +89,9 @@ class HyperIslandTest {
 
         // Island capsule & expanded punch-hole blocks
         val island = paramV2.getJSONObject("param_island")
+        assertEquals(2, island.getInt("islandPriority"))
+        assertFalse(island.getBoolean("dismissIsland"))
         assertEquals("#EC4899", island.getString("highlightColor"))
-        assertEquals("moe.rukamori.archivetune.MainActivity", island.getString("smallWindowTarget"))
-        assertTrue(island.getBoolean("enableSmallWindow"))
 
         val combinePic = island.getJSONObject("smallIslandArea").getJSONObject("combinePicInfo")
         assertEquals("miui.focus.pic_artwork", combinePic.getJSONObject("picInfo").getString("pic"))
@@ -100,6 +106,7 @@ class HyperIslandTest {
             64,
             bigArea.getJSONObject("progressTextInfo").getJSONObject("progressInfo").getInt("progress"),
         )
+        assertFalse(bigArea.has("imageTextInfoRight"))
     }
 
     @Test
@@ -121,22 +128,39 @@ class HyperIslandTest {
             ).buildJsonParam()
 
         val paramV2 = JSONObject(jsonStr).getJSONObject("param_v2")
-        val smallTimer =
+        val smallPic =
             paramV2
                 .getJSONObject("param_island")
                 .getJSONObject("smallIslandArea")
-                .getJSONObject("timerInfo")
-        assertEquals(-1, smallTimer.getInt("timerType"))
-        assertEquals(targetEpoch, smallTimer.getLong("timerWhen"))
+                .getJSONObject("picInfo")
+        assertEquals("miui.focus.pic_sleep", smallPic.getString("pic"))
 
         val bigTimer =
             paramV2
                 .getJSONObject("param_island")
                 .getJSONObject("bigIslandArea")
-                .getJSONObject("fixedWidthDigitInfo")
+                .getJSONObject("sameWidthDigitInfo")
                 .getJSONObject("timerInfo")
         assertEquals(-1, bigTimer.getInt("timerType"))
         assertEquals(targetEpoch, bigTimer.getLong("timerWhen"))
+        assertTrue(bigTimer.has("timerTotal"))
+
+        // Also verify custom DIY JSON carries param_island for RemoteViews cards
+        val customJson =
+            JSONObject(
+                HyperIslandPayloadBuilder(
+                    business = "archivetune_music",
+                    ticker = "Ghost Town",
+                ).setSmallIsland(picKey = "artwork", progress = IslandProgressSpec(progress = 40, colorHex = "#6EA8FF"))
+                    .setBigIsland(
+                        left = IslandTextSlot(title = "Ghost Town", content = "Kanye West", picKey = "artwork"),
+                        rightTimer = IslandTimerSpec.countDown(targetEpoch, totalDurationMs = 271_000L),
+                    ).buildCustomJsonParam(),
+            )
+        val customBig = customJson.getJSONObject("param_island").getJSONObject("bigIslandArea")
+        assertEquals("Ghost Town", customBig.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("title"))
+        assertEquals(-1, customBig.getJSONObject("sameWidthDigitInfo").getJSONObject("timerInfo").getInt("timerType"))
+        assertEquals(271_000L, customBig.getJSONObject("sameWidthDigitInfo").getJSONObject("timerInfo").getLong("timerTotal"))
     }
 
     @Test

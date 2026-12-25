@@ -1621,13 +1621,31 @@ class MusicService :
             }
         }
 
+        val supportsIslandAutoLyrics =
+            moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandEnvironment
+                .inspect(this)
+                .let { it.isHyperOs || it.isXiaomiDevice || it.supportsAndroidLiveUpdates }
+
         combine(
             currentMediaMetadata.distinctUntilChangedBy { it?.id },
-            dataStore.data.map { it[ShowLyricsKey] ?: false }.distinctUntilChanged(),
-        ) { mediaMetadata, showLyrics ->
-            mediaMetadata to showLyrics
-        }.collectLatest(ioScope) { (mediaMetadata, showLyrics) ->
-            if (showLyrics && mediaMetadata != null && !mediaMetadata.isPodcast && database
+            dataStore.data.map { prefs ->
+                val showLyrics = prefs[ShowLyricsKey] ?: false
+                val hyperPrefs =
+                    moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandPreferences
+                        .fromPreferences(prefs)
+                val islandWantsLyrics =
+                    supportsIslandAutoLyrics &&
+                        hyperPrefs.enabled &&
+                        (
+                            (hyperPrefs.nowPlayingEnabled && hyperPrefs.expandedLyricsEnabled) ||
+                                hyperPrefs.statusBarLyricsBroadcast
+                        )
+                showLyrics || islandWantsLyrics
+            }.distinctUntilChanged(),
+        ) { mediaMetadata, shouldFetchLyrics ->
+            mediaMetadata to shouldFetchLyrics
+        }.collectLatest(ioScope) { (mediaMetadata, shouldFetchLyrics) ->
+            if (shouldFetchLyrics && mediaMetadata != null && !mediaMetadata.isPodcast && database
                     .lyrics(mediaMetadata.id)
                     .first() == null
             ) {

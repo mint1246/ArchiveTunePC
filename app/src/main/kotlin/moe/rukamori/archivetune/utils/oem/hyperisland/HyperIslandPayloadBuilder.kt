@@ -45,10 +45,8 @@ data class IslandTimerSpec(
         JSONObject().apply {
             put("timerType", timerType)
             put("timerWhen", timerWhenMs)
+            put("timerTotal", timerTotalMs?.takeIf { it > 0L } ?: timerSystemCurrentMs)
             put("timerSystemCurrent", timerSystemCurrentMs)
-            if (timerTotalMs != null && timerTotalMs > 0L) {
-                put("timerTotal", timerTotalMs)
-            }
         }
 
     companion object {
@@ -302,10 +300,12 @@ class HyperIslandPayloadBuilder(
 
     fun buildJsonParam(): String {
         val paramV2 = JSONObject().apply {
+            put("protocol", 3)
             put("business", business)
             put("ticker", ticker)
             put("updatable", updatable)
             put("enableFloat", enableFloat)
+            put("islandFirstFloat", false)
             put("reopen", reopen)
             put("isShowNotification", true)
             put("aodTitle", aodTitle ?: ticker)
@@ -313,7 +313,11 @@ class HyperIslandPayloadBuilder(
                 aodPicKey?.let { put("aodPic", normalizePicKey(it)) }
             }
             tickerPicKey?.let { put("tickerPic", normalizePicKey(it)) }
+            highlightColorHex?.let { put("outEffectColor", it) }
             timeoutMs?.let { put("timeout", it) }
+            smallWindowTarget?.let { target ->
+                put("smallWindowInfo", JSONObject().apply { put("targetPage", target) })
+            }
 
             if (baseTitle != null) {
                 put(
@@ -404,8 +408,32 @@ class HyperIslandPayloadBuilder(
 
         return JSONObject().apply {
             put("param_v2", paramV2)
+            put("isShowNotification", true)
         }.toString()
     }
+
+    /**
+     * Generates the `miui.focus.param.custom` JSON payload required by HyperOS 3/4+ when
+     * pairing a custom [RemoteViews] (`miui.focus.rv`) with `param_island` (`bigIslandArea`
+     * and `smallIslandArea`).
+     */
+    fun buildCustomJsonParam(): String =
+        JSONObject().apply {
+            put("ticker", ticker)
+            tickerPicKey?.let { put("tickerPic", normalizePicKey(it)) }
+            put("enableFloat", enableFloat)
+            put("updatable", updatable)
+            put("isShowNotification", true)
+            put("islandFirstFloat", false)
+            put("reopen", reopen)
+            timeoutMs?.let { put("timeout", it) }
+            highlightColorHex?.let { put("outEffectColor", it) }
+            put("aodTitle", aodTitle ?: ticker)
+            if (showOnAod) {
+                aodPicKey?.let { put("aodPic", normalizePicKey(it)) }
+            }
+            put("param_island", buildParamIslandJson())
+        }.toString()
 
     /**
      * Optional companion JSON for `miui.focus.param.media` attached to MediaStyle notifications.
@@ -430,26 +458,25 @@ class HyperIslandPayloadBuilder(
     private fun buildParamIslandJson(): JSONObject =
         JSONObject().apply {
             put("islandProperty", islandProperty)
-            put("islandOrder", islandOrder)
-            put("dismissible", dismissible)
-            put("priority", priority)
+            put("islandPriority", priority)
+            put("islandOrder", false)
+            put("dismissIsland", !dismissible)
+            put("needCloseAnimation", true)
             highlightColorHex?.let { put("highlightColor", it) }
             timeoutMs?.let { put("islandTimeout", (it / 1000L).coerceAtLeast(1L).toInt()) }
-            smallWindowTarget?.let {
-                put("smallWindowTarget", it)
-                put("enableSmallWindow", true)
-            }
             if (mediaShareTitle != null) {
                 put(
                     "shareData",
                     JSONObject().apply {
                         put("title", mediaShareTitle)
-                        mediaShareContent?.let { put("content", it) }
+                        put("content", mediaShareContent.orEmpty())
+                        smallPicKey?.let { put("pic", normalizePicKey(it)) }
+                        put("shareContent", mediaShareContent ?: mediaShareTitle)
                     },
                 )
             }
 
-            // Collapsed pill (smallIslandArea)
+            // Collapsed split pill (smallIslandArea): strictly combinePicInfo or picInfo
             val smallArea = JSONObject()
             val picInfo =
                 smallPicKey?.let { key ->
@@ -475,71 +502,70 @@ class HyperIslandPayloadBuilder(
                         put("progressInfo", progressInfo)
                     },
                 )
-            } else {
-                picInfo?.let { smallArea.put("picInfo", it) }
-                progressInfo?.let { smallArea.put("progressInfo", it) }
-            }
-            smallTitle?.let { title ->
-                smallArea.put(
-                    "textInfo",
-                    JSONObject().apply {
-                        put("title", title)
-                        put("showHighlightColor", highlightColorHex != null)
-                    },
-                )
-            }
-            smallTimer?.let { timer ->
-                smallArea.put("timerInfo", timer.toJson())
+            } else if (picInfo != null) {
+                smallArea.put("picInfo", picInfo)
             }
             if (smallArea.length() > 0) {
                 put("smallIslandArea", smallArea)
             }
 
-            // Expanded capsule around punch-hole (bigIslandArea)
+            // Main minimized pill around punch-hole (bigIslandArea):
+            // Left = imageTextInfoLeft (type=1); Right = strictly ONE mutually exclusive slot
             val bigArea = JSONObject()
             bigLeft?.let { left ->
-                bigArea.put("imageTextInfoLeft", left.toImageTextJson())
+                bigArea.put("imageTextInfoLeft", left.toImageTextJson(slotType = 1))
             }
-            bigRight?.let { right ->
-                bigArea.put("imageTextInfoRight", right.toImageTextJson())
-            }
-            bigRightProgress?.let { prog ->
-                bigArea.put(
-                    "progressTextInfo",
-                    JSONObject().apply {
-                        put(
-                            "progressInfo",
-                            JSONObject().apply {
-                                put("progress", prog.normalizedPercent)
-                                put("colorReach", prog.colorHex ?: highlightColorHex ?: semanticTone.fallbackHex)
-                                prog.bgColorHex?.let { put("colorUnReach", it) }
-                                put("isCCW", prog.isCCW)
-                            },
-                        )
-                        bigRight?.let { right ->
+            when {
+                bigRightTimer != null -> {
+                    bigArea.put(
+                        "sameWidthDigitInfo",
+                        JSONObject().apply {
+                            put("timerInfo", bigRightTimer!!.toJson())
+                            bigRight?.title?.takeIf { it.isNotBlank() }?.let { put("content", it) }
+                            put("showHighlightColor", true)
+                            put("turnAnim", false)
+                        },
+                    )
+                }
+                bigRightProgress != null -> {
+                    val prog = bigRightProgress!!
+                    bigArea.put(
+                        "progressTextInfo",
+                        JSONObject().apply {
                             put(
-                                "textInfo",
+                                "progressInfo",
                                 JSONObject().apply {
-                                    put("title", right.title)
-                                    right.content?.let { put("content", it) }
-                                    put("showHighlightColor", right.showHighlightColor)
+                                    put("progress", prog.normalizedPercent)
+                                    put("colorReach", prog.colorHex ?: highlightColorHex ?: semanticTone.fallbackHex)
+                                    prog.bgColorHex?.let { put("colorUnReach", it) }
+                                    put("isCCW", prog.isCCW)
                                 },
                             )
-                        }
-                    },
-                )
-            }
-            bigRightTimer?.let { timer ->
-                bigArea.put("fixedWidthDigitInfo", JSONObject().apply { put("timerInfo", timer.toJson()) })
+                            bigRight?.let { right ->
+                                put(
+                                    "textInfo",
+                                    JSONObject().apply {
+                                        put("title", right.title)
+                                        right.content?.let { put("content", it) }
+                                        put("showHighlightColor", right.showHighlightColor)
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+                bigRight != null -> {
+                    bigArea.put("imageTextInfoRight", bigRight!!.toImageTextJson(slotType = 2))
+                }
             }
             if (bigArea.length() > 0) {
                 put("bigIslandArea", bigArea)
             }
         }
 
-    private fun IslandTextSlot.toImageTextJson(): JSONObject =
+    private fun IslandTextSlot.toImageTextJson(slotType: Int): JSONObject =
         JSONObject().apply {
-            put("type", picType)
+            put("type", slotType)
             picKey?.let { key ->
                 put(
                     "picInfo",
@@ -562,11 +588,19 @@ class HyperIslandPayloadBuilder(
 
     /**
      * Builds the companion Bundle (`miui.focus.pics`, `miui.focus.actions`, `miui.focus.rv`,
-     * `miui.focus.param`, and optional `miui.focus.param.media`) for attaching to any notification.
+     * `miui.focus.param` or `miui.focus.param.custom`, and optional `miui.focus.param.media`).
      */
     fun buildExtrasBundle(includeCustomRemoteViews: Boolean = true): Bundle =
         Bundle().apply {
-            putString(EXTRA_FOCUS_PARAM, buildJsonParam())
+            val useCustomDiy = includeCustomRemoteViews && customRemoteViews != null
+            if (useCustomDiy) {
+                putString(EXTRA_FOCUS_PARAM_CUSTOM, buildCustomJsonParam())
+                putString(EXTRA_FOCUS_TICKER, ticker)
+                putParcelable(EXTRA_FOCUS_REMOTE_VIEWS, customRemoteViews)
+                putParcelable(EXTRA_FOCUS_REMOTE_VIEWS_ISLAND_EXPAND, customRemoteViews)
+            } else {
+                putString(EXTRA_FOCUS_PARAM, buildJsonParam())
+            }
             buildMediaExtensionJson()?.let { putString(EXTRA_FOCUS_PARAM_MEDIA, it) }
 
             if (pictures.isNotEmpty()) {
@@ -583,10 +617,6 @@ class HyperIslandPayloadBuilder(
                     actionsBundle.putParcelable(normalizeActionKey(action.key), action.notificationAction)
                 }
                 putBundle(EXTRA_FOCUS_ACTIONS, actionsBundle)
-            }
-
-            if (includeCustomRemoteViews && customRemoteViews != null) {
-                putParcelable(EXTRA_FOCUS_REMOTE_VIEWS, customRemoteViews)
             }
         }
 
@@ -666,10 +696,13 @@ class HyperIslandPayloadBuilder(
 
     companion object {
         const val EXTRA_FOCUS_PARAM = "miui.focus.param"
+        const val EXTRA_FOCUS_PARAM_CUSTOM = "miui.focus.param.custom"
         const val EXTRA_FOCUS_PARAM_MEDIA = "miui.focus.param.media"
+        const val EXTRA_FOCUS_TICKER = "miui.focus.ticker"
         const val EXTRA_FOCUS_PICS = "miui.focus.pics"
         const val EXTRA_FOCUS_ACTIONS = "miui.focus.actions"
         const val EXTRA_FOCUS_REMOTE_VIEWS = "miui.focus.rv"
+        const val EXTRA_FOCUS_REMOTE_VIEWS_ISLAND_EXPAND = "miui.focus.rv.island.expand"
         const val ACTION_KEY_PREFIX = "miui.focus.action_"
         const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
         private const val MAX_SHORT_CRITICAL_TEXT_LEN = 18
