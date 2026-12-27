@@ -37,7 +37,7 @@ internal fun AndroidBrowseContent(controller: MusicController, modifier: Modifie
             MusicBrowseKind.ALBUM -> library?.savedAlbums?.any { it.id == item.id } == true
             MusicBrowseKind.ARTIST -> library?.savedArtists?.any { it.id == item.id } == true
             MusicBrowseKind.PLAYLIST -> library?.savedPlaylists?.any { it.id == item.id } == true
-            MusicBrowseKind.OTHER -> library?.savedPodcasts?.any { it.id == item.id } == true
+            MusicBrowseKind.PODCAST, MusicBrowseKind.OTHER -> library?.savedPodcasts?.any { it.id == item.id } == true
         }
     }
 
@@ -88,11 +88,19 @@ internal fun AndroidBrowseContent(controller: MusicController, modifier: Modifie
             val tracks = remember(page.tracks, settings.hideExplicit) {
                 if (settings.hideExplicit) page.tracks.filterNot { it.explicit } else page.tracks
             }
+            val gridItems = remember(page.gridItems, settings.hideExplicit) {
+                if (settings.hideExplicit) page.gridItems.filterNot { (it as? MusicCatalogItem.Track)?.track?.explicit == true }
+                else page.gridItems
+            }
+            val queueLabel = page.title.ifBlank { item.title }
+            val isGridOnlyPage = tracks.isEmpty() && page.shelves.isEmpty() && gridItems.isNotEmpty()
             LazyColumn(contentPadding = PaddingValues(bottom = 190.dp)) {
-                item {
-                    when (item.kind) {
-                        MusicBrowseKind.ARTIST -> ArtistBrowseHeader(effectiveBrowseItem, page, tracks, isSaved, controller)
-                        else -> MediaBrowseHeader(effectiveBrowseItem, page, tracks, isSaved, controller)
+                if (!isGridOnlyPage) {
+                    item {
+                        when (item.kind) {
+                            MusicBrowseKind.ARTIST -> ArtistBrowseHeader(effectiveBrowseItem, page, tracks, isSaved, controller)
+                            else -> MediaBrowseHeader(effectiveBrowseItem, page, tracks, isSaved, controller)
+                        }
                     }
                 }
                 if (tracks.isNotEmpty() && item.kind == MusicBrowseKind.ARTIST) item {
@@ -106,9 +114,15 @@ internal fun AndroidBrowseContent(controller: MusicController, modifier: Modifie
                 itemsIndexed(tracks) { index, track ->
                     val isFav = track.id in favoriteIds
                     val isDl = track.id in downloadedIds
+                    val subtitleLine = remember(track.artist, track.durationMs) {
+                        listOfNotNull(
+                            track.artist.takeIf(String::isNotBlank),
+                            track.durationMs?.takeIf { it > 0L }?.let(::formatTime),
+                        ).joinToString(" • ")
+                    }
                     Row(
                         Modifier.fillMaxWidth()
-                            .clickable { controller.playAt(index, tracks) }
+                            .clickable { controller.playAt(index, tracks, queueTitle = queueLabel) }
                             .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -124,17 +138,19 @@ internal fun AndroidBrowseContent(controller: MusicController, modifier: Modifie
                                 }
                                 Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (isDl) {
-                                    Icon(painterResource(Res.drawable.offline), "Downloaded", Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                            if (subtitleLine.isNotEmpty() || isDl) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (isDl) {
+                                        Icon(painterResource(Res.drawable.offline), "Downloaded", Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    Text(
+                                        subtitleLine,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
-                                Text(
-                                    track.artist,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             }
                         }
                         IconButton(onClick = { controller.toggleFavorite(track) }) {
@@ -146,6 +162,27 @@ internal fun AndroidBrowseContent(controller: MusicController, modifier: Modifie
                         }
                         IconButton(onClick = { menuTrack = track }) {
                             Icon(painterResource(Res.drawable.more_vert), "More options")
+                        }
+                    }
+                }
+                if (gridItems.isNotEmpty()) {
+                    val rows = gridItems.chunked(2)
+                    items(rows.size) { rowIndex ->
+                        val pair = rows[rowIndex]
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            pair.forEach { gridItem ->
+                                BrowseGridCard(
+                                    item = gridItem,
+                                    controller = controller,
+                                    onTrackMenu = { menuTrack = it },
+                                    onBrowseMenu = { b -> shelfBrowseMenu = b to emptyList() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -191,6 +228,65 @@ private fun MediaBrowseHeader(
 }
 
 @Composable
+private fun BrowseGridCard(
+    item: MusicCatalogItem,
+    controller: MusicController,
+    onTrackMenu: (MusicTrack) -> Unit,
+    onBrowseMenu: (MusicCatalogItem.Browse) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val track = (item as? MusicCatalogItem.Track)?.track
+    val browse = item as? MusicCatalogItem.Browse
+    val title = track?.title ?: browse?.title.orEmpty()
+    val subtitle = track?.artist ?: browse?.subtitle.orEmpty()
+    val artwork = track?.artworkUrl ?: browse?.artworkUrl
+    val circular = browse?.kind == MusicBrowseKind.ARTIST
+    Column(
+        modifier.clickable {
+            if (track != null) controller.playTrack(track)
+            else if (browse != null) controller.openBrowse(browse)
+        },
+        horizontalAlignment = if (circular) Alignment.CenterHorizontally else Alignment.Start,
+    ) {
+        CatalogArtwork(artwork, Modifier.fillMaxWidth().aspectRatio(1f), circular = circular)
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), horizontalAlignment = if (circular) Alignment.CenterHorizontally else Alignment.Start) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = if (circular) TextAlign.Center else TextAlign.Start,
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = if (circular) TextAlign.Center else TextAlign.Start,
+                    )
+                }
+            }
+            if (!circular) {
+                IconButton(
+                    onClick = {
+                        if (track != null) onTrackMenu(track)
+                        else if (browse != null) onBrowseMenu(browse)
+                    },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(painterResource(Res.drawable.more_vert), "More options", Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MediaBrowseDetails(
     item: MusicCatalogItem.Browse,
     page: MusicBrowsePage,
@@ -201,10 +297,28 @@ private fun MediaBrowseDetails(
 ) {
     val alignment = if (centered) TextAlign.Center else TextAlign.Start
     Text(page.title.ifBlank { item.title }, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, textAlign = alignment, maxLines = 2, overflow = TextOverflow.Ellipsis)
-    (page.subtitle ?: item.subtitle)?.let { Text(it, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium, textAlign = alignment) }
+    val artistDisplay = page.artistName?.takeIf(String::isNotBlank)
+    if (artistDisplay != null) {
+        Text(
+            artistDisplay,
+            Modifier.padding(top = 6.dp).then(
+                if (page.artistId != null) Modifier.clickable {
+                    controller.openBrowse(MusicCatalogItem.Browse(page.artistId, artistDisplay, kind = MusicBrowseKind.ARTIST))
+                } else Modifier,
+            ),
+            style = MaterialTheme.typography.titleMedium,
+            color = if (page.artistId != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            textAlign = alignment,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    (page.subtitle ?: item.subtitle)?.takeIf { it.isNotBlank() && it != artistDisplay }?.let {
+        Text(it, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = alignment)
+    }
     page.description?.takeIf { it.isNotBlank() }?.let { Text(it, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, textAlign = alignment, maxLines = 3, overflow = TextOverflow.Ellipsis) }
     if (tracks.isNotEmpty() || !page.metadata.isNullOrBlank()) {
-        Text(page.metadata ?: "${tracks.size} songs", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(page.metadata ?: "${tracks.size} songs", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     BrowseActions(item, tracks, isSaved, controller)
 }
@@ -272,10 +386,10 @@ private fun BrowseActions(
             }
         }
         if (tracks.isNotEmpty()) {
-            FilledTonalIconButton(onClick = { controller.playShuffled(tracks) }) {
+            FilledTonalIconButton(onClick = { controller.playShuffled(tracks, queueTitle = item.title) }) {
                 Icon(painterResource(Res.drawable.shuffle), "Shuffle")
             }
-            Button(onClick = { controller.playAt(0, tracks) }) {
+            Button(onClick = { controller.playAt(0, tracks, queueTitle = item.title) }) {
                 Icon(painterResource(Res.drawable.play), null)
                 Spacer(Modifier.width(8.dp))
                 Text("Play")

@@ -18,6 +18,8 @@ import moe.rukamori.archivetune.canvas.models.CanvasArtwork
 import moe.rukamori.archivetune.canvas.models.matchesSongIdentity
 import moe.rukamori.archivetune.ui.player.CanvasArtworkPlaybackCache
 import timber.log.Timber
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -28,6 +30,7 @@ class CanvasArtworkRepository @Inject constructor(
     private val mutableRevision = MutableStateFlow(0L)
     val revision = mutableRevision.asStateFlow()
     val spotifyConnected = spotifyCanvas.connected
+    private val negativeCache = ConcurrentHashMap<String, Long>()
 
     suspend fun resolve(
         request: CanvasPlaybackRequest,
@@ -36,28 +39,45 @@ class CanvasArtworkRepository @Inject constructor(
     ): CanvasArtwork? = withContext(Dispatchers.IO) {
         if (request.mediaId.isBlank()) return@withContext null
         val source = policy.configuration.source
-        if (!forceRefresh) {
+        val negativeKey =
+            "${request.mediaId}|${source.name}|${request.requireVertical}|${request.storefront.trim().lowercase(Locale.ROOT)}"
+        if (forceRefresh) {
+            negativeCache.remove(negativeKey)
+        } else {
             val cached = CanvasArtworkPlaybackCache.get(request.mediaId, preferCachedOnly = true)
             if (cached != null && source.accepts(cached.source) && cached.matches(request)) {
                 return@withContext cached.copy(static = if (policy.networkAllowed) cached.static else null)
+            }
+            val negativeUntil = negativeCache[negativeKey]
+            if (negativeUntil != null) {
+                if (negativeUntil > System.currentTimeMillis()) {
+                    return@withContext null
+                } else {
+                    negativeCache.remove(negativeKey)
+                }
             }
         }
         if (!policy.networkAllowed) return@withContext null
         CanvasNetworkAccess.check()
         val songTitle = normalizeCanvasSongTitle(request.title)
         val artistName = normalizeCanvasArtistName(request.artist)
-        val candidates = linkedSetOf(
-            songTitle to artistName,
-            request.title to artistName,
-            songTitle to request.artist,
-            request.title to request.artist,
-        ).filter { (song, artist) -> song.isNotBlank() && artist.isNotBlank() }
+        val candidates =
+            listOf(
+                songTitle to artistName,
+                request.title.trim() to artistName,
+                songTitle to request.artist.trim(),
+                request.title.trim() to request.artist.trim(),
+            ).filter { (song, artist) -> song.isNotBlank() && artist.isNotBlank() }
+                .distinctBy { (song, artist) ->
+                    song.lowercase(Locale.ROOT) to artist.lowercase(Locale.ROOT)
+                }
+        var hadTransientFailure = false
         val fetched = providers.firstNotNullOfOrNull { provider ->
             if (!source.accepts(provider) || (provider == CanvasSource.TIDAL && request.requireVertical)) {
                 return@firstNotNullOfOrNull null
             }
             try {
-                withTimeoutOrNull(if (provider == CanvasSource.SPOTIFY) 45_000L else 20_000L) {
+                val providerResult = withTimeoutOrNull(if (provider == CanvasSource.SPOTIFY) 45_000L else 20_000L) {
                     candidates.firstNotNullOfOrNull { (song, artist) ->
                         CanvasNetworkAccess.check(provider)
                         when (provider) {
@@ -75,24 +95,40 @@ class CanvasArtworkRepository @Inject constructor(
                         }?.takeIf { it.matches(request) }
                     }
                 }
+                providerResult
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                hadTransientFailure = true
                 Timber.w(error, "Canvas lookup failed: %s", provider)
                 null
             }
-        } ?: return@withContext null
+        }
+        if (fetched == null) {
+            if (!hadTransientFailure) {
+                if (negativeCache.size >= NEGATIVE_CACHE_MAX_SIZE) {
+                    val now = System.currentTimeMillis()
+                    negativeCache.entries.removeIf { it.value <= now }
+                    if (negativeCache.size >= NEGATIVE_CACHE_MAX_SIZE) negativeCache.clear()
+                }
+                negativeCache[negativeKey] = System.currentTimeMillis() + NEGATIVE_CACHE_TTL_MS
+            }
+            return@withContext null
+        }
+        negativeCache.remove(negativeKey)
         CanvasNetworkAccess.check(fetched.source)
         val artwork = if (forceRefresh) {
-            CanvasArtworkPlaybackCache.replace(request.mediaId, fetched)
+            CanvasArtworkPlaybackCache.replace(request.mediaId, fetched, preferVertical = request.requireVertical)
         } else {
-            CanvasArtworkPlaybackCache.put(request.mediaId, fetched)
+            CanvasArtworkPlaybackCache.put(request.mediaId, fetched, preferVertical = request.requireVertical)
         }
         if (forceRefresh) mutableRevision.update { it + 1 }
         artwork
     }
 
     private companion object {
+        const val NEGATIVE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+        const val NEGATIVE_CACHE_MAX_SIZE = 512
         val providers = listOf(CanvasSource.BETTER_LYRICS, CanvasSource.APPLE_MUSIC, CanvasSource.TIDAL, CanvasSource.SPOTIFY)
     }
 }

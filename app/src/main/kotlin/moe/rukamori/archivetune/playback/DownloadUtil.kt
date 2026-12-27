@@ -96,11 +96,13 @@ class DownloadUtil
         private val downloadExecutor = Executors.newFixedThreadPool(DEFAULT_MAX_PARALLEL_DOWNLOADS)
         private val artworkJobs = mutableMapOf<String, Job>()
         private val downloadPreloadLock = Any()
+        private val progressRefreshLock = Any()
         private val playbackCacheReuseIds = ConcurrentHashMap.newKeySet<String>()
         private val persistedMetadata = ConcurrentHashMap<String, DownloadMetadataSignature>()
 
         private var downloadPreloadTargetIds: List<String> = emptyList()
         private var downloadPreloadJob: Job? = null
+        private var progressRefreshJob: Job? = null
 
         private val mediaOkHttpClient: OkHttpClient by lazy {
             OkHttpClient
@@ -219,6 +221,7 @@ class DownloadUtil
                     object : DownloadManager.Listener {
                         override fun onInitialized(downloadManager: DownloadManager) {
                             refreshActiveDownloadSnapshots()
+                            syncProgressRefreshLoop()
                             updateNextDownloadPreload(downloadManager)
                         }
 
@@ -248,6 +251,7 @@ class DownloadUtil
                                 )
                             }
                             updateNextDownloadPreload(downloadManager)
+                            syncProgressRefreshLoop()
                         }
 
                         override fun onDownloadRemoved(
@@ -262,6 +266,7 @@ class DownloadUtil
                                 downloadedArtworkRepository.remove(download.request.id)
                             }
                             updateNextDownloadPreload(downloadManager)
+                            syncProgressRefreshLoop()
                         }
                     },
                 )
@@ -287,11 +292,35 @@ class DownloadUtil
                     }
                 }
             }
-            downloadScope.launch {
-                while (isActive) {
-                    delay(DOWNLOAD_PROGRESS_REFRESH_INTERVAL_MS)
-                    refreshActiveDownloadSnapshots()
+            syncProgressRefreshLoop()
+        }
+
+        private fun syncProgressRefreshLoop() {
+            val hasActive = downloadManager.currentDownloads.isNotEmpty()
+            synchronized(progressRefreshLock) {
+                if (!hasActive) {
+                    progressRefreshJob?.cancel()
+                    progressRefreshJob = null
+                    return
                 }
+                if (progressRefreshJob?.isActive == true) return
+                progressRefreshJob =
+                    downloadScope.launch {
+                        try {
+                            while (isActive) {
+                                delay(DOWNLOAD_PROGRESS_REFRESH_INTERVAL_MS)
+                                if (downloadManager.currentDownloads.isEmpty()) break
+                                refreshActiveDownloadSnapshots()
+                            }
+                        } finally {
+                            val runningJob = currentCoroutineContext()[Job]
+                            synchronized(progressRefreshLock) {
+                                if (progressRefreshJob === runningJob) {
+                                    progressRefreshJob = null
+                                }
+                            }
+                        }
+                    }
             }
         }
 

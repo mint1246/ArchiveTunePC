@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
 import androidx.compose.ui.unit.times
 import kotlinx.coroutines.isActive
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -124,6 +125,8 @@ fun WavySliderExpressive(
     val latestOnValueChange by rememberUpdatedState(onValueChange)
     val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
     val latestOnValueCommit by rememberUpdatedState(onValueCommit)
+    val isStarted = LocalIsActivityStarted.current
+    val effectivelyVisible = isVisible && isStarted
     var isPointerSeeking by remember { mutableStateOf(false) }
     val isInteracting = isPointerSeeking
 
@@ -132,8 +135,9 @@ fun WavySliderExpressive(
         animationSpec = tween(250, easing = FastOutSlowInEasing),
         label = "ThumbInteractionAnim"
     )
+    val waveActive = enabled && isPlaying && effectivelyVisible && !isInteracting
     val animatedAmplitude by animateFloatAsState(
-        targetValue = if (enabled && isPlaying && !isInteracting) 1f else 0f,
+        targetValue = if (waveActive) 1f else 0f,
         animationSpec = ProgressIndicatorDefaults.ProgressAnimationSpec,
         label = "amplitude"
     )
@@ -163,9 +167,9 @@ fun WavySliderExpressive(
         mutableFloatStateOf(initialNorm)
     }
     var lastProgressUpdateNanos by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isInteracting, enabled) {
+    LaunchedEffect(isInteracting, enabled, effectivelyVisible) {
         snapshotFlow { normalizedValueState.value }.collect { target ->
-            if (!enabled || isInteracting) {
+            if (!enabled || isInteracting || !effectivelyVisible) {
                 renderedNormalizedProgress.floatValue = target
                 lastProgressUpdateNanos = System.nanoTime()
                 return@collect
@@ -247,7 +251,7 @@ fun WavySliderExpressive(
                 stopSize = 3.dp,
                 amplitude = { progress -> if (progress > 0f) animatedAmplitude else 0f },
                 wavelength = wavelength,
-                waveSpeed = waveSpeed
+                waveSpeed = if (waveActive) waveSpeed else 0.dp
             )
         } else {
             Spacer(modifier = Modifier.fillMaxWidth().height(containerHeight))
@@ -364,8 +368,9 @@ fun rememberSmoothProgress(
     val latestPositionProvider by rememberUpdatedState(newValue = currentPositionProvider)
     val latestIsPlayingProvider by rememberUpdatedState(newValue = isPlayingProvider)
     val latestSampleWhilePlayingMs by rememberUpdatedState(sampleWhilePlayingMs)
+    val isStarted = LocalIsActivityStarted.current
     val latestSampleWhilePausedMs by rememberUpdatedState(sampleWhilePausedMs)
-    val latestIsVisible by rememberUpdatedState(isVisible)
+    val latestIsVisible by rememberUpdatedState(isVisible && isStarted)
 
     val safeUpperBound = totalDuration.coerceAtLeast(0L)
     val safeDuration = totalDuration.coerceAtLeast(1L)

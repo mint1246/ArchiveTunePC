@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -61,8 +65,8 @@ private const val FIELD_SIZE = 128
 private const val BLUR_RADIUS = 4
 private const val BLUR_PASSES = 3
 
-/** Match desktop's intentional 60 fps cap even on 120/144 Hz phones. */
-private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L
+/** Cap warp shader animation at 30 fps for low GPU/battery overhead on 120/144 Hz screens. */
+private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 30L
 
 /**
  * Shell-wide dynamic-theme colour field.
@@ -85,10 +89,29 @@ fun DynamicAppBackdrop(
     enabled: Boolean,
     isPlaying: Boolean,
     animationsDisabled: Boolean,
-    beatPulse: Float,
+    beatPulse: Float = 0f,
     modifier: Modifier = Modifier,
+    beatPulseState: State<Float>? = null,
+    isVisible: Boolean = true,
 ) {
     if (!enabled || palette == null) return
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isStarted = true
+                Lifecycle.Event.ON_STOP -> isStarted = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val activeVisible = isVisible && isStarted
 
     var colourField by remember { mutableStateOf<Bitmap?>(null) }
     val currentField by rememberUpdatedState(colourField)
@@ -122,7 +145,9 @@ fun DynamicAppBackdrop(
                 colourField = field,
                 isPlaying = isPlaying,
                 animationsDisabled = animationsDisabled,
+                isVisible = activeVisible,
                 beatPulse = beatPulse,
+                beatPulseState = beatPulseState,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -130,7 +155,9 @@ fun DynamicAppBackdrop(
                 palette = palette,
                 isPlaying = isPlaying,
                 animationsDisabled = animationsDisabled,
+                isVisible = activeVisible,
                 beatPulse = beatPulse,
+                beatPulseState = beatPulseState,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -147,7 +174,9 @@ private fun RuntimeWarpBackdrop(
     colourField: Bitmap,
     isPlaying: Boolean,
     animationsDisabled: Boolean,
+    isVisible: Boolean,
     beatPulse: Float,
+    beatPulseState: State<Float>?,
     modifier: Modifier = Modifier,
 ) {
     val runtimeShader = remember { RuntimeShader(DESKTOP_KAWARP_AGSL) }
@@ -157,21 +186,18 @@ private fun RuntimeWarpBackdrop(
         }
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG) }
     var time by remember { mutableFloatStateOf(0f) }
-    val playing by rememberUpdatedState(isPlaying)
-    val animationsOff by rememberUpdatedState(animationsDisabled)
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isPlaying, animationsDisabled, isVisible) {
+        if (!isPlaying || animationsDisabled || !isVisible) return@LaunchedEffect
         var lastRendered = 0L
-        while (true) {
+        while (isActive) {
             withFrameNanos { now ->
                 if (lastRendered == 0L) {
                     lastRendered = now
                     return@withFrameNanos
                 }
 
-                if (!playing || animationsOff) {
-                    lastRendered = now
-                } else if (now - lastRendered >= BACKGROUND_FRAME_INTERVAL_NANOS) {
+                if (now - lastRendered >= BACKGROUND_FRAME_INTERVAL_NANOS) {
                     time += (now - lastRendered) / 1_000_000_000f
                     lastRendered = now
                 }
@@ -182,10 +208,11 @@ private fun RuntimeWarpBackdrop(
     Canvas(modifier) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
 
+        val effectivePulse = if (isVisible) (beatPulseState?.value ?: beatPulse).coerceIn(0f, 1f) else 0f
         runtimeShader.setFloatUniform("time", time)
         runtimeShader.setFloatUniform("resolution", size.width, size.height)
         runtimeShader.setFloatUniform("saturation", 4.25f)
-        runtimeShader.setFloatUniform("beatPulse", beatPulse.coerceIn(0f, 1f))
+        runtimeShader.setFloatUniform("beatPulse", effectivePulse)
         runtimeShader.setInputShader("content", bitmapShader)
         paint.shader = runtimeShader
 
@@ -197,6 +224,19 @@ private fun RuntimeWarpBackdrop(
     }
 }
 
+private class PaletteBackdropBrushCache {
+    var width: Float = -1f
+    var height: Float = -1f
+    var primary: Color = Color.Unspecified
+    var secondary: Color = Color.Unspecified
+    var tertiary: Color = Color.Unspecified
+    var dx: Float = Float.NaN
+    var dy: Float = Float.NaN
+    var breathing: Float = Float.NaN
+    var pulse: Float = Float.NaN
+    var brushes: Array<Brush>? = null
+}
+
 /**
  * API < 33 fallback. This is deliberately retained rather than trying to emulate a full runtime
  * shader on CPU every frame.
@@ -206,15 +246,17 @@ private fun PaletteFallbackBackdrop(
     palette: ThemeSeedPalette,
     isPlaying: Boolean,
     animationsDisabled: Boolean,
+    isVisible: Boolean,
     beatPulse: Float,
+    beatPulseState: State<Float>?,
     modifier: Modifier = Modifier,
 ) {
     val driftX = remember { Animatable(-1f) }
     val driftY = remember { Animatable(1f) }
     val breathe = remember { Animatable(0f) }
 
-    LaunchedEffect(isPlaying, animationsDisabled) {
-        if (!isPlaying || animationsDisabled) return@LaunchedEffect
+    LaunchedEffect(isPlaying, animationsDisabled, isVisible) {
+        if (!isPlaying || animationsDisabled || !isVisible) return@LaunchedEffect
         coroutineScope {
             launch {
                 while (isActive) {
@@ -260,7 +302,8 @@ private fun PaletteFallbackBackdrop(
         label = "dynamic-field-neutral",
     )
 
-    val pulse = beatPulse.coerceIn(0f, 1f)
+    val brushCache = remember { PaletteBackdropBrushCache() }
+
     Canvas(modifier) {
         val w = size.width
         val h = size.height
@@ -268,21 +311,37 @@ private fun PaletteFallbackBackdrop(
 
         drawRect(neutral)
 
-        val longest = max(w, h)
+        val pulse = if (isVisible) (beatPulseState?.value ?: beatPulse).coerceIn(0f, 1f) else 0f
         val dx = driftX.value
         val dy = driftY.value
         val breathing = breathe.value
-        val pulseScale = 1f + pulse * 0.10f
 
-        fun colourBlob(
-            color: Color,
-            centerX: Float,
-            centerY: Float,
-            radiusScale: Float,
-            alpha: Float,
-        ) {
-            drawRect(
-                brush =
+        val cached = brushCache.brushes
+        val brushes =
+            if (
+                cached != null &&
+                brushCache.width == w &&
+                brushCache.height == h &&
+                brushCache.primary == primary &&
+                brushCache.secondary == secondary &&
+                brushCache.tertiary == tertiary &&
+                brushCache.dx == dx &&
+                brushCache.dy == dy &&
+                brushCache.breathing == breathing &&
+                brushCache.pulse == pulse
+            ) {
+                cached
+            } else {
+                val longest = max(w, h)
+                val pulseScale = 1f + pulse * 0.10f
+
+                fun blobBrush(
+                    color: Color,
+                    centerX: Float,
+                    centerY: Float,
+                    radiusScale: Float,
+                    alpha: Float,
+                ): Brush =
                     Brush.radialGradient(
                         colors =
                             listOf(
@@ -292,14 +351,30 @@ private fun PaletteFallbackBackdrop(
                             ),
                         center = Offset(centerX, centerY),
                         radius = longest * radiusScale * pulseScale,
-                    ),
-            )
-        }
+                    )
 
-        colourBlob(primary, w * (0.17f + dx * 0.10f), h * (0.24f + dy * 0.08f), 0.78f + breathing * 0.06f, 0.98f)
-        colourBlob(secondary, w * (0.86f - dx * 0.08f), h * (0.32f - dy * 0.11f), 0.72f - breathing * 0.04f, 0.92f)
-        colourBlob(tertiary, w * (0.38f - dx * 0.12f), h * (0.91f + dy * 0.05f), 0.82f + breathing * 0.03f, 0.90f)
-        colourBlob(primary, w * (1.03f + dx * 0.04f), h * (0.94f - dy * 0.07f), 0.62f, 0.62f)
+                arrayOf(
+                    blobBrush(primary, w * (0.17f + dx * 0.10f), h * (0.24f + dy * 0.08f), 0.78f + breathing * 0.06f, 0.98f),
+                    blobBrush(secondary, w * (0.86f - dx * 0.08f), h * (0.32f - dy * 0.11f), 0.72f - breathing * 0.04f, 0.92f),
+                    blobBrush(tertiary, w * (0.38f - dx * 0.12f), h * (0.91f + dy * 0.05f), 0.82f + breathing * 0.03f, 0.90f),
+                    blobBrush(primary, w * (1.03f + dx * 0.04f), h * (0.94f - dy * 0.07f), 0.62f, 0.62f),
+                ).also { built ->
+                    brushCache.width = w
+                    brushCache.height = h
+                    brushCache.primary = primary
+                    brushCache.secondary = secondary
+                    brushCache.tertiary = tertiary
+                    brushCache.dx = dx
+                    brushCache.dy = dy
+                    brushCache.breathing = breathing
+                    brushCache.pulse = pulse
+                    brushCache.brushes = built
+                }
+            }
+
+        for (brush in brushes) {
+            drawRect(brush = brush)
+        }
     }
 }
 
@@ -467,36 +542,57 @@ private fun boxBlur(source: Bitmap, radius: Int): Bitmap {
     val width = source.width
     val height = source.height
     val input = IntArray(width * height)
+    val temp = IntArray(input.size)
     val output = IntArray(input.size)
     source.getPixels(input, 0, width, 0, 0, width, height)
 
+    val kernelSize = radius * 2 + 1
+
+    // Horizontal 1D box blur pass (input -> temp)
     for (y in 0 until height) {
+        val row = y * width
         for (x in 0 until width) {
             var alpha = 0
             var red = 0
             var green = 0
             var blue = 0
-            var samples = 0
+            for (dx in -radius..radius) {
+                val sampleX = (x + dx).coerceIn(0, width - 1)
+                val argb = input[row + sampleX]
+                alpha += argb ushr 24 and 0xFF
+                red += argb ushr 16 and 0xFF
+                green += argb ushr 8 and 0xFF
+                blue += argb and 0xFF
+            }
+            temp[row + x] =
+                ((alpha / kernelSize) shl 24) or
+                    ((red / kernelSize) shl 16) or
+                    ((green / kernelSize) shl 8) or
+                    (blue / kernelSize)
+        }
+    }
 
+    // Vertical 1D box blur pass (temp -> output)
+    for (y in 0 until height) {
+        val row = y * width
+        for (x in 0 until width) {
+            var alpha = 0
+            var red = 0
+            var green = 0
+            var blue = 0
             for (dy in -radius..radius) {
                 val sampleY = (y + dy).coerceIn(0, height - 1)
-                val row = sampleY * width
-                for (dx in -radius..radius) {
-                    val sampleX = (x + dx).coerceIn(0, width - 1)
-                    val argb = input[row + sampleX]
-                    alpha += argb ushr 24 and 0xFF
-                    red += argb ushr 16 and 0xFF
-                    green += argb ushr 8 and 0xFF
-                    blue += argb and 0xFF
-                    samples++
-                }
+                val argb = temp[sampleY * width + x]
+                alpha += argb ushr 24 and 0xFF
+                red += argb ushr 16 and 0xFF
+                green += argb ushr 8 and 0xFF
+                blue += argb and 0xFF
             }
-
-            output[y * width + x] =
-                ((alpha / samples) shl 24) or
-                    ((red / samples) shl 16) or
-                    ((green / samples) shl 8) or
-                    (blue / samples)
+            output[row + x] =
+                ((alpha / kernelSize) shl 24) or
+                    ((red / kernelSize) shl 16) or
+                    ((green / kernelSize) shl 8) or
+                    (blue / kernelSize)
         }
     }
 

@@ -44,6 +44,7 @@ internal fun ArchiveTuneTheme(
     isPlaying: Boolean = false,
     pureBlack: Boolean = false,
     dynamicTheme: Boolean = true,
+    disableAnimations: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val dark = when (theme) {
@@ -51,25 +52,28 @@ internal fun ArchiveTuneTheme(
         MusicThemeChoice.DARK -> true
         MusicThemeChoice.LIGHT -> false
     }
-    val family = FontFamily(Font(Res.font.poppins))
-    val base = Typography()
-    val typography = Typography(
-        displayLarge = base.displayLarge.copy(fontFamily = family),
-        displayMedium = base.displayMedium.copy(fontFamily = family),
-        displaySmall = base.displaySmall.copy(fontFamily = family),
-        headlineLarge = base.headlineLarge.copy(fontFamily = family),
-        headlineMedium = base.headlineMedium.copy(fontFamily = family),
-        headlineSmall = base.headlineSmall.copy(fontFamily = family),
-        titleLarge = base.titleLarge.copy(fontFamily = family),
-        titleMedium = base.titleMedium.copy(fontFamily = family),
-        titleSmall = base.titleSmall.copy(fontFamily = family),
-        bodyLarge = base.bodyLarge.copy(fontFamily = family),
-        bodyMedium = base.bodyMedium.copy(fontFamily = family),
-        bodySmall = base.bodySmall.copy(fontFamily = family),
-        labelLarge = base.labelLarge.copy(fontFamily = family),
-        labelMedium = base.labelMedium.copy(fontFamily = family),
-        labelSmall = base.labelSmall.copy(fontFamily = family),
-    )
+    val poppinsFont = Font(Res.font.poppins)
+    val family = remember(poppinsFont) { FontFamily(poppinsFont) }
+    val typography = remember(family) {
+        val base = Typography()
+        Typography(
+            displayLarge = base.displayLarge.copy(fontFamily = family),
+            displayMedium = base.displayMedium.copy(fontFamily = family),
+            displaySmall = base.displaySmall.copy(fontFamily = family),
+            headlineLarge = base.headlineLarge.copy(fontFamily = family),
+            headlineMedium = base.headlineMedium.copy(fontFamily = family),
+            headlineSmall = base.headlineSmall.copy(fontFamily = family),
+            titleLarge = base.titleLarge.copy(fontFamily = family),
+            titleMedium = base.titleMedium.copy(fontFamily = family),
+            titleSmall = base.titleSmall.copy(fontFamily = family),
+            bodyLarge = base.bodyLarge.copy(fontFamily = family),
+            bodyMedium = base.bodyMedium.copy(fontFamily = family),
+            bodySmall = base.bodySmall.copy(fontFamily = family),
+            labelLarge = base.labelLarge.copy(fontFamily = family),
+            labelMedium = base.labelMedium.copy(fontFamily = family),
+            labelSmall = base.labelSmall.copy(fontFamily = family),
+        )
+    }
     val schemes = LocalArchiveTuneColorSchemes.current
     val effectiveArtwork = if (dynamicTheme) artworkUrl else null
     val artworkPalette by rememberArtworkThemePalette(effectiveArtwork)
@@ -91,22 +95,22 @@ internal fun ArchiveTuneTheme(
         }
     }
     val colors = remember(baseColors, effectiveArtwork != null) { if (effectiveArtwork != null) baseColors.dynamicBackdropGlass() else baseColors }
-    val motionScheme = MotionScheme.expressive()
-    val animatedColors = animateColorScheme(colors, motionScheme.defaultEffectsSpec())
-    MaterialExpressiveTheme(colorScheme = animatedColors, typography = typography, motionScheme = motionScheme, shapes = Shapes(
-        extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
-        medium = RoundedCornerShape(16.dp), large = RoundedCornerShape(24.dp),
-        extraLarge = RoundedCornerShape(32.dp),
-    )) {
+    val motionScheme = remember { MotionScheme.expressive() }
+    val shapes = remember {
+        Shapes(
+            extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
+            medium = RoundedCornerShape(16.dp), large = RoundedCornerShape(24.dp),
+            extraLarge = RoundedCornerShape(32.dp),
+        )
+    }
+    val animatedColors = if (disableAnimations) colors else animateColorScheme(colors, motionScheme.defaultEffectsSpec())
+    MaterialExpressiveTheme(colorScheme = animatedColors, typography = typography, motionScheme = motionScheme, shapes = shapes) {
         CompositionLocalProvider(LocalContentColor provides animatedColors.onSurface, content = content)
     }
 }
 
 private fun ColorScheme.dynamicBackdropGlass(): ColorScheme =
     copy(
-        onBackground = Color.White,
-        onSurface = Color.White,
-        onSurfaceVariant = Color.White.copy(alpha = .8f),
         background = Color.Transparent,
         // In dynamic mode the single root DynamicAppBackdrop is the page background. These roles
         // are what Scaffold and most full-screen roots paint, so making them translucent merely

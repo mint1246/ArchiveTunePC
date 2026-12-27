@@ -93,6 +93,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import com.mocharealm.accompanist.lyrics.core.model.ISyncedLine
 import com.mocharealm.accompanist.lyrics.core.model.SyncedLyrics
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeAlignment
@@ -108,6 +110,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import moe.rukamori.archivetune.LocalAnimationsDisabled
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
@@ -186,11 +189,14 @@ fun LyricsEnhanced(
     val animationsDisabled = LocalAnimationsDisabled.current
 
     val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localIsPlaying by playerConnection.isPlaying.collectAsState()
     val deviceRemote = LocalDeviceRemoteController.current
     val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
     val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
         activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
     }
+    val effectiveIsPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
+    val isStarted = LocalIsActivityStarted.current
     val latestRemoteDevice = rememberUpdatedState(activeRemoteDevice)
     val playbackParameters by playerConnection.playbackParameters.collectAsState()
 
@@ -384,12 +390,65 @@ fun LyricsEnhanced(
         selectedLineKeys.clear()
     }
 
-    LaunchedEffect(player, lyricsSessionKey, animationsDisabled, playbackParameters.speed, activeRemoteDevice?.deviceId) {
-        var wasSliderActive = false
+    DisposableEffect(player, activeRemoteDevice?.deviceId) {
+        if (activeRemoteDevice != null) return@DisposableEffect onDispose {}
+        val listener =
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    if (latestSliderPositionProvider.value() == null) {
+                        playbackPositionMs.longValue = player.currentPosition.coerceAtLeast(0L)
+                    }
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (latestSliderPositionProvider.value() == null) {
+                        playbackPositionMs.longValue = player.currentPosition.coerceAtLeast(0L)
+                    }
+                }
+            }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    LaunchedEffect(
+        player,
+        lyricsSessionKey,
+        animationsDisabled,
+        playbackParameters.speed,
+        activeRemoteDevice?.deviceId,
+        effectiveIsPlaying,
+        isStarted,
+    ) {
+        if (!isStarted) return@LaunchedEffect
         val startRemote = latestRemoteDevice.value
         var anchorPlayerPositionMs =
             (startRemote?.playback?.estimatedPositionMs(startRemote.receivedAtLocalMs, System.currentTimeMillis())
                 ?: player.currentPosition).coerceAtLeast(0L)
+        if (playbackPositionMs.longValue != anchorPlayerPositionMs && latestSliderPositionProvider.value() == null) {
+            playbackPositionMs.longValue = anchorPlayerPositionMs
+        }
+
+        if (!effectiveIsPlaying) {
+            snapshotFlow { latestSliderPositionProvider.value() }.collect { sliderPosition ->
+                if (sliderPosition != null) {
+                    isManualScrolling = false
+                    playbackPositionMs.longValue = sliderPosition.coerceAtLeast(0L)
+                } else {
+                    val remote = latestRemoteDevice.value
+                    val livePos =
+                        remote?.playback?.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
+                            ?: player.currentPosition
+                    playbackPositionMs.longValue = livePos.coerceAtLeast(0L)
+                }
+            }
+            return@LaunchedEffect
+        }
+
+        var wasSliderActive = false
         var anchorFrameNanos = 0L
         while (isActive) {
             val sliderPosition = latestSliderPositionProvider.value()

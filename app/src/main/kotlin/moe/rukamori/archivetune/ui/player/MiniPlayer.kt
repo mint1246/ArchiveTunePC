@@ -26,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -45,7 +46,7 @@ import coil3.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalPlayerConnection
-import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
+import moe.rukamori.archivetune.audio.LocalAndroidBeatPulse
 import moe.rukamori.archivetune.constants.MiniPlayerBackgroundStyle
 import moe.rukamori.archivetune.constants.MiniPlayerBackgroundStyleKey
 import moe.rukamori.archivetune.constants.FloatingBarJunctionCornerRadius
@@ -105,7 +106,8 @@ private fun NewMiniPlayer(
         activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
     }
     val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
-    val beatPulse = rememberPlayerBeatPulse(isPlaying)
+    val beatPulseState = LocalAndroidBeatPulse.current
+    val beatOverlayColor = MaterialTheme.colorScheme.primary
     var gradientColors by remember {
         mutableStateOf<List<Color>>(emptyList())
     }
@@ -226,13 +228,16 @@ private fun NewMiniPlayer(
                 palette = backgroundPalette,
                 modifier = Modifier.fillMaxSize(),
             )
-            if (beatPulse > 0.001f) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f * beatPulse)),
-                )
-            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawBehind {
+                        val pulse = beatPulseState.value
+                        if (pulse > 0.001f) {
+                            drawRect(beatOverlayColor.copy(alpha = 0.10f * pulse))
+                        }
+                    },
+            )
             NewMiniPlayerContent(
                 position = position,
                 duration = duration,

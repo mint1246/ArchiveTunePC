@@ -297,13 +297,15 @@ private fun AndroidWavyPlaybackSlider(
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
     var interacting by remember { mutableStateOf(false) }
 
+    val inBackground = LocalAppInBackground.current
+    val waveActive = enabled && isPlaying && !interacting && !inBackground
     val thumbInteraction by animateFloatAsState(
         targetValue = if (interacting) 1f else 0f,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "wavyThumbMorph",
     )
     val animatedAmplitude by animateFloatAsState(
-        targetValue = if (enabled && isPlaying && !interacting) 1f else 0f,
+        targetValue = if (waveActive) 1f else 0f,
         animationSpec = ProgressIndicatorDefaults.ProgressAnimationSpec,
         label = "wavyAmplitude",
     )
@@ -341,9 +343,13 @@ private fun AndroidWavyPlaybackSlider(
             trackStroke = stroke,
             gapSize = 10.dp,
             stopSize = 3.dp,
-            amplitude = { p -> if (p > 0f) animatedAmplitude else 0f },
+            amplitude = if (!isPlaying || inBackground) {
+                { 0f }
+            } else {
+                { p -> if (p > 0f) animatedAmplitude else 0f }
+            },
             wavelength = WavyProgressIndicatorDefaults.LinearDeterminateWavelength,
-            waveSpeed = WavyProgressIndicatorDefaults.LinearDeterminateWavelength / 2f,
+            waveSpeed = if (isPlaying && !inBackground) WavyProgressIndicatorDefaults.LinearDeterminateWavelength / 2f else 0.dp,
         )
 
         Canvas(Modifier.fillMaxSize()) {

@@ -25,7 +25,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.core.content.FileProvider
-import coil3.ImageLoader
+import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
@@ -177,7 +177,6 @@ object AndroidWrappedStoryExporter {
         url: String,
     ): Bitmap? =
         runCatching {
-            val loader = ImageLoader(context)
             val req =
                 ImageRequest
                     .Builder(context)
@@ -185,7 +184,7 @@ object AndroidWrappedStoryExporter {
                     .allowHardware(false)
                     .size(720)
                     .build()
-            loader.execute(req).image?.toBitmap()
+            context.imageLoader.execute(req).image?.toBitmap()
         }.getOrNull()
 
     private fun drawStoryCanvas(

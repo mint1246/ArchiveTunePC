@@ -19,28 +19,47 @@ import org.jetbrains.skia.*
 import org.jetbrains.skia.impl.use
 import kotlin.math.*
 
+/** Shared HTTP client hook for artwork palette/backdrop loading (avoids per-fetch throwaway HttpClients). */
+object ArtworkThemeLoader {
+    @kotlin.concurrent.Volatile
+    private var configuredClient: HttpClient? = null
+    private val defaultClient: HttpClient by lazy { HttpClient() }
+
+    fun configureHttpClient(client: HttpClient) {
+        configuredClient = client
+    }
+
+    internal fun httpClient(): HttpClient = configuredClient ?: defaultClient
+}
+
 /** Public artwork only. Palette and backdrop share a bounded, coalesced byte request. */
 private object ArtworkBytes {
+    const val MAX_ENTRIES = 24
+    const val MAX_CACHE_BYTES = 8 * 1024 * 1024
     val mutex = Mutex()
     val cache = linkedMapOf<String, ByteArray>()
     val pending = mutableMapOf<String, CompletableDeferred<ByteArray>>()
 }
 
 internal suspend fun loadArtworkBytes(url: String): ByteArray {
+    // Palette quantization (112px) and Kawarp colour field (128px) never need full 1080px artwork.
+    val fetchUrl = url.androidSizedArtwork(128, quality = 80)
     var leader = false
     val request = ArtworkBytes.mutex.withLock {
-        ArtworkBytes.cache.remove(url)?.let { ArtworkBytes.cache[url] = it; return it }
-        ArtworkBytes.pending[url] ?: CompletableDeferred<ByteArray>().also {
-            ArtworkBytes.pending[url] = it; leader = true
+        ArtworkBytes.cache.remove(fetchUrl)?.let { ArtworkBytes.cache[fetchUrl] = it; return it }
+        ArtworkBytes.pending[fetchUrl] ?: CompletableDeferred<ByteArray>().also {
+            ArtworkBytes.pending[fetchUrl] = it; leader = true
         }
     }
     if (!leader) return request.await()
     try {
-        val bytes = withTimeout(15_000) { HttpClient().use { it.get(url).body<ByteArray>() } }
+        val bytes = withTimeout(15_000) { ArtworkThemeLoader.httpClient().get(fetchUrl).body<ByteArray>() }
         check(bytes.size <= 4 * 1024 * 1024) { "Artwork exceeds the image limit" }
         ArtworkBytes.mutex.withLock {
-            ArtworkBytes.cache[url] = bytes
-            while (ArtworkBytes.cache.size > 8 || ArtworkBytes.cache.values.sumOf { it.size } > 8 * 1024 * 1024) {
+            ArtworkBytes.cache[fetchUrl] = bytes
+            while (ArtworkBytes.cache.size > ArtworkBytes.MAX_ENTRIES ||
+                ArtworkBytes.cache.values.sumOf { it.size } > ArtworkBytes.MAX_CACHE_BYTES
+            ) {
                 ArtworkBytes.cache.remove(ArtworkBytes.cache.keys.first())
             }
         }
@@ -50,25 +69,44 @@ internal suspend fun loadArtworkBytes(url: String): ByteArray {
         request.completeExceptionally(failure)
         throw failure
     } finally {
-        withContext(NonCancellable) { ArtworkBytes.mutex.withLock { ArtworkBytes.pending.remove(url) } }
+        withContext(NonCancellable) { ArtworkBytes.mutex.withLock { ArtworkBytes.pending.remove(fetchUrl) } }
     }
 }
 
 private val paletteMutex = Mutex()
 private val paletteCache = linkedMapOf<String, ThemeSeedPalette>()
+private val palettePending = mutableMapOf<String, CompletableDeferred<ThemeSeedPalette>>()
 
 @Composable
 internal fun rememberArtworkThemePalette(url: String?): State<ThemeSeedPalette?> = produceState<ThemeSeedPalette?>(null, url) {
     if (url == null) { value = null; return@produceState }
+    val key = url.androidSizedArtwork(128, quality = 80)
     try {
         value = withContext(Dispatchers.Default) {
-            paletteMutex.withLock { paletteCache.remove(url)?.also { paletteCache[url] = it } }
-                ?: decodeArtworkPalette(loadArtworkBytes(url)).also { palette ->
-                    paletteMutex.withLock {
-                        paletteCache[url] = palette
-                        while (paletteCache.size > 8) paletteCache.remove(paletteCache.keys.first())
+            var leader = false
+            val request = paletteMutex.withLock {
+                paletteCache.remove(key)?.let { paletteCache[key] = it; return@withContext it }
+                palettePending[key] ?: CompletableDeferred<ThemeSeedPalette>().also {
+                    palettePending[key] = it; leader = true
+                }
+            }
+            if (!leader) return@withContext request.await()
+            try {
+                val palette = decodeArtworkPalette(loadArtworkBytes(key))
+                paletteMutex.withLock {
+                    paletteCache[key] = palette
+                    while (paletteCache.size > ArtworkBytes.MAX_ENTRIES) {
+                        paletteCache.remove(paletteCache.keys.first())
                     }
                 }
+                request.complete(palette)
+                palette
+            } catch (failure: Throwable) {
+                request.completeExceptionally(failure)
+                throw failure
+            } finally {
+                withContext(NonCancellable) { paletteMutex.withLock { palettePending.remove(key) } }
+            }
         }
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { value = null }

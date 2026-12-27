@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.shared.resources.Res
 import moe.rukamori.archivetune.shared.resources.share
@@ -84,14 +86,22 @@ internal fun SharedWrappedLaunchBanner(
     topArtistName: String?,
     onOpenWrapped: () -> Unit,
     modifier: Modifier = Modifier,
+    disableAnimations: Boolean = false,
 ) {
-    val infinite = rememberInfiniteTransition(label = "sharedWrappedBanner")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(9_000, easing = LinearEasing), RepeatMode.Restart),
-        label = "sharedBannerPhase",
-    )
+    val inBackground = LocalAppInBackground.current
+    val animate = !disableAnimations && !inBackground
+    val phase = if (animate) {
+        val infinite = rememberInfiniteTransition(label = "sharedWrappedBanner")
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(9_000, easing = LinearEasing), RepeatMode.Restart),
+            label = "sharedBannerPhase",
+        ).value
+    } else {
+        0f
+    }
+    val contourPath = remember { Path() }
 
     Surface(
         onClick = onOpenWrapped,
@@ -110,17 +120,17 @@ internal fun SharedWrappedLaunchBanner(
                 val cy = size.height * 0.45f
                 for (ring in 1..5) {
                     val baseR = 28f + ring * 26f
-                    val path = Path()
+                    contourPath.reset()
                     val steps = 36
                     for (i in 0..steps) {
                         val theta = (i.toFloat() / steps) * 2f * PI.toFloat()
                         val wobble = sin(theta * 3f + phase + ring * 0.5f) * 8f
                         val x = cx + cos(theta) * (baseR + wobble)
                         val y = cy + sin(theta) * (baseR * 0.72f + wobble)
-                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        if (i == 0) contourPath.moveTo(x, y) else contourPath.lineTo(x, y)
                     }
-                    path.close()
-                    drawPath(path, if (ring % 2 == 0) Color(0x401ED760) else Color(0x45FF2D78), style = Stroke(1.6f))
+                    contourPath.close()
+                    drawPath(contourPath, if (ring % 2 == 0) Color(0x401ED760) else Color(0x45FF2D78), style = Stroke(1.6f))
                 }
             }
 
@@ -189,7 +199,13 @@ internal fun SharedWrappedScreen(
     modifier: Modifier = Modifier,
 ) {
     val library = controller.library?.collectAsState()?.value
-    val playback by controller.playback.collectAsState()
+    val initialPlayback = controller.playback.value
+    val playbackSummary by remember(controller) {
+        controller.playback.map { it.track?.id to it.isPlaying }.distinctUntilChanged()
+    }.collectAsState(initialPlayback.track?.id to initialPlayback.isPlaying)
+    val (playbackTrackId, isPlaybackActive) = playbackSummary
+    val disableAnimations = library?.settings?.disableAnimations ?: false
+    val inBackground = LocalAppInBackground.current
     val statsData = library?.statistics ?: MusicStatisticsStoreData()
     val scope = rememberCoroutineScope()
 
@@ -247,10 +263,10 @@ internal fun SharedWrappedScreen(
     }
 
     val topSong = report.topSong
-    val isSoundtrackPlaying = topSong != null && playback.track?.id == topSong.id && playback.isPlaying
+    val isSoundtrackPlaying = topSong != null && playbackTrackId == topSong.id && isPlaybackActive
 
     val quizBlocking = currentSlide == SharedWrappedSlide.TOP_SONG_QUIZ && quizChoiceId == null
-    val timerPaused = isManuallyPaused || isHolding || showReceipts || showPostStory || quizBlocking || !report.hasData || safeIndex == slides.lastIndex
+    val timerPaused = isManuallyPaused || isHolding || inBackground || showReceipts || showPostStory || quizBlocking || !report.hasData || safeIndex == slides.lastIndex
 
     LaunchedEffect(safeIndex, timerPaused, selectedPeriod) {
         if (safeIndex == slides.lastIndex) {
@@ -274,7 +290,12 @@ internal fun SharedWrappedScreen(
     val palette = remember(currentSlide, selectedTheme) { sharedSlidePalette(currentSlide, selectedTheme) }
 
     Box(modifier.fillMaxSize().background(Color(0xFF080A10))) {
-        SharedTopographicBackdrop(palette = palette, isAudioActive = playback.isPlaying, modifier = Modifier.fillMaxSize())
+        SharedTopographicBackdrop(
+            palette = palette,
+            isAudioActive = isPlaybackActive,
+            disableAnimations = disableAnimations,
+            modifier = Modifier.fillMaxSize(),
+        )
 
         Box(
             modifier = Modifier
@@ -362,7 +383,7 @@ internal fun SharedWrappedScreen(
                 if (topSong != null) {
                     Surface(
                         onClick = {
-                            if (playback.track?.id == topSong.id) controller.togglePlayback() else playRankedTrack(topSong)
+                            if (playbackTrackId == topSong.id) controller.togglePlayback() else playRankedTrack(topSong)
                         },
                         shape = CircleShape,
                         color = Color(0x28FFFFFF),
@@ -423,12 +444,12 @@ internal fun SharedWrappedScreen(
                         SharedEmptySlide(report.period, palette, onClose)
                     } else {
                         when (slide) {
-                            SharedWrappedSlide.INTRO -> SharedIntroSlide(report, palette, onBegin = ::goNext)
+                            SharedWrappedSlide.INTRO -> SharedIntroSlide(report, palette, onBegin = ::goNext, disableAnimations = disableAnimations)
                             SharedWrappedSlide.INTRO_TRACK -> SharedIntroTrackSlide(report, palette, onPlay = ::playRankedTrack)
                             SharedWrappedSlide.MINUTES_AND_STREAK -> SharedMinutesSlide(report, palette)
                             SharedWrappedSlide.SOUND_STATUS -> SharedSoundStatusSlide(report, palette)
                             SharedWrappedSlide.TOP_SONG_QUIZ -> SharedQuizSlide(report, palette, quizChoiceId, { quizChoiceId = it }, ::goNext)
-                            SharedWrappedSlide.TOP_SONG_SPOTLIGHT -> SharedTopSongSlide(report, palette, onPlay = ::playRankedTrack)
+                            SharedWrappedSlide.TOP_SONG_SPOTLIGHT -> SharedTopSongSlide(report, palette, onPlay = ::playRankedTrack, disableAnimations = disableAnimations)
                             SharedWrappedSlide.TOP_SONGS_LIST -> SharedTopSongsListSlide(report, palette, ::playRankedTrack) { showReceipts = true }
                             SharedWrappedSlide.ARTIST_TRADING_CARDS -> SharedArtistCardsSlide(report, palette, selectedArtistCardIndex) { selectedArtistCardIndex = it }
                             SharedWrappedSlide.LISTENING_PLACE -> SharedListeningPlaceSlide(report, palette)
@@ -626,11 +647,22 @@ private fun sharedSlidePalette(slide: SharedWrappedSlide, theme: SharedWrappedTh
 private fun SharedTopographicBackdrop(
     palette: SharedSlidePalette,
     isAudioActive: Boolean,
+    disableAnimations: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val infinite = rememberInfiniteTransition(label = "sharedTopo")
-    val phase by infinite.animateFloat(0f, (2.0 * PI).toFloat(), infiniteRepeatable(tween(13_000, easing = LinearEasing)), label = "sPhase")
-    val pulse by infinite.animateFloat(0f, if (isAudioActive) 1f else 0.25f, infiniteRepeatable(tween(1_100, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "sPulse")
+    val inBackground = LocalAppInBackground.current
+    val animate = !disableAnimations && !inBackground
+    val phase: Float
+    val pulse: Float
+    if (animate) {
+        val infinite = rememberInfiniteTransition(label = "sharedTopo")
+        phase = infinite.animateFloat(0f, (2.0 * PI).toFloat(), infiniteRepeatable(tween(13_000, easing = LinearEasing)), label = "sPhase").value
+        pulse = infinite.animateFloat(0f, if (isAudioActive) 1f else 0.25f, infiniteRepeatable(tween(1_100, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "sPulse").value
+    } else {
+        phase = 0f
+        pulse = 0f
+    }
+    val contourPath = remember { Path() }
 
     Canvas(modifier) {
         drawRect(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
@@ -649,17 +681,17 @@ private fun SharedTopographicBackdrop(
         val stepR = size.minDimension * 0.09f
         for (ring in 1..7) {
             val radius = stepR * (ring + 0.6f) * (1f + pulse * 0.03f)
-            val path = Path()
+            contourPath.reset()
             val steps = 44
             for (s in 0..steps) {
                 val theta = (s.toFloat() / steps) * 2f * PI.toFloat()
                 val wobble = sin(theta * 3f + phase + ring * 0.55f) * (11f + pulse * 6f)
                 val x = cx + cos(theta) * (radius + wobble)
                 val y = cy + sin(theta) * (radius * 0.8f + wobble)
-                if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                if (s == 0) contourPath.moveTo(x, y) else contourPath.lineTo(x, y)
             }
-            path.close()
-            drawPath(path, (if (ring % 2 == 0) palette.contour else palette.accent).copy(alpha = (0.22f - ring * 0.02f).coerceAtLeast(0.05f)), style = Stroke(1.5f))
+            contourPath.close()
+            drawPath(contourPath, (if (ring % 2 == 0) palette.contour else palette.accent).copy(alpha = (0.22f - ring * 0.02f).coerceAtLeast(0.05f)), style = Stroke(1.5f))
         }
     }
 }
@@ -678,9 +710,14 @@ private fun SharedEmptySlide(period: SharedWrappedPeriod, palette: SharedSlidePa
 }
 
 @Composable
-private fun SharedIntroSlide(report: SharedWrappedReport, palette: SharedSlidePalette, onBegin: () -> Unit) {
-    val infinite = rememberInfiniteTransition(label = "sIntroSpin")
-    val spin by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(18_000, easing = LinearEasing)), label = "sIntroAngle")
+private fun SharedIntroSlide(report: SharedWrappedReport, palette: SharedSlidePalette, onBegin: () -> Unit, disableAnimations: Boolean = false) {
+    val inBackground = LocalAppInBackground.current
+    val spin = if (!disableAnimations && !inBackground) {
+        val infinite = rememberInfiniteTransition(label = "sIntroSpin")
+        infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(18_000, easing = LinearEasing)), label = "sIntroAngle").value
+    } else {
+        0f
+    }
     Column(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.SpaceBetween) {
         Surface(shape = CircleShape, color = palette.accent.copy(alpha = 0.24f), border = BorderStroke(1.dp, palette.accent)) {
             Text("2026 TOPOGRAPHIC EDITION", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Black, letterSpacing = 1.5.sp, color = Color.White, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
@@ -815,10 +852,15 @@ private fun SharedQuizSlide(
 }
 
 @Composable
-private fun SharedTopSongSlide(report: SharedWrappedReport, palette: SharedSlidePalette, onPlay: (MusicRankedItem) -> Unit) {
+private fun SharedTopSongSlide(report: SharedWrappedReport, palette: SharedSlidePalette, onPlay: (MusicRankedItem) -> Unit, disableAnimations: Boolean = false) {
     val song = report.topSong ?: return
-    val infinite = rememberInfiniteTransition(label = "sVinyl")
-    val discAngle by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(9_000, easing = LinearEasing)), label = "sVinylA")
+    val inBackground = LocalAppInBackground.current
+    val discAngle = if (!disableAnimations && !inBackground) {
+        val infinite = rememberInfiniteTransition(label = "sVinyl")
+        infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(9_000, easing = LinearEasing)), label = "sVinylA").value
+    } else {
+        0f
+    }
     Column(Modifier.fillMaxSize().padding(vertical = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("YOUR #1 SONG", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Black, letterSpacing = 1.8.sp, color = palette.accent)

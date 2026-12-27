@@ -32,6 +32,9 @@ data class MusicUiState(
     val searchItems: List<MusicCatalogItem> = emptyList(),
     val searchSections: List<MusicSearchSection> = emptyList(),
     val suggestions: List<String> = emptyList(),
+    val suggestedItems: List<MusicCatalogItem> = emptyList(),
+    val searchContinuation: String? = null,
+    val loadingMoreSearch: Boolean = false,
     val searching: Boolean = false,
     val queue: List<MusicTrack> = emptyList(),
     val queueIndex: Int = -1,
@@ -150,6 +153,12 @@ class MusicController(
     val youtubeAuthError: StateFlow<String?> = mutableYouTubeAuthError.asStateFlow()
     private val downloadJobs = mutableMapOf<String, Job>()
     private val statisticsSession = AudibleStatisticsSession()
+    private var pendingStatsTrack: MusicTrack? = null
+    private var pendingStatsListeningMs: Long = 0L
+    private var pendingStatsNewlyCountedPlay: Boolean = false
+    private val moodArtworkCache = linkedMapOf<Pair<String, String?>, String>()
+    private var deferLyricsUntilVisible: Boolean = false
+    private var lyricsVisible: Boolean = false
     private var homeJob: Job? = null
     private var homeMoreJob: Job? = null
     private var homeGeneration = 0
@@ -166,6 +175,9 @@ class MusicController(
     private var suggestionJob: Job? = null
     private var suggestionGeneration = 0
     private var searchJob: Job? = null
+    private var searchMoreJob: Job? = null
+    private var activeSearchParams: String? = null
+    private var autoLoadJob: Job? = null
     private var resolveJob: Job? = null
     private var nextTrackPrefetchJob: Job? = null
     private var lastPrefetchedTrackId: String? = null
@@ -195,6 +207,7 @@ class MusicController(
                     val settings = saved.state.value.settings
                     catalog.setLocale(settings.contentLanguage, settings.contentCountry)
                     catalog.setAudioQuality(settings.audioQuality)
+                    lyricsController?.setProviderPreferences(settings.enableYouLyPlus, settings.enableLrclib)
                     platformBridge.setKeepScreenAwake(settings.keepScreenAwake)
                     if (settings.playbackSpeed != 1f) {
                         setSpeed(settings.playbackSpeed)
@@ -237,14 +250,21 @@ class MusicController(
                 } else if (transport.error != null || transport.ended) {
                     startupContentionGate.markReady()
                 }
-                // Authoritative audible-time statistics (monotonic clock; never counts paused/buffering/seeking)
+                // Authoritative audible-time statistics (monotonic clock; never counts paused/buffering/seeking).
+                // Batch deltas in memory and commit on >=15s, play-count threshold crossing, track change,
+                // pause/stop/buffer/end, or explicit flushPendingStatistics().
+                val isAudiblePlaying = transport.isPlaying && !transport.isBuffering && !transport.ended
                 val delta = statisticsSession.onSample(
                     track = transport.track,
-                    isAudiblePlaying = transport.isPlaying && !transport.isBuffering && !transport.ended,
+                    isAudiblePlaying = isAudiblePlaying,
                     eligible = !settings.pauseListenHistory,
                 )
+                val trackChanged = pendingStatsTrack != null && transport.track?.id != pendingStatsTrack?.id
+                val shouldFlushStats = !isAudiblePlaying || trackChanged
                 if (delta != null && delta.listeningMs > 0L) {
-                    libraryController?.recordAudibleDelta(delta, currentLocalDateTimeParts())
+                    accumulateStatsDelta(delta, forceFlush = shouldFlushStats)
+                } else if (shouldFlushStats) {
+                    commitPendingStatistics()
                 }
                 // Publish social listening presence when track or play state changes
                 if (transport.track?.id != lastPresenceTrackId || transport.isPlaying != lastPresencePlaying) {
@@ -262,7 +282,7 @@ class MusicController(
                 }
                 if (transport.track != lyricsTrack && (transport.track == null || transport.isPlaying || !startupContentionGate.isStartingUp.value)) {
                     lyricsTrack = transport.track
-                    lyricsController?.select(transport.track)
+                    lyricsController?.select(transport.track, fetchRemote = !deferLyricsUntilVisible || lyricsVisible)
                 }
                 if (!lifecycle.isClosed && transport.ended && !wasEnded &&
                     transport.track?.id == state.value.queue.getOrNull(state.value.queueIndex)?.id &&
@@ -283,6 +303,16 @@ class MusicController(
                     }
                 }
                 wasEnded = transport.ended
+            }
+        }
+        applicationScope.launch {
+            startupContentionGate.isStartingUp.collect { startingUp ->
+                if (!startingUp && !lifecycle.isClosed) {
+                    val activeTrack = playback.value.track
+                    if (activeTrack != null && lyrics.value.trackId != activeTrack.id) {
+                        lyricsController?.select(activeTrack, fetchRemote = !deferLyricsUntilVisible || lyricsVisible)
+                    }
+                }
             }
         }
     }
@@ -441,8 +471,14 @@ class MusicController(
             try {
                 val data = catalog.discovery()
                 if (lifecycle.isClosed) return@launch
-                mutableDiscovery.value = MusicDiscoveryState(data = data, loaded = true)
-                moodArtworkFanOut.mapBatched(data.moods.take(24)) { mood ->
+                val hydratedMoods = data.moods.map { mood ->
+                    val cacheKey = mood.endpoint.id to mood.endpoint.params
+                    val cachedUrl = mood.artworkUrl ?: moodArtworkCache[cacheKey]
+                    if (cachedUrl != null && mood.artworkUrl == null) mood.copy(artworkUrl = cachedUrl) else mood
+                }
+                mutableDiscovery.value = MusicDiscoveryState(data = data.copy(moods = hydratedMoods), loaded = true)
+                val moodsToFetch = hydratedMoods.filter { it.artworkUrl == null }.take(MAX_EAGER_MOOD_ARTWORK)
+                moodArtworkFanOut.mapBatched(moodsToFetch) { mood ->
                     val url = try {
                         catalog.moodArtwork(mood)
                     } catch (cancelled: CancellationException) {
@@ -450,10 +486,18 @@ class MusicController(
                     } catch (_: Exception) {
                         null
                     }
-                    if (url != null && !lifecycle.isClosed) mutableDiscovery.update { current ->
-                        current.copy(data = current.data.copy(moods = current.data.moods.map {
-                            if (it.endpoint == mood.endpoint) it.copy(artworkUrl = url) else it
-                        }))
+                    if (url != null && !lifecycle.isClosed) {
+                        val cacheKey = mood.endpoint.id to mood.endpoint.params
+                        moodArtworkCache.remove(cacheKey)
+                        moodArtworkCache[cacheKey] = url
+                        while (moodArtworkCache.size > MAX_MOOD_ARTWORK_CACHE) {
+                            moodArtworkCache.remove(moodArtworkCache.keys.first())
+                        }
+                        mutableDiscovery.update { current ->
+                            current.copy(data = current.data.copy(moods = current.data.moods.map {
+                                if (it.endpoint == mood.endpoint) it.copy(artworkUrl = url) else it
+                            }))
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -471,13 +515,13 @@ class MusicController(
         suggestionJob?.cancel()
         val generation = ++suggestionGeneration
         val input = query.trim().take(200)
-        mutableState.update { it.copy(suggestions = emptyList()) }
+        mutableState.update { it.copy(suggestions = emptyList(), suggestedItems = emptyList()) }
         if (input.isEmpty()) return
         suggestionJob = applicationScope.launch {
             try {
-                val suggestions = catalog.searchSuggestions(input)
+                val rich = catalog.searchSuggestionsRich(input)
                 if (!lifecycle.isClosed && generation == suggestionGeneration) {
-                    mutableState.update { it.copy(suggestions = suggestions) }
+                    mutableState.update { it.copy(suggestions = rich.queries, suggestedItems = rich.items) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -493,6 +537,8 @@ class MusicController(
         val generation = ++searchGeneration
         if (normalized.isNotEmpty()) libraryController?.recordSearch(normalized)
         searchJob?.cancel()
+        searchMoreJob?.cancel()
+        activeSearchParams = params
         val cacheKey = DiscoveryKeys.search(normalized, params.orEmpty())
         val cached = if (normalized.isEmpty()) null else searchCache.peek(cacheKey)
         mutableState.update {
@@ -501,13 +547,15 @@ class MusicController(
                 searchItems = cached?.first ?: it.searchItems,
                 searchSections = cached?.second ?: it.searchSections,
                 results = cached?.first?.mapNotNull { item -> (item as? MusicCatalogItem.Track)?.track } ?: it.results,
+                searchContinuation = null,
+                loadingMoreSearch = false,
                 searching = normalized.isNotEmpty(),
                 error = null,
                 failedPlayback = false,
             )
         }
         if (normalized.isEmpty()) {
-            mutableState.update { it.copy(results = emptyList(), searchItems = emptyList(), searchSections = emptyList(), searching = false) }
+            mutableState.update { it.copy(results = emptyList(), searchItems = emptyList(), searchSections = emptyList(), searchContinuation = null, searching = false) }
             return
         }
         if (cached != null) {
@@ -516,6 +564,7 @@ class MusicController(
         }
         searchJob = applicationScope.launch {
             try {
+                var continuation: String? = null
                 val (results, sections) = searchCache.getOrLoad(cacheKey) {
                     if (params == null) {
                         val secs = catalog.searchSections(normalized)
@@ -527,7 +576,9 @@ class MusicController(
                         }.take(60)
                         flat to secs
                     } else {
-                        catalog.searchItems(normalized, params).take(60) to emptyList()
+                        val page = catalog.searchItemsPage(normalized, params, null)
+                        continuation = page.continuation
+                        page.items.take(60) to emptyList()
                     }
                 }
                 if (lifecycle.isClosed || generation != searchGeneration) return@launch
@@ -536,6 +587,7 @@ class MusicController(
                         searchItems = results,
                         searchSections = sections,
                         results = results.mapNotNull { item -> (item as? MusicCatalogItem.Track)?.track },
+                        searchContinuation = continuation,
                         searching = false,
                     )
                 }
@@ -547,6 +599,41 @@ class MusicController(
                         searching = false,
                         error = (failure as? CatalogException)?.message ?: "Search could not connect. Please try again.",
                     )
+                }
+            }
+        }
+    }
+
+    fun loadMoreSearch() {
+        if (lifecycle.isClosed || searchMoreJob?.isActive == true) return
+        val token = state.value.searchContinuation ?: return
+        val generation = searchGeneration
+        val currentQuery = state.value.query
+        val currentParams = activeSearchParams
+        mutableState.update { it.copy(loadingMoreSearch = true) }
+        searchMoreJob = applicationScope.launch {
+            try {
+                val page = catalog.searchItemsPage(currentQuery, currentParams, token)
+                if (lifecycle.isClosed || generation != searchGeneration) return@launch
+                mutableState.update { current ->
+                    val merged = (current.searchItems + page.items).distinctBy { item ->
+                        when (item) {
+                            is MusicCatalogItem.Track -> "track:${item.track.id}"
+                            is MusicCatalogItem.Browse -> "browse:${item.id}"
+                        }
+                    }.take(300)
+                    current.copy(
+                        searchItems = merged,
+                        results = merged.mapNotNull { item -> (item as? MusicCatalogItem.Track)?.track },
+                        searchContinuation = page.continuation?.takeIf { it != token && merged.size > current.searchItems.size },
+                        loadingMoreSearch = false,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!lifecycle.isClosed && generation == searchGeneration) {
+                    mutableState.update { it.copy(loadingMoreSearch = false) }
                 }
             }
         }
@@ -599,7 +686,7 @@ class MusicController(
     }
 
     /** The clicked list position wins, including duplicate songs in the queue. */
-    fun playAt(index: Int, tracks: List<MusicTrack> = state.value.queue) {
+    fun playAt(index: Int, tracks: List<MusicTrack> = state.value.queue, queueTitle: String? = null) {
         if (lifecycle.isClosed) return
         val track = tracks.getOrNull(index) ?: return
         playlistPlayJob?.cancel()
@@ -609,6 +696,10 @@ class MusicController(
             playbackQueue.select(index)
         } else {
             playbackQueue.replace(tracks.map(MusicTrack::toPlaybackItem), index)
+            if (libraryController?.state?.value?.settings?.permanentShuffle == true && !playbackQueue.shuffleEnabled) {
+                playbackQueue.setShuffleEnabled(true)
+                mutablePlaybackOptions.update { it.copy(shuffle = true) }
+            }
         }
         syncRemoteNavigationAvailability()
         val generation = ++playbackGeneration
@@ -627,7 +718,7 @@ class MusicController(
             it.copy(
                 queue = tracks.toList(),
                 queueIndex = index,
-                queueTitle = if (it.queue == tracks) it.queueTitle else null,
+                queueTitle = queueTitle?.takeIf(String::isNotBlank) ?: if (it.queue == tracks) it.queueTitle else null,
                 resolvingTrackId = track.id,
                 error = null,
                 failedPlayback = false,
@@ -896,14 +987,14 @@ class MusicController(
         mutablePlaybackOptions.update { it.copy(sleepTimerMinutes = null, sleepAfterCurrent = true) }
     }
 
-    fun playShuffled(tracks: List<MusicTrack>) {
+    fun playShuffled(tracks: List<MusicTrack>, queueTitle: String? = null) {
         if (lifecycle.isClosed || tracks.isEmpty()) return
         if (!playbackQueue.shuffleEnabled) {
             playbackQueue.setShuffleEnabled(true)
             mutablePlaybackOptions.update { it.copy(shuffle = true) }
         }
         val index = tracks.indices.random()
-        playAt(index, tracks)
+        playAt(index, tracks, queueTitle = queueTitle)
     }
 
     fun toggleShuffle() {
@@ -953,13 +1044,64 @@ class MusicController(
 
     private fun advanceQueue(automatic: Boolean) {
         val currentIndex = playbackQueue.currentIndex
-        val selected = playbackQueue.advance(automatic = automatic) ?: return
+        val selected = playbackQueue.advance(automatic = automatic)
+        if (selected == null) {
+            val autoLoadEnabled = libraryController?.state?.value?.settings?.autoLoadMore ?: false
+            if (automatic && playbackQueue.repeatMode == RepeatMode.OFF && autoLoadEnabled) {
+                val seedTrack = state.value.queue.getOrNull(currentIndex) ?: playback.value.track
+                if (seedTrack != null && seedTrack.localFilePath == null) {
+                    autoLoadMoreSimilar(seedTrack)
+                }
+            }
+            return
+        }
         if (selected.index == currentIndex && selected.repeated && automatic && playbackQueue.repeatMode == RepeatMode.ONE) {
             player.seekTo(0)
             player.play()
         } else {
             playAt(selected.index)
         }
+    }
+
+    private fun autoLoadMoreSimilar(seedTrack: MusicTrack) {
+        if (lifecycle.isClosed || autoLoadJob?.isActive == true) return
+        val generation = playbackGeneration
+        autoLoadJob = applicationScope.launch {
+            try {
+                val radio = catalog.radioQueue(seedTrack)
+                if (lifecycle.isClosed || generation != playbackGeneration) return@launch
+                val existingIds = state.value.queue.map { it.id }.toSet()
+                val additions = radio.tracks.filter { it.id !in existingIds }.take(25)
+                if (additions.isEmpty()) return@launch
+                val previousSize = state.value.queue.size
+                val merged = state.value.queue + additions
+                playbackQueue.replace(merged.map(MusicTrack::toPlaybackItem), previousSize)
+                syncRemoteNavigationAvailability()
+                mutableState.update { it.copy(queue = merged, queueIndex = previousSize) }
+                libraryController?.saveQueue(merged, previousSize)
+                playAt(previousSize, merged)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Autoplay failure stays silent at end of queue.
+            }
+        }
+    }
+
+    fun insertQueueItem(index: Int, track: MusicTrack) {
+        if (lifecycle.isClosed) return
+        val currentQueue = state.value.queue
+        val clamped = index.coerceIn(0, currentQueue.size)
+        val updated = currentQueue.toMutableList().apply { add(clamped, track) }
+        val nextCurrentIndex = when {
+            state.value.queueIndex < 0 -> clamped
+            clamped <= state.value.queueIndex -> state.value.queueIndex + 1
+            else -> state.value.queueIndex
+        }.coerceIn(0, updated.lastIndex)
+        playbackQueue.replace(updated.map(MusicTrack::toPlaybackItem), nextCurrentIndex)
+        syncRemoteNavigationAvailability()
+        mutableState.update { it.copy(queue = updated, queueIndex = nextCurrentIndex) }
+        libraryController?.saveQueue(updated, nextCurrentIndex)
     }
 
     /** Thumbnail swipes follow `PlaybackQueue` visual order with repeat disabled, as on Android. */
@@ -1051,10 +1193,27 @@ class MusicController(
         libraryController?.saveQueue(emptyList(), -1)
     }
 
+    fun clearQueue() {
+        if (lifecycle.isClosed) return
+        val currentTrack = state.value.queue.getOrNull(state.value.queueIndex)
+        if (currentTrack == null) {
+            dismissPlayback()
+            return
+        }
+        playbackQueue.replace(listOf(currentTrack.toPlaybackItem()), 0)
+        syncRemoteNavigationAvailability()
+        mutableState.update { it.copy(queue = listOf(currentTrack), queueIndex = 0) }
+        libraryController?.saveQueue(listOf(currentTrack), 0)
+    }
+
     fun togglePlayback() {
         if (lifecycle.isClosed || state.value.resolvingTrackId != null) return
         if (state.value.failedPlayback || playback.value.error != null) {
             retryPlayback()
+            return
+        }
+        if (playback.value.track == null && state.value.queueIndex in state.value.queue.indices) {
+            playAt(state.value.queueIndex)
             return
         }
         if (playback.value.isPlaying || playback.value.isBuffering) {
@@ -1089,6 +1248,7 @@ class MusicController(
         val updated = libraryController?.state?.value?.settings ?: return
         catalog.setLocale(updated.contentLanguage, updated.contentCountry)
         catalog.setAudioQuality(updated.audioQuality)
+        lyricsController?.setProviderPreferences(updated.enableYouLyPlus, updated.enableLrclib)
         platformBridge.setKeepScreenAwake(updated.keepScreenAwake)
         if (updated.playbackSpeed != playbackOptions.value.speed) {
             setSpeed(updated.playbackSpeed)
@@ -1100,7 +1260,76 @@ class MusicController(
     fun clearHistory() { if (!lifecycle.isClosed) libraryController?.clearHistory() }
     fun removeFromHistory(trackId: String) { if (!lifecycle.isClosed) libraryController?.removeFromHistory(trackId) }
     fun clearSearchHistory() { if (!lifecycle.isClosed) libraryController?.clearSearchHistory() }
-    fun resetStatistics() { if (!lifecycle.isClosed) libraryController?.resetStatistics() }
+    fun resetStatistics() {
+        if (!lifecycle.isClosed) {
+            statisticsSession.reset()
+            pendingStatsTrack = null
+            pendingStatsListeningMs = 0L
+            pendingStatsNewlyCountedPlay = false
+            libraryController?.resetStatistics()
+        }
+    }
+
+    /** Commit any batched in-memory audible listening statistics immediately (e.g. on app background). */
+    fun flushPendingStatistics() {
+        val current = playback.value
+        val settings = libraryController?.state?.value?.settings ?: MusicSettings()
+        val delta = statisticsSession.onSample(
+            track = current.track,
+            isAudiblePlaying = current.isPlaying && !current.isBuffering && !current.ended,
+            eligible = !settings.pauseListenHistory,
+        )
+        if (delta != null && delta.listeningMs > 0L) {
+            accumulateStatsDelta(delta, forceFlush = true)
+        } else {
+            commitPendingStatistics()
+        }
+    }
+
+    private fun accumulateStatsDelta(delta: AudibleStatisticsSession.Delta, forceFlush: Boolean) {
+        if (delta.listeningMs <= 0L) {
+            if (forceFlush) commitPendingStatistics()
+            return
+        }
+        val existing = pendingStatsTrack
+        if (existing != null && existing.id != delta.track.id) {
+            commitPendingStatistics()
+        }
+        pendingStatsTrack = delta.track
+        pendingStatsListeningMs += delta.listeningMs
+        pendingStatsNewlyCountedPlay = pendingStatsNewlyCountedPlay || delta.newlyCountedPlay
+        if (forceFlush || pendingStatsNewlyCountedPlay || pendingStatsListeningMs >= STATS_BATCH_FLUSH_MS) {
+            commitPendingStatistics()
+        }
+    }
+
+    private fun commitPendingStatistics() {
+        val track = pendingStatsTrack ?: return
+        val ms = pendingStatsListeningMs
+        val counted = pendingStatsNewlyCountedPlay
+        pendingStatsTrack = null
+        pendingStatsListeningMs = 0L
+        pendingStatsNewlyCountedPlay = false
+        if (ms > 0L) {
+            libraryController?.recordAudibleDelta(
+                AudibleStatisticsSession.Delta(track, ms, counted),
+                currentLocalDateTimeParts(),
+            )
+        }
+    }
+
+    fun setDeferLyricsUntilVisible(defer: Boolean) {
+        deferLyricsUntilVisible = defer
+    }
+
+    fun setLyricsVisible(visible: Boolean) {
+        if (lyricsVisible == visible) return
+        lyricsVisible = visible
+        if (visible && !lifecycle.isClosed) {
+            val active = playback.value.track ?: state.value.queue.getOrNull(state.value.queueIndex)
+            if (active != null) ensureLyricsLoaded(active)
+        }
+    }
     fun reorderPlaylistTrack(playlistId: String, from: Int, to: Int) { if (!lifecycle.isClosed) libraryController?.reorderPlaylistTrack(playlistId, from, to) }
     fun createPlaylistTag(name: String): String? = if (lifecycle.isClosed) null else libraryController?.createPlaylistTag(name)
     fun deletePlaylistTag(tagId: String) { if (!lifecycle.isClosed) libraryController?.deletePlaylistTag(tagId) }
@@ -1115,15 +1344,43 @@ class MusicController(
     fun addToPlaylist(id: String, track: MusicTrack) { if (!lifecycle.isClosed) libraryController?.addToPlaylist(id, track) }
     fun removeFromPlaylist(id: String, index: Int) { if (!lifecycle.isClosed) libraryController?.removeFromPlaylist(id, index) }
 
-    suspend fun flushLibrary() { libraryController?.flush() }
+    suspend fun flushLibrary() {
+        flushPendingStatistics()
+        libraryController?.flush()
+    }
 
     fun retryLibrarySave() {
         if (!lifecycle.isClosed) applicationScope.launch { try { libraryController?.flush() } catch (_: Exception) {} }
     }
 
-    fun retryLyrics() { if (!lifecycle.isClosed) lyricsController?.select(playback.value.track, refresh = true) }
+    fun ensureLyricsLoaded(track: MusicTrack) {
+        if (lifecycle.isClosed) return
+        val current = lyrics.value
+        if (current.trackId != track.id || (current.lines.isEmpty() && !current.loading && current.error == null)) {
+            lyricsController?.select(track, refresh = false, fetchRemote = true)
+        }
+    }
+
+    fun retryLyrics() {
+        if (!lifecycle.isClosed) {
+            lyricsController?.select(
+                playback.value.track ?: state.value.queue.getOrNull(state.value.queueIndex),
+                refresh = true,
+                fetchRemote = true,
+            )
+        }
+    }
+    fun editLyrics(rawText: String) {
+        if (lifecycle.isClosed) return
+        val track = playback.value.track ?: state.value.queue.getOrNull(state.value.queueIndex)
+        if (track != null && lyrics.value.trackId != track.id) lyricsController?.select(track)
+        lyricsController?.editLyrics(rawText)
+    }
     fun searchLyricsVersions(title: String, artist: String, album: String? = null) {
-        if (!lifecycle.isClosed) lyricsController?.searchVersions(title, artist, album)
+        if (lifecycle.isClosed) return
+        val track = playback.value.track ?: state.value.queue.getOrNull(state.value.queueIndex)
+        if (track != null && lyrics.value.trackId != track.id) lyricsController?.select(track)
+        lyricsController?.searchVersions(title, artist, album)
     }
     fun selectLyricsVersion(version: LyricsVersion) { if (!lifecycle.isClosed) lyricsController?.selectVersion(version) }
 
@@ -1140,6 +1397,9 @@ class MusicController(
         val nextTrack = state.value.queue.getOrNull(nextIndex) ?: return
         if (nextTrack.id == state.value.queue.getOrNull(state.value.queueIndex)?.id) return
         if (nextTrack.localFilePath != null) return
+        val alreadyDownloaded = libraryController?.state?.value?.downloads
+            ?.any { it.track.id == nextTrack.id && (it.filePath.isNotBlank() || !it.track.localFilePath.isNullOrBlank()) } == true
+        if (alreadyDownloaded) return
         if (lastPrefetchedTrackId == nextTrack.id) return
         lastPrefetchedTrackId = nextTrack.id
         nextTrackPrefetchJob?.cancel()
@@ -1167,6 +1427,7 @@ class MusicController(
 
     override fun close() {
         if (lifecycle.isClosed) return
+        flushPendingStatistics()
         ++searchGeneration
         ++playbackGeneration
         nextTrackPrefetchJob?.cancel()
@@ -1186,6 +1447,9 @@ class MusicController(
     private companion object {
         const val ANON_SCOPE = "anon"
         const val NEXT_TRACK_PREFETCH_DELAY_MS = 2_000L
+        const val STATS_BATCH_FLUSH_MS = 15_000L
+        const val MAX_EAGER_MOOD_ARTWORK = 8
+        const val MAX_MOOD_ARTWORK_CACHE = 64
     }
 }
 

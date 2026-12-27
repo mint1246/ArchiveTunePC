@@ -1199,10 +1199,6 @@ class HomeViewModel
             observeQuickPicks()
 
             viewModelScope.launch(Dispatchers.IO) {
-                load()
-            }
-
-            viewModelScope.launch(Dispatchers.IO) {
                 aiContentFilterSettings
                     .drop(1)
                     .collectLatest {
@@ -1244,6 +1240,7 @@ class HomeViewModel
                                 if (!prepareYouTubeAccount(cookie)) {
                                     syncUtils.clearRemoteLibraryState()
                                     clearAccountData()
+                                    load()
                                     return@collect
                                 }
 
@@ -1271,12 +1268,14 @@ class HomeViewModel
                             } else {
                                 syncUtils.clearRemoteLibraryState()
                                 clearAccountData()
+                                load()
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             Timber.e(e, "Error processing cookie change")
                             clearAccountData()
+                            load()
                         }
                     }
             }

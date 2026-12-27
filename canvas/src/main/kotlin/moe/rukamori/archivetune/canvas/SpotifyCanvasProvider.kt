@@ -39,17 +39,24 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 object SpotifyCanvasProvider {
     private const val CANVAS_URL = "https://spclient.wg.spotify.com/canvaz-cache/v0/canvases"
     private const val SEARCH_URL = "https://api-partner.spotify.com/pathfinder/v2/query"
     private const val SEARCH_OPERATION = "searchDesktop"
+    private const val POSITIVE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+    private const val NEGATIVE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_CACHE_ENTRIES = 256
     private const val WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private const val APP_USER_AGENT = "Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)"
     private val trackUriPattern = Regex("spotify:track:[A-Za-z0-9]{22}")
     private val configPattern = Regex("""<script[^>]*id="appServerConfig"[^>]*>([^<]+)</script>""")
     private val json = Json { ignoreUnknownKeys = true }
+    private data class CacheEntry(val artwork: CanvasArtwork?, val expiresAtMs: Long)
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val clientTokenMutex = Mutex()
     private var cachedClientToken: ClientToken? = null
     private val client by lazy {
@@ -70,6 +77,9 @@ object SpotifyCanvasProvider {
 
     suspend fun getBySongArtist(song: String, artist: String, accessToken: String, clientId: String): CanvasArtwork? {
         CanvasRequestPolicy.check(CanvasSource.SPOTIFY)
+        val key = "${song.trim().lowercase(Locale.ROOT)}|${artist.trim().lowercase(Locale.ROOT)}"
+        val now = System.currentTimeMillis()
+        cache[key]?.takeIf { it.expiresAtMs > now }?.let { return it.artwork }
         val query = "$song $artist"
         val variables = buildJsonObject {
             put("searchTerm", query)
@@ -84,11 +94,25 @@ object SpotifyCanvasProvider {
         }
         val candidates = searchTracks(variables, accessToken)
             .filter { it.second.matchesSongIdentity(song, artist) }
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) {
+            putCache(key, null, NEGATIVE_CACHE_TTL_MS)
+            return null
+        }
         val urls = getCanvases(candidates.map { it.first }.distinct().take(10), accessToken, clientId)
-        return candidates.firstNotNullOfOrNull { (uri, artwork) ->
+        val resolved = candidates.firstNotNullOfOrNull { (uri, artwork) ->
             urls[uri]?.let { artwork.copy(videoUrl = it, videoUrlVertical = it) }
         }
+        putCache(key, resolved, if (resolved != null) POSITIVE_CACHE_TTL_MS else NEGATIVE_CACHE_TTL_MS)
+        return resolved
+    }
+
+    private fun putCache(key: String, artwork: CanvasArtwork?, ttlMs: Long) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        }
+        cache[key] = CacheEntry(artwork, now + ttlMs)
     }
 
     private suspend fun searchTracks(variables: JsonObject, accessToken: String): List<Pair<String, CanvasArtwork>> {

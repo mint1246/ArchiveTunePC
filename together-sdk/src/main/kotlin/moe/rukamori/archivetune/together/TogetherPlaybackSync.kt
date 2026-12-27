@@ -10,7 +10,12 @@ package moe.rukamori.archivetune.together
 import kotlin.math.abs
 
 object TogetherPlaybackSync {
-    const val BroadcastIntervalMs = 500L
+    const val BroadcastIntervalMs = 2_500L
+    const val PausedBroadcastIntervalMs = 10_000L
+    const val GuestHeartbeatIntervalMs = 5_000L
+
+    fun broadcastIntervalMs(isPlaying: Boolean): Long =
+        if (isPlaying) BroadcastIntervalMs else PausedBroadcastIntervalMs
 
     private const val OnlineEstimatedDeliveryMs = 350L
     private const val MaxRemoteAgeMs = 5_000L

@@ -35,6 +35,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 
 private data class AndroidThumbnailPage(val slot: String, val index: Int, val track: MusicTrack)
@@ -43,10 +45,12 @@ private data class AndroidThumbnailPage(val slot: String, val index: Int, val tr
 @Composable
 internal fun AndroidThumbnail(controller: MusicController, modifier: Modifier = Modifier) {
     val state by controller.state.collectAsState()
-    val playback by controller.playback.collectAsState()
+    val playbackTrack by remember(controller) {
+        controller.playback.map { it.track }.distinctUntilChanged()
+    }.collectAsState(controller.playback.value.track)
     val options by controller.playbackOptions.collectAsState()
     val settings = controller.library?.collectAsState()?.value?.settings ?: MusicSettings()
-    val current = playback.track ?: return
+    val current = playbackTrack ?: state.queue.getOrNull(state.queueIndex) ?: return
     val pages = remember(state.queue, state.queueIndex, current, options.shuffle) {
         buildList {
             controller.thumbnailNeighbor(-1)?.let { add(AndroidThumbnailPage("previous", it, state.queue[it])) }
@@ -103,11 +107,12 @@ internal fun AndroidThumbnail(controller: MusicController, modifier: Modifier = 
                             seekSequence++
                         })
                     }, contentAlignment = Alignment.Center) {
-                    val url = page.track.artworkUrl?.androidHighResArtwork()
+                    val url = page.track.artworkUrl?.androidSizedArtwork(640)
+                    val blurUrl = page.track.artworkUrl?.androidSizedArtwork(128, quality = 80)
                     val corner = settings.thumbnailCornerRadius.coerceIn(0f, 36f).dp
                     Box(Modifier.size(coverSize).clip(RoundedCornerShape(corner))) {
                         if (!settings.cropThumbnailToSquare && !settings.disableBlur) {
-                            AsyncImage(url, null, Modifier.fillMaxSize().graphicsLayer {
+                            AsyncImage(blurUrl, null, Modifier.fillMaxSize().graphicsLayer {
                                 renderEffect = BlurEffect(36f, 36f); alpha = .6f
                             }, contentScale = ContentScale.FillBounds)
                         }

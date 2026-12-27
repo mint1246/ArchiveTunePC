@@ -7,6 +7,8 @@
 
 package moe.rukamori.archivetune.playback.ios
 
+import kotlin.math.abs
+import kotlinx.cinterop.CValue
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.MainScope
@@ -31,6 +33,7 @@ import platform.AVFAudio.AVAudioSessionRouteChangeReasonKey
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonOldDeviceUnavailable
 import platform.AVFAudio.setActive
 import platform.AVFoundation.*
+import platform.CoreMedia.CMTime
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMake
 import platform.CoreMedia.CMTimeMakeWithSeconds
@@ -60,7 +63,11 @@ import platform.MediaPlayer.MPRemoteCommandCenter
 import platform.MediaPlayer.MPRemoteCommandEvent
 import platform.MediaPlayer.MPRemoteCommandHandlerStatusCommandFailed
 import platform.MediaPlayer.MPRemoteCommandHandlerStatusSuccess
+import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationDidBecomeActiveNotification
+import platform.UIKit.UIApplicationDidEnterBackgroundNotification
+import platform.UIKit.UIApplicationState
+import platform.UIKit.UIApplicationWillEnterForegroundNotification
 import platform.UIKit.UIImage
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
@@ -104,26 +111,31 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
     private var remoteHandlers: IosRemoteCommandHandlers? = null
     private var hasPreviousTrack = false
     private var hasNextTrack = false
+    private var inBackground = false
+    private var lastRemoteEnabled: Boolean? = null
+    private var lastRemoteCanPrevious: Boolean? = null
+    private var lastRemoteCanNext: Boolean? = null
 
     private var lastNowPlayingItemId: String? = null
     private var lastNowPlayingTitle: String? = null
     private var lastNowPlayingArtist: String? = null
-    private var lastNowPlayingSecond = -1L
     private var lastNowPlayingDuration = -1L
     private var lastNowPlayingRate = -1.0
     private var nowPlayingArtworkItemId: String? = null
     private var nowPlayingArtwork: MPMediaItemArtwork? = null
+    private val artworkCache = LinkedHashMap<String, MPMediaItemArtwork>()
     private var pendingArtworkItem: PlaybackItem? = null
     private var pendingArtworkGeneration: Long = -1L
     private var artworkGraceTimer: NSTimer? = null
     private var expandedBufferGeneration: Long = -1L
+    private var disabledVideoTracksGeneration: Long = -1L
 
     init {
-        timeObserver = player.addPeriodicTimeObserverForInterval(
-            CMTimeMake(1, 4),
-            queue = null,
-        ) { _ -> refresh() }
-        heartbeat = NSTimer.scheduledTimerWithTimeInterval(STARTUP_HEARTBEAT_INTERVAL_SECONDS, repeats = true) { _ -> refresh() }
+        inBackground = platform.UIKit.UIApplication.sharedApplication.applicationState ==
+            UIApplicationState.UIApplicationStateBackground
+        if (!inBackground) {
+            installTimeObserver()
+        }
 
         globalObservers += observe(AVAudioSessionInterruptionNotification, audioSession) { notice ->
             val type = number(notice, AVAudioSessionInterruptionTypeKey)?.toULong()
@@ -150,7 +162,24 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
                 pause()
             }
         }
-        globalObservers += observe(UIApplicationDidBecomeActiveNotification, null) { refresh() }
+        globalObservers += observe(UIApplicationDidEnterBackgroundNotification, null) {
+            inBackground = true
+            removeTimeObserver()
+            invalidateHeartbeat()
+        }
+        globalObservers += observe(UIApplicationWillEnterForegroundNotification, null) {
+            inBackground = false
+            installTimeObserver()
+            refresh()
+            updateNowPlaying(force = true)
+        }
+        globalObservers += observe(UIApplicationDidBecomeActiveNotification, null) {
+            if (inBackground) {
+                inBackground = false
+                installTimeObserver()
+            }
+            refresh()
+        }
         installRemoteCommands()
         updateRemoteAvailability()
     }
@@ -163,6 +192,7 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
 
     override fun updateNavigationAvailability(hasPrevious: Boolean, hasNext: Boolean) {
         if (closed) return
+        if (hasPreviousTrack == hasPrevious && hasNextTrack == hasNext) return
         hasPreviousTrack = hasPrevious
         hasNextTrack = hasNext
         updateRemoteAvailability()
@@ -201,16 +231,18 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         player.pause()
 
         val avItem = AVPlayerItem(uRL = url).apply {
-            audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral
+            audioTimePitchAlgorithm = pitchAlgorithmFor(playbackSpeed)
             // Start playback with a compact initial forward buffer (~1.5s / first HLS segment)
             // instead of AVFoundation's default ~5-10s buffer, then expand once audible.
             preferredForwardBufferDuration = STARTUP_FORWARD_BUFFER_SECONDS
+            canUseNetworkResourcesForLiveStreamingWhilePaused = false
         }
         currentItem = avItem
         currentPlaybackItem = item
         nowPlayingArtworkItemId = null
         nowPlayingArtwork = null
         expandedBufferGeneration = -1L
+        disabledVideoTracksGeneration = -1L
         artworkGraceTimer?.invalidate()
         artworkGraceTimer = null
         pendingArtworkItem = item
@@ -244,6 +276,7 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
                     bufferedPositionMs = endPos,
                     error = null,
                 )
+                syncHeartbeat()
                 updateNowPlaying(force = true)
             }
         }
@@ -261,6 +294,7 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         itemObservers += observe(AVPlayerItemPlaybackStalledNotification, avItem) {
             if (isCurrent(expectedGeneration, avItem) && wantsPlayback) {
                 mutableState.value = mutableState.value.copy(isPlaying = false, isBuffering = true)
+                syncHeartbeat()
                 updateNowPlaying()
             }
         }
@@ -296,7 +330,12 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
 
     override fun setSpeed(speed: Float) {
         if (closed || !speed.isFinite()) return
-        playbackSpeed = speed.coerceIn(IosPlaybackController.MIN_IOS_SPEED, IosPlaybackController.MAX_IOS_SPEED)
+        val nextSpeed = speed.coerceIn(IosPlaybackController.MIN_IOS_SPEED, IosPlaybackController.MAX_IOS_SPEED)
+        val algorithmChanged = pitchAlgorithmFor(nextSpeed) != pitchAlgorithmFor(playbackSpeed)
+        playbackSpeed = nextSpeed
+        if (algorithmChanged) {
+            currentItem?.audioTimePitchAlgorithm = pitchAlgorithmFor(playbackSpeed)
+        }
         if (wantsPlayback) player.rate = playbackSpeed
         refresh()
     }
@@ -348,6 +387,8 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         pendingArtworkItem = null
         pendingArtworkGeneration = -1L
         expandedBufferGeneration = -1L
+        disabledVideoTracksGeneration = -1L
+        invalidateHeartbeat()
         player.pause()
         player.replaceCurrentItemWithPlayerItem(null)
         currentItem = null
@@ -361,15 +402,14 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         if (closed) return
         stop()
         closed = true
-        heartbeat?.invalidate()
-        heartbeat = null
-        timeObserver?.let { player.removeTimeObserver(it) }
-        timeObserver = null
+        invalidateHeartbeat()
+        removeTimeObserver()
         globalObservers.forEach { notificationCenter.removeObserver(it) }
         globalObservers.clear()
         remoteTargets.forEach { (command, target) -> command.removeTarget(target) }
         remoteTargets.clear()
         remoteHandlers = null
+        artworkCache.clear()
         remoteScope.cancel()
         audioSession.setActive(false, error = null)
     }
@@ -405,13 +445,60 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
             isBuffering = false,
             error = failure,
         )
+        syncHeartbeat()
         updateNowPlaying(force = true)
     }
 
-    private fun refresh() {
+    private fun installTimeObserver() {
+        if (closed || inBackground || timeObserver != null) return
+        timeObserver = player.addPeriodicTimeObserverForInterval(
+            CMTimeMake(1, 2),
+            queue = null,
+        ) { time -> refresh(observedTime = time) }
+    }
+
+    private fun removeTimeObserver() {
+        timeObserver?.let { player.removeTimeObserver(it) }
+        timeObserver = null
+    }
+
+    private fun invalidateHeartbeat() {
+        heartbeat?.invalidate()
+        heartbeat = null
+    }
+
+    private fun syncHeartbeat() {
+        val current = mutableState.value
+        val needsHeartbeat = !closed &&
+            !inBackground &&
+            currentItem != null &&
+            wantsPlayback &&
+            !current.isPlaying &&
+            !current.ended &&
+            current.error == null
+        if (needsHeartbeat) {
+            if (heartbeat == null) {
+                heartbeat = NSTimer.scheduledTimerWithTimeInterval(
+                    STARTUP_HEARTBEAT_INTERVAL_SECONDS,
+                    repeats = true,
+                ) { _ ->
+                    if (!closed && currentItem != null) refresh() else invalidateHeartbeat()
+                }
+            }
+        } else {
+            invalidateHeartbeat()
+        }
+    }
+
+    private fun pitchAlgorithmFor(speed: Float): AVAudioTimePitchAlgorithm =
+        if (abs(speed - 1f) > 0.01f) AVAudioTimePitchAlgorithmSpectral
+        else AVAudioTimePitchAlgorithmTimeDomain
+
+    private fun refresh(observedTime: CValue<CMTime>? = null) {
         if (closed) return
         val item = currentItem ?: return
-        if (item.status == AVPlayerItemStatusFailed || player.status == AVPlayerStatusFailed) {
+        val itemStatus = item.status
+        if (itemStatus == AVPlayerItemStatusFailed || player.status == AVPlayerStatusFailed) {
             if (reportedFailureGeneration != generation) {
                 reportedFailureGeneration = generation
                 val failure = item.error ?: player.error
@@ -428,29 +515,57 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
             return
         }
         val old = mutableState.value
-        val measuredDuration = CMTimeGetSeconds(item.duration)
-        if (measuredDuration.isFinite() && measuredDuration > 0 && reportedTimelineGeneration != generation) {
-            reportedTimelineGeneration = generation
-            val raw = item.duration.useContents { "value=$value timescale=$timescale flags=$flags" }
-            // Use %s (not %@): Kotlin/Native bridges varargs String to C char*, not NSString*.
-            NSLog(
-                "%s",
-                "ArchiveTune media timeline: $raw seconds=$measuredDuration metadataMs=${currentPlaybackItem?.metadata?.durationHintMs}",
-            )
-        }
-        val duration = if (measuredDuration.isFinite() && measuredDuration > 0) {
-            (measuredDuration * 1000).toLong()
+        val itemReady = itemStatus == AVPlayerItemStatusReadyToPlay
+        val audible = wantsPlayback && !old.ended && old.error == null &&
+            player.timeControlStatus == AVPlayerTimeControlStatusPlaying && player.rate > 0f
+
+        // Avoid calling synchronous FigPlaybackItem CMTime getters on the main thread while
+        // AVPlayerItem is still loading/stalling, as MediaToolbox can hold its internal mutex
+        // during audio-queue startup and block the UI run loop.
+        val duration = if (itemReady && (reportedTimelineGeneration != generation || old.durationMs <= 0L)) {
+            val measuredDuration = CMTimeGetSeconds(item.duration)
+            if (measuredDuration.isFinite() && measuredDuration > 0) {
+                if (reportedTimelineGeneration != generation) {
+                    reportedTimelineGeneration = generation
+                    val raw = item.duration.useContents { "value=$value timescale=$timescale flags=$flags" }
+                    // Use %s (not %@): Kotlin/Native bridges varargs String to C char*, not NSString*.
+                    NSLog(
+                        "%s",
+                        "ArchiveTune media timeline: $raw seconds=$measuredDuration metadataMs=${currentPlaybackItem?.metadata?.durationHintMs}",
+                    )
+                }
+                (measuredDuration * 1000).toLong()
+            } else {
+                old.durationMs
+            }
         } else {
             old.durationMs
         }
-        val measuredPosition = CMTimeGetSeconds(player.currentTime())
-        val position = pendingSeekMs ?: if (measuredPosition.isFinite() && measuredPosition >= 0) {
-            (measuredPosition * 1000).toLong()
-        } else {
-            old.positionMs
+
+        val position = when {
+            pendingSeekMs != null -> pendingSeekMs!!
+            observedTime != null -> {
+                val sec = CMTimeGetSeconds(observedTime)
+                if (sec.isFinite() && sec >= 0) (sec * 1000).toLong() else old.positionMs
+            }
+            itemReady && audible -> {
+                val sec = CMTimeGetSeconds(player.currentTime())
+                if (sec.isFinite() && sec >= 0) (sec * 1000).toLong() else old.positionMs
+            }
+            else -> old.positionMs
         }
-        val audible = wantsPlayback && !old.ended && old.error == null &&
-            player.timeControlStatus == AVPlayerTimeControlStatusPlaying && player.rate > 0f
+
+        if (itemReady && disabledVideoTracksGeneration != generation) {
+            disabledVideoTracksGeneration = generation
+            // Defense-in-depth: never decode video tracks even if a muxed stream slips through.
+            item.tracks.forEach { rawTrack ->
+                val playerTrack = rawTrack as? AVPlayerItemTrack ?: return@forEach
+                if (playerTrack.assetTrack?.mediaType == AVMediaTypeVideo && playerTrack.enabled) {
+                    playerTrack.enabled = false
+                }
+            }
+        }
+
         if (audible) {
             if (expandedBufferGeneration != generation) {
                 expandedBufferGeneration = generation
@@ -466,6 +581,7 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
             isPlaying = audible,
             isBuffering = wantsPlayback && !old.ended && old.error == null && !audible,
         )
+        syncHeartbeat()
         updateNowPlaying()
     }
 
@@ -511,12 +627,20 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
 
     private fun updateRemoteAvailability() {
         val enabled = !closed && currentItem != null
+        val canNext = enabled && remoteHandlers != null && hasNextTrack
+        val canPrevious = enabled && remoteHandlers != null && hasPreviousTrack
+        if (lastRemoteEnabled == enabled && lastRemoteCanPrevious == canPrevious && lastRemoteCanNext == canNext) {
+            return
+        }
+        lastRemoteEnabled = enabled
+        lastRemoteCanPrevious = canPrevious
+        lastRemoteCanNext = canNext
         remoteCenter.playCommand.enabled = enabled
         remoteCenter.pauseCommand.enabled = enabled
         remoteCenter.togglePlayPauseCommand.enabled = enabled
         remoteCenter.changePlaybackPositionCommand.enabled = enabled
-        remoteCenter.nextTrackCommand.enabled = enabled && remoteHandlers != null && hasNextTrack
-        remoteCenter.previousTrackCommand.enabled = enabled && remoteHandlers != null && hasPreviousTrack
+        remoteCenter.nextTrackCommand.enabled = canNext
+        remoteCenter.previousTrackCommand.enabled = canPrevious
     }
 
     private fun clearNowPlaying() {
@@ -524,7 +648,6 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         lastNowPlayingItemId = null
         lastNowPlayingTitle = null
         lastNowPlayingArtist = null
-        lastNowPlayingSecond = -1L
         lastNowPlayingDuration = -1L
         lastNowPlayingRate = -1.0
         nowPlayingArtworkItemId = null
@@ -556,16 +679,33 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
     }
 
     private fun loadNowPlayingArtwork(expectedGeneration: Long, item: PlaybackItem) {
-        val artUri = item.metadata.artworkUri?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: return
-        val url = NSURL(string = artUri) ?: return
+        val rawArtUri = item.metadata.artworkUri?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: return
+        val artUri = sizedArtworkUrl(rawArtUri)
         val itemId = item.metadata.id
+        artworkCache.remove(artUri)?.let { cached ->
+            artworkCache[artUri] = cached
+            if (!closed && generation == expectedGeneration && currentPlaybackItem?.metadata?.id == itemId) {
+                nowPlayingArtworkItemId = itemId
+                nowPlayingArtwork = cached
+                updateNowPlaying(force = true)
+            }
+            return
+        }
+        val url = NSURL(string = artUri) ?: return
         NSURLSession.sharedSession.dataTaskWithURL(
             url = url,
             completionHandler = { data, _, _ ->
                 val image = data?.let { UIImage.imageWithData(it) } ?: return@dataTaskWithURL
                 val artwork = MPMediaItemArtwork(boundsSize = image.size, requestHandler = { _ -> image })
                 dispatch_async(dispatch_get_main_queue()) {
-                    if (!closed && generation == expectedGeneration && currentPlaybackItem?.metadata?.id == itemId) {
+                    if (closed) return@dispatch_async
+                    artworkCache.remove(artUri)
+                    artworkCache[artUri] = artwork
+                    while (artworkCache.size > MAX_ARTWORK_CACHE_ENTRIES) {
+                        val oldest = artworkCache.entries.firstOrNull()?.key ?: break
+                        artworkCache.remove(oldest)
+                    }
+                    if (generation == expectedGeneration && currentPlaybackItem?.metadata?.id == itemId) {
                         nowPlayingArtworkItemId = itemId
                         nowPlayingArtwork = artwork
                         updateNowPlaying(force = true)
@@ -575,17 +715,38 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         ).resume()
     }
 
+    private fun sizedArtworkUrl(rawUrl: String): String {
+        val lower = rawUrl.lowercase()
+        if (!lower.contains("googleusercontent.com") && !lower.contains("ggpht.com")) return rawUrl
+        val whMatch = GOOGLE_ART_WH_REGEX.find(rawUrl)
+        if (whMatch != null) {
+            val w = whMatch.groupValues[1].toIntOrNull() ?: return rawUrl
+            val h = whMatch.groupValues[2].toIntOrNull() ?: return rawUrl
+            if (w > NOW_PLAYING_ARTWORK_PX || h > NOW_PLAYING_ARTWORK_PX) {
+                return rawUrl.replaceRange(whMatch.range, "=w$NOW_PLAYING_ARTWORK_PX-h$NOW_PLAYING_ARTWORK_PX")
+            }
+            return rawUrl
+        }
+        val sMatch = GOOGLE_ART_S_REGEX.find(rawUrl)
+        if (sMatch != null) {
+            val s = sMatch.groupValues[1].toIntOrNull() ?: return rawUrl
+            if (s > NOW_PLAYING_ARTWORK_PX) {
+                return rawUrl.replaceRange(sMatch.range, "=w$NOW_PLAYING_ARTWORK_PX-h$NOW_PLAYING_ARTWORK_PX")
+            }
+        }
+        return rawUrl
+    }
+
     private fun updateNowPlaying(force: Boolean = false) {
         val current = state.value
         val metadata = currentPlaybackItem?.metadata ?: return clearNowPlaying()
-        val elapsedSeconds = current.positionMs / 1000L
         val playbackRate = if (current.isPlaying) playbackSpeed.toDouble() else 0.0
         val artist = metadata.artistText
+        // Omit elapsed seconds from the guard: iOS extrapolates time from elapsed + rate.
         if (!force &&
             lastNowPlayingItemId == metadata.id &&
             lastNowPlayingTitle == metadata.title &&
             lastNowPlayingArtist == artist &&
-            lastNowPlayingSecond == elapsedSeconds &&
             lastNowPlayingDuration == current.durationMs &&
             lastNowPlayingRate == playbackRate
         ) {
@@ -611,15 +772,18 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         lastNowPlayingItemId = metadata.id
         lastNowPlayingTitle = metadata.title
         lastNowPlayingArtist = artist
-        lastNowPlayingSecond = elapsedSeconds
         lastNowPlayingDuration = current.durationMs
         lastNowPlayingRate = playbackRate
     }
 
     private companion object {
         const val STARTUP_FORWARD_BUFFER_SECONDS: Double = 1.5
-        const val STEADY_FORWARD_BUFFER_SECONDS: Double = 15.0
+        const val STEADY_FORWARD_BUFFER_SECONDS: Double = 90.0
         const val ARTWORK_DEFER_GRACE_SECONDS: Double = 2.5
         const val STARTUP_HEARTBEAT_INTERVAL_SECONDS: Double = 0.2
+        const val MAX_ARTWORK_CACHE_ENTRIES: Int = 8
+        const val NOW_PLAYING_ARTWORK_PX: Int = 360
+        val GOOGLE_ART_WH_REGEX = Regex("=w(\\d+)-h(\\d+)")
+        val GOOGLE_ART_S_REGEX = Regex("=s(\\d+)(?=[-a-zA-Z0-9]*$)")
     }
 }

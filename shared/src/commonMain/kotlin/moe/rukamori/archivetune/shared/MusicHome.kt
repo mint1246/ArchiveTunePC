@@ -24,7 +24,7 @@ sealed interface MusicCatalogItem {
     ) : MusicCatalogItem
 }
 
-enum class MusicBrowseKind { PLAYLIST, ALBUM, ARTIST, OTHER }
+enum class MusicBrowseKind { PLAYLIST, ALBUM, ARTIST, PODCAST, OTHER }
 
 data class MusicHomeChip(val title: String, val browseId: String, val params: String? = null)
 
@@ -37,6 +37,10 @@ data class MusicBrowsePage(
     val continuation: String? = null,
     val metadata: String? = null,
     val description: String? = null,
+    val artistName: String? = null,
+    val artistId: String? = null,
+    val playlistId: String? = null,
+    val gridItems: List<MusicCatalogItem> = emptyList(),
 )
 
 data class MusicHomeState(

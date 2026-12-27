@@ -56,6 +56,7 @@ import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -80,8 +81,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.material3.LocalContentColor
@@ -93,6 +96,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.text.font.FontStyle
@@ -143,9 +147,12 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.navigation.NavController
 import coil3.compose.AsyncImage
 import me.saket.squiggles.SquigglySlider
+import kotlinx.coroutines.isActive
+import moe.rukamori.archivetune.LocalAnimationsDisabled
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.canvas.CanvasSource
 import moe.rukamori.archivetune.R
-import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
+import moe.rukamori.archivetune.audio.LocalAndroidBeatPulse
 import moe.rukamori.archivetune.constants.EnableHapticFeedbackKey
 import moe.rukamori.archivetune.constants.PlayerBackgroundStyle
 import moe.rukamori.archivetune.constants.PlayerDesignStyle
@@ -168,6 +175,7 @@ import moe.rukamori.archivetune.ui.theme.PlayerBackgroundColorUtils
 import moe.rukamori.archivetune.ui.theme.PlayerSliderColors
 import moe.rukamori.archivetune.ui.utils.ShowMediaInfo
 import moe.rukamori.archivetune.ui.utils.highRes
+import moe.rukamori.archivetune.ui.utils.resize
 import moe.rukamori.archivetune.utils.makeTimeString
 import moe.rukamori.archivetune.utils.rememberLowDataModeActive
 import moe.rukamori.archivetune.utils.rememberPreference
@@ -2583,13 +2591,13 @@ private fun V8Artwork(
     size: androidx.compose.ui.unit.Dp,
 ) {
     val artworkRequest = rememberOfflineArtworkImageRequest(artworkUrl)
-    val beatPulse = rememberPlayerBeatPulse(isPlaying)
-    val beatScale = 1f + 0.030f * beatPulse
+    val beatPulseState = LocalAndroidBeatPulse.current
     Box(
         modifier =
             Modifier
                 .size(size)
                 .graphicsLayer {
+                    val beatScale = 1f + 0.030f * beatPulseState.value
                     scaleX = beatScale
                     scaleY = beatScale
                 }
@@ -3638,14 +3646,14 @@ private fun V9Artwork(
     size: Dp? = null,
 ) {
     val artworkRequest = rememberOfflineArtworkImageRequest(artworkUrl)
-    val beatPulse = rememberPlayerBeatPulse(isPlaying)
-    val beatScale = 1f + 0.030f * beatPulse
+    val beatPulseState = LocalAndroidBeatPulse.current
     val baseModifier = if (size != null) Modifier.size(size) else Modifier
     Box(
         modifier =
             modifier
                 .then(baseModifier)
                 .graphicsLayer {
+                    val beatScale = 1f + 0.030f * beatPulseState.value
                     scaleX = beatScale
                     scaleY = beatScale
                 }
@@ -3873,6 +3881,7 @@ fun PlayerBackground(
     playerCustomBlur: Float,
     playerCustomContrast: Float,
     playerCustomBrightness: Float,
+    isPlaying: Boolean = true,
 ) {
     val effectiveBlurRadius = blurRadius.coerceIn(0f, PlayerBackgroundMaxBlurRadius)
     val shouldApplyBlur = !disableBlur && effectiveBlurRadius > 0f
@@ -3900,7 +3909,7 @@ fun PlayerBackground(
                     if (thumbnailUrl != null) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             AsyncImage(
-                                model = thumbnailUrl.highRes(),
+                                model = thumbnailUrl.resize(200, 200),
                                 contentDescription = "Blurred background",
                                 contentScale = ContentScale.Crop,
                                 modifier =
@@ -4009,7 +4018,7 @@ fun PlayerBackground(
                     if (thumbnailUrl != null) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             AsyncImage(
-                                model = thumbnailUrl.highRes(),
+                                model = thumbnailUrl.resize(200, 200),
                                 contentDescription = "Blurred background",
                                 contentScale = ContentScale.Crop,
                                 modifier =
@@ -4220,6 +4229,8 @@ fun PlayerBackground(
             }
 
             PlayerBackgroundStyle.GLOW_ANIMATED -> {
+                val isStarted = LocalIsActivityStarted.current
+                val animationsDisabled = LocalAnimationsDisabled.current
                 AnimatedContent(
                     targetState = gradientColors,
                     transitionSpec = {
@@ -4228,129 +4239,110 @@ fun PlayerBackground(
                     label = "GlowAnimatedContent",
                 ) { colors ->
                     if (colors.isNotEmpty()) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "GlowAnimation")
-
-                        val progress by infiniteTransition.animateFloat(
-                            initialValue = 0f,
-                            targetValue = 1f,
-                            animationSpec =
-                                infiniteRepeatable(
-                                    animation = tween(20000, easing = LinearEasing),
-                                    repeatMode = RepeatMode.Restart,
-                                ),
-                            label = "glowProgress",
-                        )
-
-                        fun rotatedColorAt(index: Int): Color {
-                            val size = colors.size
-                            val idx = index.toFloat() + progress * size
-                            val a = kotlin.math.floor(idx).toInt() % size
-                            val b = (a + 1) % size
-                            val frac = idx - kotlin.math.floor(idx)
-                            return androidx.compose.ui.graphics.lerp(
-                                colors.getOrElse(a) { Color.DarkGray },
-                                colors.getOrElse(b) { Color.DarkGray },
-                                frac,
-                            )
+                        val phaseState = remember { mutableFloatStateOf(0f) }
+                        LaunchedEffect(isPlaying, isStarted, animationsDisabled) {
+                            if (!isPlaying || !isStarted || animationsDisabled) return@LaunchedEffect
+                            val frameIntervalNanos = 1_000_000_000L / 30L
+                            var lastFrameNanos = 0L
+                            while (isActive) {
+                                withFrameNanos { now ->
+                                    if (lastFrameNanos == 0L) {
+                                        lastFrameNanos = now
+                                        return@withFrameNanos
+                                    }
+                                    val deltaNanos = now - lastFrameNanos
+                                    if (deltaNanos >= frameIntervalNanos) {
+                                        lastFrameNanos = now
+                                        val deltaProgress = (deltaNanos / 1_000_000_000f) / 20f
+                                        phaseState.floatValue = (phaseState.floatValue + deltaProgress) % 1f
+                                    }
+                                }
+                            }
                         }
-
-                        fun oscillate(
-                            min: Float,
-                            max: Float,
-                            phase: Float,
-                            speed: Float = 1f,
-                        ): Float {
-                            // speed MUST be an integer to ensure seamless looping when progress wraps from 1f to 0f.
-                            val v = kotlin.math.sin(2f * kotlin.math.PI.toFloat() * (progress * speed + phase)).toFloat()
-                            return min + (max - min) * ((v + 1f) * 0.5f)
-                        }
-
-                        val color1 = rotatedColorAt(0)
-                        val color2 = rotatedColorAt(1)
-                        val color3 = rotatedColorAt(2)
-                        val color4 = rotatedColorAt(3)
-                        val color5 = rotatedColorAt(4)
-                        val color6 = rotatedColorAt(5)
-
-                        val o1x = oscillate(0.0f, 1.0f, 0.00f, 1.0f)
-                        val o1y = oscillate(0.0f, 0.5f, 0.07f, 1.0f)
-                        val r1 = oscillate(0.8f, 1.6f, 0.12f, 1.0f)
-
-                        val o2x = oscillate(1.0f, 0.0f, 0.2f, 1.0f)
-                        val o2y = oscillate(0.5f, 1.0f, 0.25f, 1.0f)
-                        val r2 = oscillate(0.7f, 1.5f, 0.18f, 1.0f)
-
-                        val o3x = oscillate(0.2f, 0.8f, 0.33f, 1.0f)
-                        val o3y = oscillate(0.8f, 0.2f, 0.36f, 1.0f)
-                        val r3 = oscillate(0.6f, 1.4f, 0.29f, 1.0f)
-
-                        val o4x = oscillate(0.3f, 0.7f, 0.44f, 1.0f)
-                        val o4y = oscillate(0.2f, 0.8f, 0.41f, 1.0f)
-                        val r4 = oscillate(0.9f, 1.7f, 0.47f, 1.0f)
-
-                        val o5x = oscillate(0.4f, 0.6f, 0.55f, 1.0f)
-                        val o5y = oscillate(0.0f, 1.0f, 0.51f, 1.0f)
-                        val r5 = oscillate(0.7f, 1.5f, 0.58f, 1.0f)
-
-                        val o6x = oscillate(0.0f, 1.0f, 0.66f, 1.0f)
-                        val o6y = oscillate(0.5f, 0.7f, 0.62f, 1.0f)
-                        val r6 = oscillate(0.8f, 1.8f, 0.69f, 1.0f)
 
                         Box(
                             modifier =
                                 Modifier
                                     .fillMaxSize()
-                                    .drawWithCache {
+                                    .drawBehind {
                                         val width = size.width
                                         val height = size.height
-                                        val baseColor = Color(0xFF050505)
+                                        if (width <= 0f || height <= 0f) return@drawBehind
+                                        val progress = phaseState.floatValue
+                                        val colorCount = colors.size
 
-                                        val brush1 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color1.copy(alpha = 0.85f), color1.copy(alpha = 0.5f), Color.Transparent),
-                                                center = Offset(width * o1x, height * o1y),
-                                                radius = width * r1,
+                                        fun rotatedColorAt(index: Int): Color {
+                                            val idx = index.toFloat() + progress * colorCount
+                                            val a = kotlin.math.floor(idx).toInt() % colorCount
+                                            val b = (a + 1) % colorCount
+                                            val frac = idx - kotlin.math.floor(idx)
+                                            return androidx.compose.ui.graphics.lerp(
+                                                colors.getOrElse(a) { Color.DarkGray },
+                                                colors.getOrElse(b) { Color.DarkGray },
+                                                frac,
                                             )
-                                        val brush2 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color2.copy(alpha = 0.8f), color2.copy(alpha = 0.45f), Color.Transparent),
-                                                center = Offset(width * o2x, height * o2y),
-                                                radius = width * r2,
-                                            )
-                                        val brush3 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color3.copy(alpha = 0.75f), color3.copy(alpha = 0.4f), Color.Transparent),
-                                                center = Offset(width * o3x, height * o3y),
-                                                radius = width * r3,
-                                            )
-                                        val brush4 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color4.copy(alpha = 0.7f), color4.copy(alpha = 0.35f), Color.Transparent),
-                                                center = Offset(width * o4x, height * o4y),
-                                                radius = width * r4,
-                                            )
-                                        val brush5 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color5.copy(alpha = 0.65f), color5.copy(alpha = 0.3f), Color.Transparent),
-                                                center = Offset(width * o5x, height * o5y),
-                                                radius = width * r5,
-                                            )
-                                        val brush6 =
-                                            Brush.radialGradient(
-                                                colors = listOf(color6.copy(alpha = 0.6f), color6.copy(alpha = 0.25f), Color.Transparent),
-                                                center = Offset(width * o6x, height * o6y),
-                                                radius = width * r6,
-                                            )
-
-                                        onDrawBehind {
-                                            drawRect(color = baseColor)
-                                            drawRect(brush = brush1)
-                                            drawRect(brush = brush2)
-                                            drawRect(brush = brush3)
-                                            drawRect(brush = brush4)
-                                            drawRect(brush = brush5)
-                                            drawRect(brush = brush6)
                                         }
+
+                                        fun oscillate(
+                                            min: Float,
+                                            max: Float,
+                                            phase: Float,
+                                            speed: Float = 1f,
+                                        ): Float {
+                                            val v = kotlin.math.sin(2f * kotlin.math.PI.toFloat() * (progress * speed + phase)).toFloat()
+                                            return min + (max - min) * ((v + 1f) * 0.5f)
+                                        }
+
+                                        val color1 = rotatedColorAt(0)
+                                        val color2 = rotatedColorAt(1)
+                                        val color3 = rotatedColorAt(2)
+                                        val color4 = rotatedColorAt(3)
+                                        val color5 = rotatedColorAt(4)
+                                        val color6 = rotatedColorAt(5)
+
+                                        drawRect(color = Color(0xFF050505))
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color1.copy(alpha = 0.85f), color1.copy(alpha = 0.5f), Color.Transparent),
+                                                center = Offset(width * oscillate(0.0f, 1.0f, 0.00f), height * oscillate(0.0f, 0.5f, 0.07f)),
+                                                radius = width * oscillate(0.8f, 1.6f, 0.12f),
+                                            ),
+                                        )
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color2.copy(alpha = 0.8f), color2.copy(alpha = 0.45f), Color.Transparent),
+                                                center = Offset(width * oscillate(1.0f, 0.0f, 0.2f), height * oscillate(0.5f, 1.0f, 0.25f)),
+                                                radius = width * oscillate(0.7f, 1.5f, 0.18f),
+                                            ),
+                                        )
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color3.copy(alpha = 0.75f), color3.copy(alpha = 0.4f), Color.Transparent),
+                                                center = Offset(width * oscillate(0.2f, 0.8f, 0.33f), height * oscillate(0.8f, 0.2f, 0.36f)),
+                                                radius = width * oscillate(0.6f, 1.4f, 0.29f),
+                                            ),
+                                        )
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color4.copy(alpha = 0.7f), color4.copy(alpha = 0.35f), Color.Transparent),
+                                                center = Offset(width * oscillate(0.3f, 0.7f, 0.44f), height * oscillate(0.2f, 0.8f, 0.41f)),
+                                                radius = width * oscillate(0.9f, 1.7f, 0.47f),
+                                            ),
+                                        )
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color5.copy(alpha = 0.65f), color5.copy(alpha = 0.3f), Color.Transparent),
+                                                center = Offset(width * oscillate(0.4f, 0.6f, 0.55f), height * oscillate(0.0f, 1.0f, 0.51f)),
+                                                radius = width * oscillate(0.7f, 1.5f, 0.58f),
+                                            ),
+                                        )
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(color6.copy(alpha = 0.6f), color6.copy(alpha = 0.25f), Color.Transparent),
+                                                center = Offset(width * oscillate(0.0f, 1.0f, 0.66f), height * oscillate(0.5f, 0.7f, 0.62f)),
+                                                radius = width * oscillate(0.8f, 1.8f, 0.69f),
+                                            ),
+                                        )
                                     },
                         )
                     }
@@ -4725,6 +4717,8 @@ fun V10PlayerContent(
                         cap = StrokeCap.Round
                     )
 
+                    val isStarted = LocalIsActivityStarted.current
+                    val waveActive = isPlaying && isStarted
                     Box(contentAlignment = Alignment.Center) {
                         LinearWavyProgressIndicator(
                             progress = { animatedProgress },
@@ -4735,7 +4729,8 @@ fun V10PlayerContent(
                             trackColor = accent.copy(alpha = 0.35f),
                             stroke = lineStroke,
                             trackStroke = lineStroke,
-                            amplitude = { if (isPlaying) 1f else 0f }
+                            amplitude = { if (waveActive) 1f else 0f },
+                            waveSpeed = if (waveActive) WavyProgressIndicatorDefaults.LinearDeterminateWavelength else 0.dp,
                         )
                         Slider(
                             value = scrubPosition ?: (sliderPosition ?: position).toFloat(),

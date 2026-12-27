@@ -45,10 +45,15 @@ import android.util.LruCache
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.core.net.toUri
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -122,6 +127,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.rukamori.archivetune.MainActivity
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.BuildConfig
@@ -1241,17 +1247,198 @@ class MusicService :
         stopSelf()
     }
 
+    private val inFlightRecoverSongs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val togetherBroadcastWakeup = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    var isUiForeground: Boolean = false
+
+    @Volatile
+    private var isScreenInteractive: Boolean = true
+
+    private var uiLifecycleObserver: LifecycleEventObserver? = null
+    private var beatAnalysisScreenReceiverRegistered = false
+    private var lastWakeMode: Int = C.WAKE_MODE_NETWORK
+
+    @Volatile
+    private var lastSavedQueueFingerprint: QueuePersistenceFingerprint? = null
+
+    private val beatAnalysisScreenReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context?,
+                intent: Intent?,
+            ) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        isScreenInteractive = false
+                        if (::beatAnalysis.isInitialized) {
+                            beatAnalysis.suspendAnalysis()
+                        }
+                    }
+
+                    Intent.ACTION_SCREEN_ON -> {
+                        isScreenInteractive = true
+                        if (::beatAnalysis.isInitialized && dataStore.get(moe.rukamori.archivetune.constants.BeatSyncedVisualsEnabledKey, true)) {
+                            updateBeatAnalysisQueue()
+                        }
+                    }
+                }
+            }
+        }
+
+    private fun isActiveNetworkMeteredSafe(): Boolean =
+        if (::connectivityManager.isInitialized) {
+            runCatching { connectivityManager.isActiveNetworkMetered }.getOrDefault(false)
+        } else {
+            runCatching { getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true }.getOrDefault(false)
+        }
+
+    private fun isScreenCurrentlyInteractive(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return isScreenInteractive
+        return runCatching { pm.isInteractive }.getOrDefault(isScreenInteractive).also {
+            isScreenInteractive = it
+        }
+    }
+
+    private fun isBeatAnalysisExecutionAllowed(): Boolean =
+        isUiForeground && isScreenCurrentlyInteractive()
+
+    private fun requestImmediateTogetherBroadcast() {
+        togetherBroadcastWakeup.trySend(Unit)
+    }
+
+    private fun isMediaItemLocalOrFullyCached(mediaItem: MediaItem): Boolean {
+        val localConfig = mediaItem.localConfiguration ?: return false
+        val uri = localConfig.uri
+        val mediaId = (localConfig.customCacheKey ?: mediaItem.mediaId).trim()
+        if (mediaId.isLocalMediaId() || uri.bypassesPlaybackCache()) return true
+        if (mediaId.isBlank() || mediaId in cacheBypassMediaIds) return false
+        return runCatching {
+            downloadCache.isFullyCached(mediaId) ||
+                playerCache.isFullyCached(mediaId) ||
+                isFullyCachedWithKnownFormatLength(mediaId)
+        }.getOrDefault(false)
+    }
+
+    private fun resolveKnownContentLength(mediaId: String): Long =
+        runCatching { ContentMetadata.getContentLength(downloadCache.getContentMetadata(mediaId)) }
+            .getOrDefault(C.LENGTH_UNSET.toLong())
+            .takeIf { it > 0L }
+            ?: runCatching { ContentMetadata.getContentLength(playerCache.getContentMetadata(mediaId)) }
+                .getOrDefault(C.LENGTH_UNSET.toLong())
+                .takeIf { it > 0L }
+            ?: database.getFormatByIdBlocking(mediaId)?.contentLength?.takeIf { it > 0L }
+            ?: C.LENGTH_UNSET.toLong()
+
+    private fun isFullyCachedWithKnownFormatLength(mediaId: String): Boolean {
+        val length = database.getFormatByIdBlocking(mediaId)?.contentLength?.takeIf { it > 0L } ?: return false
+        return downloadCache.isCached(mediaId, 0L, length) || playerCache.isCached(mediaId, 0L, length)
+    }
+
+    private fun updatePlayerWakeMode() {
+        if (!::localPlayer.isInitialized || !::player.isInitialized) return
+        val mediaItem = player.currentMediaItem ?: return
+        val mediaId = mediaItem.mediaId
+        ioScope.launch {
+            val isLocalOrCached = isMediaItemLocalOrFullyCached(mediaItem)
+            val targetMode = if (isLocalOrCached) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK
+            withContext(Dispatchers.Main) {
+                if (!::localPlayer.isInitialized || !::player.isInitialized) return@withContext
+                if (player.currentMediaItem?.mediaId != mediaId) return@withContext
+                if (targetMode != lastWakeMode) {
+                    lastWakeMode = targetMode
+                    localPlayer.setWakeMode(targetMode)
+                }
+            }
+        }
+    }
+
+    private data class QueuePersistenceFingerprint(
+        val queueTitle: String?,
+        val itemCount: Int,
+        val itemIdsHash: Long,
+        val currentMediaItemIndex: Int,
+        val currentPositionMs: Long,
+        val playWhenReady: Boolean,
+        val repeatMode: Int,
+        val shuffleModeEnabled: Boolean,
+        val volume: Float,
+        val playbackState: Int,
+    )
+
+    private fun computeQueuePersistenceFingerprint(
+        queueTitle: String?,
+        items: List<MediaMetadata>,
+        currentMediaItemIndex: Int,
+        currentPositionMs: Long,
+        playWhenReady: Boolean,
+        repeatMode: Int,
+        shuffleModeEnabled: Boolean,
+        volume: Float,
+        playbackState: Int,
+    ): QueuePersistenceFingerprint {
+        var hash = -3750763034362895579L // FNV-1a 64-bit offset basis
+        for (item in items) {
+            for (ch in item.id) {
+                hash = (hash xor ch.code.toLong()) * 1099511628211L
+            }
+            hash = (hash xor 0x1FL) * 1099511628211L
+        }
+        return QueuePersistenceFingerprint(
+            queueTitle = queueTitle,
+            itemCount = items.size,
+            itemIdsHash = hash,
+            currentMediaItemIndex = currentMediaItemIndex,
+            currentPositionMs = currentPositionMs,
+            playWhenReady = playWhenReady,
+            repeatMode = repeatMode,
+            shuffleModeEnabled = shuffleModeEnabled,
+            volume = volume,
+            playbackState = playbackState,
+        )
+    }
+
+    private fun detachForegroundPreservingNotification() {
+        cancelIdleStop()
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+        }
+        hasCalledStartForeground = false
+    }
+
     private fun scheduleStopIfIdle() {
         if (hasBoundClients) return
-        if (hasResumablePlaybackNotification()) {
-            cancelIdleStop()
-            promoteToStartedService()
-            ensureStartedAsForeground()
-            return
-        }
         val togetherIdle = togetherSessionState.value is moe.rukamori.archivetune.together.TogetherSessionState.Idle
         if (!togetherIdle) {
             cancelIdleStop()
+            return
+        }
+
+        if (hasResumablePlaybackNotification()) {
+            val activelyPlayingOrBuffering =
+                player.isPlaying ||
+                    player.playWhenReady ||
+                    player.playbackState == Player.STATE_BUFFERING
+            if (activelyPlayingOrBuffering) {
+                cancelIdleStop()
+                promoteToStartedService()
+                ensureStartedAsForeground()
+                return
+            }
+
+            // Paused while backgrounded: detach from foreground after a short grace period so Android
+            // can place the service in standby while preserving the resumable Media3 notification.
+            cancelIdleStop()
+            idleStopJob =
+                scope.launch {
+                    delay(PAUSED_DETACH_GRACE_MS)
+                    if (hasBoundClients) return@launch
+                    if (!hasResumablePlaybackNotification()) return@launch
+                    if (player.isPlaying || player.playWhenReady || player.playbackState == Player.STATE_BUFFERING) return@launch
+                    if (togetherSessionState.value !is moe.rukamori.archivetune.together.TogetherSessionState.Idle) return@launch
+                    detachForegroundPreservingNotification()
+                }
             return
         }
 
@@ -1379,6 +1566,38 @@ class MusicService :
                 castConnectedProvider = ::isCastConnected,
                 sourceResolver = ::resolveStemInput,
             )
+        isScreenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
+        val processLifecycle = ProcessLifecycleOwner.get().lifecycle
+        isUiForeground = processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        uiLifecycleObserver =
+            LifecycleEventObserver { _, _ ->
+                val foreground = processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                if (isUiForeground != foreground) {
+                    isUiForeground = foreground
+                    if (::beatAnalysis.isInitialized) {
+                        if (foreground && isScreenCurrentlyInteractive() &&
+                            dataStore.get(moe.rukamori.archivetune.constants.BeatSyncedVisualsEnabledKey, true)
+                        ) {
+                            updateBeatAnalysisQueue()
+                        } else if (!foreground) {
+                            beatAnalysis.suspendAnalysis()
+                        }
+                    }
+                }
+            }.also { processLifecycle.addObserver(it) }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                beatAnalysisScreenReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            beatAnalysisScreenReceiverRegistered = true
+        }
+
         beatAnalysis =
             moe.rukamori.archivetune.audio.AndroidBeatAnalysisCoordinator(
                 context = this,
@@ -1624,7 +1843,7 @@ class MusicService :
         val supportsIslandAutoLyrics =
             moe.rukamori.archivetune.utils.oem.hyperisland.HyperIslandEnvironment
                 .inspect(this)
-                .let { it.isHyperOs || it.isXiaomiDevice || it.supportsAndroidLiveUpdates }
+                .let { it.supportsNativeHyperIsland || it.supportsAndroidLiveUpdates }
 
         combine(
             currentMediaMetadata.distinctUntilChangedBy { it?.id },
@@ -1640,12 +1859,17 @@ class MusicService :
                             (hyperPrefs.nowPlayingEnabled && hyperPrefs.expandedLyricsEnabled) ||
                                 hyperPrefs.statusBarLyricsBroadcast
                         )
-                showLyrics || islandWantsLyrics
+                showLyrics to islandWantsLyrics
             }.distinctUntilChanged(),
-        ) { mediaMetadata, shouldFetchLyrics ->
-            mediaMetadata to shouldFetchLyrics
-        }.collectLatest(ioScope) { (mediaMetadata, shouldFetchLyrics) ->
-            if (shouldFetchLyrics && mediaMetadata != null && !mediaMetadata.isPodcast && database
+        ) { mediaMetadata, flags ->
+            Triple(mediaMetadata, flags.first, flags.second)
+        }.collectLatest(ioScope) { (mediaMetadata, showLyrics, islandWantsLyrics) ->
+            val shouldFetchForIsland =
+                islandWantsLyrics &&
+                    isScreenCurrentlyInteractive() &&
+                    !isLowDataModeActive() &&
+                    isNetworkCurrentlyConnected()
+            if ((showLyrics || shouldFetchForIsland) && mediaMetadata != null && !mediaMetadata.isPodcast && database
                     .lyrics(mediaMetadata.id)
                     .first() == null
             ) {
@@ -1917,7 +2141,8 @@ class MusicService :
 
         scope.launch {
             while (isActive) {
-                delay(if (player.isPlaying) 10.seconds else 30.seconds)
+                delay(30.seconds)
+                if (!player.isPlaying) continue
                 val shouldSave = withContext(Dispatchers.IO) { dataStore.get(PersistentQueueKey, true) }
                 if (shouldSave && player.mediaItemCount > 0) {
                     saveQueueToDisk()
@@ -2939,17 +3164,53 @@ class MusicService :
 
     private suspend fun resolveBeatAnalysisInput(mediaItem: MediaItem): moe.rukamori.archivetune.audio.AndroidBeatAnalysisInput? =
         withContext(Dispatchers.IO) {
+            if (!isBeatAnalysisExecutionAllowed()) return@withContext null
             val configuration = mediaItem.localConfiguration ?: return@withContext null
-            val mediaId = configuration.customCacheKey ?: mediaItem.mediaId
+            val uri = configuration.uri
+            val mediaId = (configuration.customCacheKey ?: mediaItem.mediaId).trim()
+            if (mediaId.isLocalMediaId() || uri.bypassesPlaybackCache()) {
+                return@withContext moe.rukamori.archivetune.audio.AndroidBeatAnalysisInput(uri = uri)
+            }
+
+            if (mediaId.isNotBlank() && mediaId !in cacheBypassMediaIds) {
+                val knownLength = resolveKnownContentLength(mediaId)
+                val cachedSource =
+                    when {
+                        downloadCache.isFullyCached(mediaId) -> downloadCache
+                        playerCache.isFullyCached(mediaId) -> playerCache
+                        knownLength > 0L && downloadCache.isCached(mediaId, 0L, knownLength) -> downloadCache
+                        knownLength > 0L && playerCache.isCached(mediaId, 0L, knownLength) -> playerCache
+                        else -> null
+                    }
+                if (cachedSource != null) {
+                    return@withContext moe.rukamori.archivetune.audio.AndroidBeatAnalysisInput(
+                        uri = uri,
+                        dataSourceFactory = {
+                            moe.rukamori.archivetune.audio.CachedSpanMediaDataSource(
+                                cache = cachedSource,
+                                mediaId = mediaId,
+                                uri = uri,
+                                knownSize = knownLength,
+                            )
+                        },
+                    )
+                }
+            }
+
+            // Never re-download uncached remote audio over metered cellular, low data mode, or offline.
+            if (isLowDataModeActive() || isActiveNetworkMeteredSafe() || !isNetworkCurrentlyConnected()) {
+                return@withContext null
+            }
+
             val dataSpec =
                 DataSpec.Builder()
-                    .setUri(configuration.uri)
+                    .setUri(uri)
                     .setKey(mediaId.takeIf(String::isNotBlank))
                     .build()
             val resolved =
                 resolvePlaybackDataSpec(
                     dataSpec = dataSpec,
-                    allowCacheShortCircuit = false,
+                    allowCacheShortCircuit = true,
                 )
             moe.rukamori.archivetune.audio.AndroidBeatAnalysisInput(
                 uri = resolved.uri,
@@ -2958,8 +3219,13 @@ class MusicService :
         }
 
     private fun updateBeatAnalysisQueue() {
-        if (!::beatAnalysis.isInitialized || !::player.isInitialized || player.mediaItemCount <= 0) {
-            if (::beatAnalysis.isInitialized) beatAnalysis.update(null, null)
+        if (!::beatAnalysis.isInitialized) return
+        if (!::player.isInitialized || player.mediaItemCount <= 0) {
+            beatAnalysis.update(null, null)
+            return
+        }
+        if (!isBeatAnalysisExecutionAllowed()) {
+            beatAnalysis.suspendAnalysis()
             return
         }
         val currentIndex = player.currentMediaItemIndex
@@ -2978,11 +3244,30 @@ class MusicService :
                 ?.getNextWindowIndex(currentIndex, REPEAT_MODE_OFF, player.shuffleModeEnabled)
                 ?: C.INDEX_UNSET
         val nextItem = nextIndex.takeIf { it in 0 until player.mediaItemCount }?.let(player::getMediaItemAt)
-        val nextDurationMs = nextItem?.metadata?.duration?.takeIf { it > 0 }?.toLong()?.times(1_000L)
-        beatAnalysis.update(
-            current = moe.rukamori.archivetune.audio.AndroidBeatTrack(currentItem, currentDurationMs),
-            next = nextItem?.let { moe.rukamori.archivetune.audio.AndroidBeatTrack(it, nextDurationMs) },
-        )
+        // Skip eager next-track beat analysis download unless the next track is already local/cached.
+        val nextTrack =
+            nextItem?.let { item ->
+                val nextDurationMs = item.metadata?.duration?.takeIf { it > 0 }?.toLong()?.times(1_000L)
+                moe.rukamori.archivetune.audio.AndroidBeatTrack(item, nextDurationMs)
+            }
+        if (nextTrack != null) {
+            ioScope.launch {
+                val allowedNext = if (isMediaItemLocalOrFullyCached(nextTrack.mediaItem)) nextTrack else null
+                withContext(Dispatchers.Main) {
+                    if (!::beatAnalysis.isInitialized || !isBeatAnalysisExecutionAllowed()) return@withContext
+                    if (player.currentMediaItemIndex != currentIndex) return@withContext
+                    beatAnalysis.update(
+                        current = moe.rukamori.archivetune.audio.AndroidBeatTrack(currentItem, currentDurationMs),
+                        next = allowedNext,
+                    )
+                }
+            }
+        } else {
+            beatAnalysis.update(
+                current = moe.rukamori.archivetune.audio.AndroidBeatTrack(currentItem, currentDurationMs),
+                next = null,
+            )
+        }
     }
 
     private fun onStemRendererActiveChanged(active: Boolean) {
@@ -3026,11 +3311,21 @@ class MusicService :
         if (audiblePlaybackRecoveryJob?.isActive == true) return
         audiblePlaybackRecoveryJob =
             scope.launch {
-                while (isActive && shouldKeepPlaybackAudible()) {
-                    ensureAudiblePlaybackVolume("watchdog")
-                    delay(AUDIBLE_PLAYBACK_VOLUME_CHECK_MS)
+                try {
+                    repeat(AUDIBLE_PLAYBACK_MAX_CHECKS) {
+                        if (!isActive || !shouldKeepPlaybackAudible()) return@launch
+                        ensureAudiblePlaybackVolume("watchdog")
+                        val expectedVolume = currentEffectivePlayerVolume()
+                        val volumeHealthy =
+                            playerVolume.value <= 0f ||
+                                expectedVolume <= MIN_AUDIBLE_EFFECTIVE_VOLUME ||
+                                player.volume > STUCK_MUTED_VOLUME_EPSILON
+                        if (volumeHealthy && !isCrossfading && !crossfadeHandoffInProgress) return@launch
+                        delay(AUDIBLE_PLAYBACK_VOLUME_CHECK_MS)
+                    }
+                } finally {
+                    audiblePlaybackRecoveryJob = null
                 }
-                audiblePlaybackRecoveryJob = null
             }
     }
 
@@ -4442,46 +4737,58 @@ if (
         mediaId: String,
         playbackData: YTPlayerUtils.PlaybackData? = null,
     ) {
-        val song = database.song(mediaId).first()
-        val mediaMetadata =
-            withContext(Dispatchers.Main) {
-                player.findNextMediaItemById(mediaId)?.metadata
-            } ?: return
-        val duration =
-            song?.song?.duration?.takeIf { it != -1 }
-                ?: mediaMetadata.duration.takeIf { it != -1 }
-                ?: (
-                    playbackData?.videoDetails ?: YTPlayerUtils
-                        .playerResponseForMetadata(mediaId)
-                        .getOrNull()
-                        ?.videoDetails
-                )?.lengthSeconds?.toInt()
-                ?: -1
-        database.query {
-            if (song == null) {
-                insert(mediaMetadata.copy(duration = duration))
-            } else if (song.song.duration == -1) {
-                update(song.song.copy(duration = duration))
-            }
-        }
-        if (mediaMetadata.isPodcast) return
-        if (!database.hasRelatedSongs(mediaId)) {
-            startupContentionGate.awaitStartupClear()
-            val relatedEndpoint =
-                YouTube.next(WatchEndpoint(videoId = mediaId)).getOrNull()?.relatedEndpoint
-                    ?: return
-            val relatedPage = YouTube.related(relatedEndpoint).getOrNull() ?: return
+        if (!inFlightRecoverSongs.add(mediaId)) return
+        try {
+            val song = database.song(mediaId).first()
+            val mediaMetadata =
+                withContext(Dispatchers.Main) {
+                    player.findNextMediaItemById(mediaId)?.metadata
+                } ?: return
+            val canUseNetwork = !isLowDataModeActive() && isNetworkCurrentlyConnected()
+            val duration =
+                song?.song?.duration?.takeIf { it != -1 }
+                    ?: mediaMetadata.duration.takeIf { it != -1 }
+                    ?: playbackData?.videoDetails?.lengthSeconds?.toInt()
+                    ?: if (canUseNetwork) {
+                        YTPlayerUtils
+                            .playerResponseForMetadata(mediaId)
+                            .getOrNull()
+                            ?.videoDetails
+                            ?.lengthSeconds
+                            ?.toInt()
+                    } else {
+                        null
+                    }
+                    ?: -1
             database.query {
-                relatedPage.songs
-                    .map(SongItem::toMediaMetadata)
-                    .onEach(::insert)
-                    .map {
-                        RelatedSongMap(
-                            songId = mediaId,
-                            relatedSongId = it.id,
-                        )
-                    }.forEach(::insert)
+                if (song == null) {
+                    insert(mediaMetadata.copy(duration = duration))
+                } else if (song.song.duration == -1 && duration != -1) {
+                    update(song.song.copy(duration = duration))
+                }
             }
+            if (mediaMetadata.isPodcast || !canUseNetwork) return
+            if (!database.hasRelatedSongs(mediaId)) {
+                startupContentionGate.awaitStartupClear()
+                if (isLowDataModeActive() || !isNetworkCurrentlyConnected()) return
+                val relatedEndpoint =
+                    YouTube.next(WatchEndpoint(videoId = mediaId)).getOrNull()?.relatedEndpoint
+                        ?: return
+                val relatedPage = YouTube.related(relatedEndpoint).getOrNull() ?: return
+                database.query {
+                    relatedPage.songs
+                        .map(SongItem::toMediaMetadata)
+                        .onEach(::insert)
+                        .map {
+                            RelatedSongMap(
+                                songId = mediaId,
+                                relatedSongId = it.id,
+                            )
+                        }.forEach(::insert)
+                }
+            }
+        } finally {
+            inFlightRecoverSongs.remove(mediaId)
         }
     }
 
@@ -5121,8 +5428,14 @@ if (
                                         )
                                 }
                             }
+                            withTimeoutOrNull(TogetherPlaybackSync.broadcastIntervalMs(state.isPlaying)) {
+                                togetherBroadcastWakeup.receive()
+                            }
+                        } else {
+                            withTimeoutOrNull(TogetherPlaybackSync.PausedBroadcastIntervalMs) {
+                                togetherBroadcastWakeup.receive()
+                            }
                         }
-                        kotlinx.coroutines.delay(TogetherPlaybackSync.BroadcastIntervalMs)
                     }
                 }
         }
@@ -5276,7 +5589,9 @@ if (
                                     }
                                 }
                             }
-                            kotlinx.coroutines.delay(TogetherPlaybackSync.BroadcastIntervalMs)
+                            withTimeoutOrNull(TogetherPlaybackSync.broadcastIntervalMs(state?.isPlaying == true)) {
+                                togetherBroadcastWakeup.receive()
+                            }
                         }
                     }
             } catch (t: Throwable) {
@@ -6282,7 +6597,9 @@ if (
                 while (togetherClient === client && togetherAuthorityParticipantId == participantId) {
                     val state = buildTogetherRoomState(sessionId = sessionId, hostId = participantId)
                     client.sendRoomState(state)
-                    kotlinx.coroutines.delay(TogetherPlaybackSync.BroadcastIntervalMs)
+                    withTimeoutOrNull(TogetherPlaybackSync.broadcastIntervalMs(state.isPlaying)) {
+                        togetherBroadcastWakeup.receive()
+                    }
                 }
             }
     }
@@ -6449,7 +6766,7 @@ if (
                 while (togetherClient === client) {
                     val now = android.os.SystemClock.elapsedRealtime()
                     client.sendHeartbeat(sessionId = sessionId, pingId = pingId++, clientElapsedRealtimeMs = now)
-                    kotlinx.coroutines.delay(2000)
+                    kotlinx.coroutines.delay(TogetherPlaybackSync.GuestHeartbeatIntervalMs)
                 }
             }
     }
@@ -7255,6 +7572,8 @@ if (
         reason: Int,
     ) {
         super.onMediaItemTransition(mediaItem, reason)
+        requestImmediateTogetherBroadcast()
+        updatePlayerWakeMode()
 
         if (::authoritativeStatisticsTracker.isInitialized) {
             authoritativeStatisticsTracker.onMediaTransition()
@@ -7411,6 +7730,7 @@ if (
                 onInfiniteQueueEnabled()
             }
         } else if (playbackState == Player.STATE_READY) {
+            updatePlayerWakeMode()
             scheduleCrossfade()
         }
 
@@ -7486,12 +7806,17 @@ if (
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         super.onIsPlayingChanged(isPlaying)
+        updateWakeLock()
+        if (isPlaying) {
+            updatePlayerWakeMode()
+        }
+        requestImmediateTogetherBroadcast()
         hyperIslandCoordinator?.onPlaybackStateOrPositionChanged()
         sampleYouTubeListening(isPlaying)
         youtubeListenSamplingJob?.cancel()
         youtubeListenSamplingJob = if (!isPlaying) null else scope.launch {
             while (true) {
-                delay(1_000)
+                delay(5_000)
                 sampleYouTubeListening()
             }
         }
@@ -7561,7 +7886,7 @@ if (
                     mediaId = nextMediaId,
                     playlistId = null,
                     quality = configuration.quality,
-                    networkMetered = false,
+                    networkMetered = isActiveNetworkMeteredSafe(),
                     purpose = StreamPurpose.PLAYBACK,
                     authState = configuration.authState,
                     pinnedFormatId = null,
@@ -7688,13 +8013,7 @@ if (
                 ensureAudioFocusForActivePlayback()
             }
             updateWakeLock()
-            if (hasResumablePlaybackNotification()) {
-                cancelIdleStop()
-                promoteToStartedService()
-                ensureStartedAsForeground()
-            } else {
-                scheduleStopIfIdle()
-            }
+            scheduleStopIfIdle()
         }
 
         if (events.containsAny(EVENT_TIMELINE_CHANGED, EVENT_POSITION_DISCONTINUITY)) {
@@ -7839,6 +8158,7 @@ if (
         val isSeekDiscontinuity =
             reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
         if (isSeekDiscontinuity) {
+            requestImmediateTogetherBroadcast()
             youtubeListenReporter.discontinuity()
             if (!crossfadeHandoffInProgress) {
                 cancelCrossfade(resetVolume = true, resetPauseAtEnd = true)
@@ -7868,6 +8188,7 @@ if (
 
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
         updateNotification()
+        requestImmediateTogetherBroadcast()
         val joined = togetherSessionState.value as? moe.rukamori.archivetune.together.TogetherSessionState.Joined
         if (joined?.role is moe.rukamori.archivetune.together.TogetherRole.Guest) {
             if (!isTogetherApplyingRemote()) {
@@ -7892,6 +8213,7 @@ if (
 
     override fun onRepeatModeChanged(repeatMode: Int) {
         updateNotification()
+        requestImmediateTogetherBroadcast()
         val joined = togetherSessionState.value as? moe.rukamori.archivetune.together.TogetherSessionState.Joined
         if (joined?.role is moe.rukamori.archivetune.together.TogetherRole.Guest) {
             if (!isTogetherApplyingRemote()) {
@@ -8165,7 +8487,7 @@ if (
             playerCache = playerCache,
             downloadCache = downloadCache,
             bypassCache = { it in cacheBypassMediaIds },
-            cacheWritesEnabled = { !isLowDataModeActive() },
+            cacheWritesEnabled = { true },
             onCacheableRequest = { mediaId ->
                 database.getFormatByIdBlocking(mediaId)?.let { format ->
                     format.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
@@ -8930,6 +9252,26 @@ if (
 
                 val currentMediaItemIndex = player.currentMediaItemIndex
                 val currentPosition = player.currentPosition
+                val playWhenReady = player.playWhenReady
+                val repeatMode = player.repeatMode
+                val shuffleModeEnabled = player.shuffleModeEnabled
+                val volume = playerVolume.value
+                val playbackState = player.playbackState
+                val fingerprint =
+                    computeQueuePersistenceFingerprint(
+                        queueTitle = queueTitle,
+                        items = mediaItemsSnapshot,
+                        currentMediaItemIndex = currentMediaItemIndex,
+                        currentPositionMs = currentPosition,
+                        playWhenReady = playWhenReady,
+                        repeatMode = repeatMode,
+                        shuffleModeEnabled = shuffleModeEnabled,
+                        volume = volume,
+                        playbackState = playbackState,
+                    )
+                if (fingerprint == lastSavedQueueFingerprint) {
+                    return@withContext null
+                }
                 val persistQueue =
                     currentQueue.toPersistQueue(
                         title = queueTitle,
@@ -8939,16 +9281,16 @@ if (
                     )
                 val persistPlayerState =
                     PersistPlayerState(
-                        playWhenReady = player.playWhenReady,
-                        repeatMode = player.repeatMode,
-                        shuffleModeEnabled = player.shuffleModeEnabled,
-                        volume = playerVolume.value,
+                        playWhenReady = playWhenReady,
+                        repeatMode = repeatMode,
+                        shuffleModeEnabled = shuffleModeEnabled,
+                        volume = volume,
                         currentPosition = currentPosition,
                         currentMediaItemIndex = currentMediaItemIndex,
-                        playbackState = player.playbackState,
+                        playbackState = playbackState,
                     )
 
-                persistQueue to persistPlayerState
+                Triple(persistQueue, persistPlayerState, fingerprint)
             } ?: return
 
         withContext(Dispatchers.IO) {
@@ -8956,6 +9298,7 @@ if (
             writePersistentObject(PERSISTENT_QUEUE_FILE, snapshot.first)
             if (!persistenceCoordinator.isSaveTokenCurrent(saveGeneration)) return@withContext
             writePersistentObject(PERSISTENT_PLAYER_STATE_FILE, snapshot.second)
+            lastSavedQueueFingerprint = snapshot.third
         }
     }
 
@@ -8970,6 +9313,17 @@ if (
         }
         if (::beatAnalysis.isInitialized) {
             runCatching { beatAnalysis.close() }
+        }
+        uiLifecycleObserver?.let { observer ->
+            runCatching { ProcessLifecycleOwner.get().lifecycle.removeObserver(observer) }
+        }
+        uiLifecycleObserver = null
+        if (beatAnalysisScreenReceiverRegistered) {
+            beatAnalysisScreenReceiverRegistered = false
+            runCatching { unregisterReceiver(beatAnalysisScreenReceiver) }
+        }
+        if (::widgetUpdater.isInitialized) {
+            runCatching { widgetUpdater.release() }
         }
         runCatching { hyperIslandCoordinator?.close() }
         hyperIslandCoordinator = null
@@ -9332,5 +9686,7 @@ if (
         const val MIN_AUDIBLE_EFFECTIVE_VOLUME = 0.01f
         const val STUCK_MUTED_VOLUME_EPSILON = 0.001f
         const val AUDIBLE_PLAYBACK_VOLUME_CHECK_MS = 2_000L
+        const val AUDIBLE_PLAYBACK_MAX_CHECKS = 3
+        const val PAUSED_DETACH_GRACE_MS = 30_000L
     }
 }

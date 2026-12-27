@@ -16,4 +16,4 @@ data class LyricsVersion(
 )
 
 enum class LyricsProvider(val label: String) { YOULY_PLUS("YouLyPlus"), LRCLIB("LrcLib") }
-enum class LyricsSource { DEFAULT, LRCLIB_VERSION, YOULY_PLUS }
+enum class LyricsSource { DEFAULT, LRCLIB_VERSION, YOULY_PLUS, USER_EDITED }

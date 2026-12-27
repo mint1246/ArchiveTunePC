@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
+import kotlin.concurrent.Volatile
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -44,6 +45,7 @@ class InnerTubeCatalog(
     private val httpClient: HttpClient,
     private val preferHls: Boolean = false,
     private val listenClient: HttpClient? = null,
+    private val ownsHttpClient: Boolean = true,
 ) : MusicCatalog {
     override fun newYouTubeListenTransport(enabled: () -> Boolean): YouTubeListenTransport? {
         val initial = auth ?: return null
@@ -56,6 +58,7 @@ class InnerTubeCatalog(
         return object : YouTubeListenTransport {
             override suspend fun endpoints(videoId: String): YouTubeListenEndpoints? {
                 if (!active()) return null
+                takeCachedPlaybackTracking(videoId)?.let { return it }
                 val body = buildJsonObject {
                     put("context", profile.context(visitorData, localeHl, localeGl))
                     put("videoId", videoId)
@@ -85,29 +88,46 @@ class InnerTubeCatalog(
             }
         }
     }
-
     override suspend fun searchItems(query: String): List<MusicCatalogItem> = searchItems(query, null)
 
-    override suspend fun searchItems(query: String, params: String?): List<MusicCatalogItem> {
+    override suspend fun searchItems(query: String, params: String?): List<MusicCatalogItem> =
+        searchItemsPage(query, params, null).items
+
+    override suspend fun searchItemsPage(query: String, params: String?, continuation: String?): MusicSearchPage {
         ensureOpen()
         val normalized = query.trim().take(200)
-        if (normalized.isEmpty()) return emptyList()
-        if (params == null) {
+        if (continuation == null && normalized.isEmpty()) return MusicSearchPage()
+        if (continuation == null && params == null) {
             val androidItems = try {
                 val androidBody = buildJsonObject {
                     put("context", ANDROID_MUSIC_SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
                     put("query", normalized)
                 }
-                CatalogParsing.searchItems(request(ANDROID_MUSIC_SEARCH_CLIENT, "search", androidBody.toString()))
+                val androidResponse = request(ANDROID_MUSIC_SEARCH_CLIENT, "search", androidBody.toString())
+                CatalogParsing.searchItems(androidResponse)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 emptyList()
             }
-            if (androidItems.isNotEmpty()) return androidItems
+            if (androidItems.isNotEmpty()) {
+                return MusicSearchPage(items = androidItems, continuation = null)
+            }
         }
-        val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl)); put("query", normalized); if (params != null && params.length <= 4096) put("params", params) }
-        return CatalogParsing.searchItems(request(SEARCH_CLIENT, "search", body.toString()))
+        val body = buildJsonObject {
+            put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
+            if (continuation != null) {
+                put("continuation", continuation)
+            } else {
+                put("query", normalized)
+                if (params != null && params.length <= 4096) put("params", params)
+            }
+        }
+        val response = request(SEARCH_CLIENT, "search", body.toString())
+        return MusicSearchPage(
+            items = CatalogParsing.searchItems(response),
+            continuation = CatalogParsing.homeContinuation(response),
+        )
     }
 
     override suspend fun searchSections(query: String): List<MusicSearchSection> {
@@ -134,12 +154,15 @@ class InnerTubeCatalog(
         return if (flat.isEmpty()) emptyList() else listOf(MusicSearchSection("Results", flat))
     }
 
-    override suspend fun searchSuggestions(query: String): List<String> {
+    override suspend fun searchSuggestions(query: String): List<String> =
+        searchSuggestionsRich(query).queries
+
+    override suspend fun searchSuggestionsRich(query: String): MusicSearchSuggestions {
         ensureOpen()
         val normalized = query.trim().take(200)
-        if (normalized.isEmpty()) return emptyList()
+        if (normalized.isEmpty()) return MusicSearchSuggestions()
         val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl)); put("input", normalized) }
-        return CatalogParsing.searchSuggestions(request(SEARCH_CLIENT, "music/get_search_suggestions", body.toString()))
+        return CatalogParsing.searchSuggestionsRich(request(SEARCH_CLIENT, "music/get_search_suggestions", body.toString()))
     }
 
     private var closed = false
@@ -151,10 +174,14 @@ class InnerTubeCatalog(
     private var audioQuality: MusicAudioQuality = MusicAudioQuality.AUTO
     private var auth: MusicYouTubeAuth? = null
     private val resolvedSourceCache = ResolvedSourceCache()
+    private val trackingMutex = Mutex()
+    private val playbackTrackingCache = LinkedHashMap<String, Pair<Long, YouTubeListenEndpoints>>()
+    @Volatile private var trackingEpoch: Long = 0L
 
     override fun setLocale(language: String, country: String) {
         localeHl = language.takeIf { it.isNotBlank() && it != "system" } ?: "en"
         localeGl = country.takeIf { it.isNotBlank() && it != "system" } ?: "US"
+        trackingEpoch++
         resolvedSourceCache.clear()
     }
 
@@ -169,6 +196,7 @@ class InnerTubeCatalog(
         this.auth = auth?.takeIf { it.cookie.isNotBlank() && it.sapisid.isNotBlank() }
         visitorData = null
         cachedHomeChips = null
+        trackingEpoch++
         resolvedSourceCache.clear()
     }
 
@@ -222,34 +250,27 @@ class InnerTubeCatalog(
             )
         }
         ensureVisitorContext()
-        val body = buildJsonObject {
-            put("context", PLAYER_CLIENT.context(visitorData, localeHl, localeGl))
-            put("videoId", clickedId)
-        }
-        return CatalogParsing.resolve(
-            response = request(PLAYER_CLIENT, "player", body.toString()),
-            clickedId = clickedId,
-            preferHls = false,
-            audioQuality = audioQuality,
-        )
+        return resolveAcrossClients(clickedId = clickedId, preferHls = false).resolved
     }
 
     override suspend fun radioQueue(clicked: MusicTrack): MusicRadioQueue {
         ensureOpen()
         require(CatalogParsing.isYouTubeVideoId(clicked.id))
         ensureVisitorContext()
-        val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData)); put("videoId", clicked.id) }
+        val body = buildJsonObject { put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl)); put("videoId", clicked.id) }
         var response = request(SEARCH_CLIENT, "next", body.toString())
         val initial = CatalogParsing.radioQueuePage(response)
         val tracks = initial.tracks.toMutableList()
         val seen = mutableSetOf<String>()
-        // Android follows the automix preview into the actual mix. Bound malformed cycles.
-        while (seen.size < 3 && tracks.size < 500) {
+        // Follow the automix preview into the actual mix; cap eager continuations to 1
+        // (or 2 if the first page yielded fewer than 20 tracks) to avoid excessive /next fan-out.
+        while (seen.size < 2 && tracks.size < 500) {
+            if (seen.size >= 1 && tracks.size >= 20) break
             val endpoint = CatalogParsing.radioAutomixEndpoint(response) ?: break
             val playlist = (endpoint["playlistId"] as? JsonPrimitive)?.contentOrNull ?: break
             if (!seen.add(playlist)) break
             val nextBody = buildJsonObject {
-                put("context", SEARCH_CLIENT.context(visitorData))
+                put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
                 listOf("videoId", "playlistId", "playlistSetVideoId", "index", "params").forEach { key ->
                     endpoint[key]?.let { put(key, it) }
                 }
@@ -266,7 +287,7 @@ class InnerTubeCatalog(
     }
 
     override suspend fun moodArtwork(mood: MusicMood): String? {
-        val page = CatalogParsing.browse(browseResponse(mood.endpoint.id, mood.endpoint.params))
+        val page = CatalogParsing.browse(browseResponse(mood.endpoint.id, mood.endpoint.params), mood.endpoint.id)
         // Android BrowseResult falls back to the first shelf item's cover on headerless moods.
         return page.artworkUrl ?: page.shelves.asSequence().flatMap { it.items.asSequence() }
             .mapNotNull { item -> when (item) {
@@ -279,7 +300,7 @@ class InnerTubeCatalog(
         ensureOpen()
         ensureVisitorContext()
         val body = buildJsonObject {
-            put("context", SEARCH_CLIENT.context(visitorData))
+            put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
             put("browseId", "FEmusic_home")
         }
         val response = request(SEARCH_CLIENT, "browse", body.toString())
@@ -294,28 +315,89 @@ class InnerTubeCatalog(
 
     override suspend fun browse(id: String, params: String?): MusicBrowsePage {
         require(id.isNotBlank() && id.length <= 512)
-        val first = CatalogParsing.browse(browseResponse(id, params))
+        val normalizedId = if (
+            !id.startsWith("VL") &&
+            (id.startsWith("PL") || id.startsWith("RDCLAK") || id.startsWith("OLAK5uy_"))
+        ) "VL$id" else id
+        val first = CatalogParsing.browse(browseResponse(normalizedId, params), normalizedId)
         val tracks = first.tracks.toMutableList()
+        val gridItems = first.gridItems.toMutableList()
         var token = first.continuation
         val seen = mutableSetOf<String>()
-        while (tracks.size < 500 && seen.size < 10) {
+        while ((tracks.size < 500 && gridItems.size < 400) && seen.size < 10) {
             val currentToken = token ?: break
             if (currentToken.length > 4096 || !seen.add(currentToken)) break
             val body = buildJsonObject {
-                put("context", SEARCH_CLIENT.context(visitorData))
+                put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
                 put("continuation", currentToken)
             }
-            val page = CatalogParsing.browse(request(SEARCH_CLIENT, "browse", body.toString()))
+            val page = CatalogParsing.browse(request(SEARCH_CLIENT, "browse", body.toString()), normalizedId)
             tracks += page.tracks.take(500 - tracks.size)
+            gridItems += page.gridItems.take(400 - gridItems.size)
             token = page.continuation
         }
-        return first.copy(tracks = tracks, continuation = token)
+
+        // Android YouTube.album() fetches VL<playlistId> when album tracks are missing or incomplete.
+        val isAlbum = normalizedId.startsWith("MPRE", ignoreCase = true)
+        val albumPlaylistId = first.playlistId
+        val finalTracks = if (isAlbum && !albumPlaylistId.isNullOrBlank() && tracks.isEmpty()) {
+            try {
+                val vlId = if (albumPlaylistId.startsWith("VL")) albumPlaylistId else "VL$albumPlaylistId"
+                val vlFirst = CatalogParsing.browse(browseResponse(vlId, null), vlId)
+                val vlTracks = vlFirst.tracks.toMutableList()
+                var vlToken = vlFirst.continuation
+                val vlSeen = mutableSetOf<String>()
+                while (vlTracks.size < 500 && vlSeen.size < 10) {
+                    val t = vlToken ?: break
+                    if (t.length > 4096 || !vlSeen.add(t)) break
+                    val body = buildJsonObject {
+                        put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
+                        put("continuation", t)
+                    }
+                    val page = CatalogParsing.browse(request(SEARCH_CLIENT, "browse", body.toString()), vlId)
+                    vlTracks += page.tracks.take(500 - vlTracks.size)
+                    vlToken = page.continuation
+                }
+                if (vlTracks.isNotEmpty()) vlTracks else tracks
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                tracks
+            }
+        } else {
+            tracks
+        }
+
+        val enrichedTracks = if (isAlbum) {
+            finalTracks.map { tr ->
+                tr.copy(
+                    artworkUrl = tr.artworkUrl ?: first.artworkUrl,
+                    artist = tr.artist.ifBlank { first.artistName.orEmpty() },
+                    artistId = tr.artistId ?: first.artistId,
+                    albumId = tr.albumId ?: normalizedId,
+                    albumName = tr.albumName ?: first.title.takeIf(String::isNotBlank),
+                )
+            }
+        } else {
+            finalTracks
+        }
+
+        return first.copy(
+            tracks = enrichedTracks,
+            gridItems = gridItems.distinctBy { item ->
+                when (item) {
+                    is MusicCatalogItem.Track -> "track:${item.track.id}"
+                    is MusicCatalogItem.Browse -> "browse:${item.id}:${item.params.orEmpty()}"
+                }
+            },
+            continuation = token,
+        )
     }
 
     private suspend fun browseResponse(id: String, params: String?): JsonElement {
         ensureOpen()
         val body = buildJsonObject {
-            put("context", SEARCH_CLIENT.context(visitorData))
+            put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
             put("browseId", id)
             if (!params.isNullOrBlank() && params.length <= 4096) put("params", params)
         }
@@ -327,7 +409,7 @@ class InnerTubeCatalog(
         val normalized = query.trim().take(200)
         if (normalized.isEmpty()) return emptyList()
         val body = buildJsonObject {
-            put("context", SEARCH_CLIENT.context(visitorData))
+            put("context", SEARCH_CLIENT.context(visitorData, localeHl, localeGl))
             put("query", normalized)
         }
         return CatalogParsing.search(request(SEARCH_CLIENT, "search", body.toString()))
@@ -353,33 +435,40 @@ class InnerTubeCatalog(
         }
         ensureVisitorContext()
         // Never search by title here, and never accept a different ID returned by the player API.
-        val body = buildJsonObject {
-            put("context", PLAYER_CLIENT.context(visitorData))
-            put("videoId", clickedId)
-        }
-        val resolved = CatalogParsing.resolve(
-            response = request(PLAYER_CLIENT, "player", body.toString()),
-            clickedId = clickedId,
-            preferHls = preferHls,
-            audioQuality = audioQuality,
-        )
+        val clientResult = resolveAcrossClients(clickedId = clickedId, preferHls = preferHls)
+        clientResult.playbackTracking?.let { cachePlaybackTracking(clickedId, it) }
+        val resolved = clientResult.resolved
         val finalResolved =
             if (resolved.mimeType != "application/vnd.apple.mpegurl") {
                 resolved
             } else {
                 // Use the master manifest's audio rendition when available, so a music player
                 // need not download/decode its accompanying video variants. URLs stay ephemeral.
-                try {
-                    val audioUrl = withTimeoutOrNull(HLS_RENDITION_TIMEOUT_MS) {
+                val audioUrl = try {
+                    withTimeoutOrNull(HLS_RENDITION_TIMEOUT_MS) {
                         val response = httpClient.get(resolved.url)
                         if (response.status != HttpStatusCode.OK) return@withTimeoutOrNull null
                         val manifest = response.bodyAsText()
-                        CatalogParsing.hlsAudioRendition(manifest)
+                        CatalogParsing.hlsAudioRendition(manifest, audioQuality)
                     }
-                    if (audioUrl == null) resolved else resolved.copy(url = audioUrl)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
+                    null
+                }
+                if (audioUrl != null) {
+                    resolved.copy(url = audioUrl)
+                } else if (preferHls) {
+                    // Never fall back to a raw video-bearing HLS master manifest; use audio-only adaptiveFormats.
+                    clientResult.directAudioFallback
+                        ?: resolveAcrossClients(clickedId = clickedId, preferHls = false)
+                            .resolved
+                            .takeIf { it.mimeType != "application/vnd.apple.mpegurl" }
+                        ?: throw CatalogException(
+                            CatalogException.Reason.UNSUPPORTED_STREAM,
+                            "No audio-only stream was available for this track.",
+                        )
+                } else {
                     resolved
                 }
             }
@@ -392,6 +481,101 @@ class InnerTubeCatalog(
             ),
         )
         return finalResolved
+    }
+
+    private data class ClientResolveResult(
+        val resolved: ResolvedAudio,
+        val directAudioFallback: ResolvedAudio? = null,
+        val playbackTracking: YouTubeListenEndpoints? = null,
+    )
+
+    private suspend fun resolveAcrossClients(clickedId: String, preferHls: Boolean): ClientResolveResult {
+        var primaryFailure: CatalogException? = null
+        val clients = listOf(PLAYER_CLIENT, IOS_PLAYER_CLIENT, ANDROID_VR_PLAYER_CLIENT)
+        for ((idx, client) in clients.withIndex()) {
+            val body = buildJsonObject {
+                put("context", client.context(visitorData, localeHl, localeGl))
+                put("videoId", clickedId)
+            }
+            try {
+                val playerJson = request(client, "player", body.toString())
+                val resolved = CatalogParsing.resolve(
+                    response = playerJson,
+                    clickedId = clickedId,
+                    preferHls = preferHls,
+                    audioQuality = audioQuality,
+                )
+                val directFallback = if (preferHls && resolved.mimeType == "application/vnd.apple.mpegurl") {
+                    try {
+                        CatalogParsing.resolve(
+                            response = playerJson,
+                            clickedId = clickedId,
+                            preferHls = false,
+                            audioQuality = audioQuality,
+                        ).takeIf { it.mimeType != "application/vnd.apple.mpegurl" }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                return ClientResolveResult(
+                    resolved = resolved,
+                    directAudioFallback = directFallback,
+                    playbackTracking = extractPlaybackTracking(playerJson),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: CatalogException) {
+                if (idx == 0) primaryFailure = failure
+                val retryableClientFailure = failure.reason in setOf(
+                    CatalogException.Reason.UNPLAYABLE,
+                    CatalogException.Reason.SIGNATURE_REQUIRED,
+                    CatalogException.Reason.UNSUPPORTED_STREAM,
+                    CatalogException.Reason.PO_TOKEN_REQUIRED,
+                    CatalogException.Reason.AUTH_REQUIRED,
+                    CatalogException.Reason.ACCESS_DENIED,
+                )
+                if (!retryableClientFailure) throw failure
+            }
+        }
+        throw primaryFailure ?: CatalogException(
+            CatalogException.Reason.UNSUPPORTED_STREAM,
+            "No AVPlayer-compatible AAC/MP4 or HLS stream was returned.",
+        )
+    }
+
+    private fun extractPlaybackTracking(response: JsonElement): YouTubeListenEndpoints? {
+        val player = ((response as? JsonObject)?.get("playerResponse") as? JsonObject) ?: (response as? JsonObject)
+        val tracking = player?.get("playbackTracking") as? JsonObject ?: return null
+        fun trackingUrl(key: String): String? =
+            ((tracking[key] as? JsonObject)?.get("baseUrl") as? JsonPrimitive)?.contentOrNull
+        val playback = trackingUrl("videostatsPlaybackUrl")
+        val watchtime = trackingUrl("videostatsWatchtimeUrl")
+        return if (playback != null || watchtime != null) YouTubeListenEndpoints(playback, watchtime) else null
+    }
+
+    private suspend fun cachePlaybackTracking(videoId: String, endpoints: YouTubeListenEndpoints) {
+        if (endpoints.playback == null && endpoints.watchtime == null) return
+        val epoch = trackingEpoch
+        trackingMutex.withLock {
+            playbackTrackingCache.remove(videoId)
+            playbackTrackingCache[videoId] = epoch to endpoints
+            while (playbackTrackingCache.size > MAX_PLAYBACK_TRACKING_CACHE) {
+                val oldest = playbackTrackingCache.entries.firstOrNull()?.key ?: break
+                playbackTrackingCache.remove(oldest)
+            }
+        }
+    }
+
+    private suspend fun takeCachedPlaybackTracking(videoId: String): YouTubeListenEndpoints? {
+        val epoch = trackingEpoch
+        return trackingMutex.withLock {
+            val entry = playbackTrackingCache.remove(videoId) ?: return@withLock null
+            if (entry.first == epoch) entry.second else null
+        }
     }
 
     private fun resolveCacheKey(videoId: String): String =
@@ -499,9 +683,10 @@ class InnerTubeCatalog(
         if (closed) return
         closed = true
         visitorData = null
+        trackingEpoch++
         resolvedSourceCache.clear()
         listenClient?.close()
-        httpClient.close()
+        if (ownsHttpClient) httpClient.close()
     }
 
     private fun httpFailure(status: HttpStatusCode): CatalogException =
@@ -559,6 +744,7 @@ class InnerTubeCatalog(
 
     private companion object {
         private const val HLS_RENDITION_TIMEOUT_MS = 8_000L
+        private const val MAX_PLAYBACK_TRACKING_CACHE = 32
 
         // See core/ InnerTube.ytClient(), and yt-dlp's public youtubei client profiles.
         private val SEARCH_CLIENT = ClientProfile(
@@ -593,6 +779,30 @@ class InnerTubeCatalog(
             osVersion = "26.5.23O471",
             deviceMake = "Apple",
             deviceModel = "RealityDevice17,1",
+        )
+
+        private val IOS_PLAYER_CLIENT = ClientProfile(
+            clientName = "IOS",
+            clientId = "5",
+            version = "20.10.4",
+            userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            baseUrl = "https://www.youtube.com",
+            osName = "iPhone",
+            osVersion = "18.3.2.22D82",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+        )
+
+        private val ANDROID_VR_PLAYER_CLIENT = ClientProfile(
+            clientName = "ANDROID_VR",
+            clientId = "28",
+            version = "1.61.48",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip",
+            baseUrl = "https://www.youtube.com",
+            osName = "Android",
+            osVersion = "12",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
         )
     }
 }

@@ -766,6 +766,15 @@ private fun PlaybackSettingsPage(controller: MusicController, settings: MusicSet
         }
         item {
             AndroidSwitchPreference(
+                title = "Autoplay similar music",
+                subtitle = "Automatically queue related songs when the queue ends",
+                checked = settings.autoLoadMore,
+                icon = Res.drawable.all_inclusive,
+                onCheckedChange = { v -> controller.updateSettings { it.copy(autoLoadMore = v) } },
+            )
+        }
+        item {
+            AndroidSwitchPreference(
                 title = "Auto-skip next on error",
                 subtitle = "Advance to the next track if a stream fails",
                 checked = settings.autoSkipNextOnError,
@@ -854,6 +863,15 @@ private fun LyricsSettingsPage(controller: MusicController, settings: MusicSetti
                 checked = settings.lyricsLineBlur,
                 icon = Res.drawable.blur_on,
                 onCheckedChange = { v -> controller.updateSettings { it.copy(lyricsLineBlur = v) } },
+            )
+        }
+        item {
+            AndroidSwitchPreference(
+                title = "Show player controls",
+                subtitle = "Display scrub bar, transport, and volume controls on the lyrics screen",
+                checked = settings.showLyricsPlayerControls,
+                icon = Res.drawable.play,
+                onCheckedChange = { v -> controller.updateSettings { it.copy(showLyricsPlayerControls = v) } },
             )
         }
         item {

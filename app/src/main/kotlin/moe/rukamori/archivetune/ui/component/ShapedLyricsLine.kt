@@ -17,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -45,7 +46,9 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.lyrics.LyricsGraphemeSpringState
 import moe.rukamori.archivetune.lyrics.LyricsInlineSpringState
 import moe.rukamori.archivetune.lyrics.LyricsLetterEmphasisProfile
@@ -158,8 +161,19 @@ internal fun ShapedLyricsLine(
                 ).takeIf(RenderEffect::isSupported)
             }
 
-        LaunchedEffect(motion, isPlaying, positionState) {
-            if (!isPlaying) {
+        val isStarted = LocalIsActivityStarted.current
+        val effectivePlaying = isPlaying && isStarted
+        var isLineAnimating by remember(geometry) {
+            mutableStateOf(motion.isAnimating(Snapshot.withoutReadObservation { positionState.value }))
+        }
+
+        LaunchedEffect(motion, effectivePlaying, isStarted, positionState) {
+            if (!isStarted) {
+                isLineAnimating = false
+                return@LaunchedEffect
+            }
+            if (!effectivePlaying) {
+                isLineAnimating = false
                 snapshotFlow { positionState.value }.collect { pos ->
                     runtime.positionMs = pos
                     motion.update(positionMs = pos, dtSeconds = 0.0, playing = false)
@@ -168,24 +182,52 @@ internal fun ShapedLyricsLine(
                 return@LaunchedEffect
             }
 
-            var lastFrameNanos = 0L
+            fun snapTo(pos: Long) {
+                runtime.positionMs = pos
+                motion.update(positionMs = pos, dtSeconds = 0.0, playing = false)
+                drawTick.intValue++
+            }
+
+            snapTo(positionState.value)
             while (isActive) {
-                withFrameNanos { frameNanos ->
-                    val elapsedNanos =
-                        if (lastFrameNanos == 0L) {
-                            16_666_667L
-                        } else {
-                            frameNanos - lastFrameNanos
-                        }
-                    lastFrameNanos = frameNanos
-                    val pos = positionState.value
-                    runtime.positionMs = pos
-                    motion.update(
-                        positionMs = pos,
-                        dtSeconds = (elapsedNanos / 1e9).coerceIn(0.001, 0.10),
-                        playing = true,
-                    )
-                    drawTick.intValue++
+                val pos = positionState.value
+                val bucket = motion.stateBucket(pos)
+                if (bucket != 1) {
+                    isLineAnimating = false
+                    val nextBucket = snapshotFlow { motion.stateBucket(positionState.value) }.first { it != bucket }
+                    val newPos = positionState.value
+                    if (nextBucket != 1) {
+                        snapTo(newPos)
+                        continue
+                    }
+                }
+
+                isLineAnimating = true
+                var lastFrameNanos = 0L
+                while (isActive) {
+                    var stillAnimating = false
+                    withFrameNanos { frameNanos ->
+                        val elapsedNanos =
+                            if (lastFrameNanos == 0L) {
+                                16_666_667L
+                            } else {
+                                frameNanos - lastFrameNanos
+                            }
+                        lastFrameNanos = frameNanos
+                        val currentPos = positionState.value
+                        runtime.positionMs = currentPos
+                        motion.update(
+                            positionMs = currentPos,
+                            dtSeconds = (elapsedNanos / 1e9).coerceIn(0.001, 0.10),
+                            playing = true,
+                        )
+                        drawTick.intValue++
+                        stillAnimating = motion.isAnimating(currentPos)
+                    }
+                    if (!stillAnimating) {
+                        isLineAnimating = false
+                        break
+                    }
                 }
             }
         }
@@ -198,7 +240,7 @@ internal fun ShapedLyricsLine(
             }.height(with(density) { layout.size.height.toDp() })
 
         // Single clean blurred glow layer matching desktop SpicyPane's DropShadowOnly halo.
-        if (glowRenderEffect != null) {
+        if (glowRenderEffect != null && glowFactor > 0.01f && isLineAnimating) {
             Canvas(
                 modifier =
                     Modifier
@@ -471,6 +513,19 @@ private class ShapedLyricsLineMotion(
     private val geometry: ShapedLyricsLineGeometry,
 ) {
     val words = geometry.words.map(::ShapedLyricsWordMotion)
+
+    fun isAnimating(positionMs: Long): Boolean =
+        geometry.words.any { wordGeometry ->
+            val word = wordGeometry.word
+            LyricsMotionPhysics.shouldAdvanceSpring(positionMs, word.startMs, word.endMs)
+        }
+
+    fun stateBucket(positionMs: Long): Int {
+        if (geometry.words.isEmpty()) return 0
+        if (isAnimating(positionMs)) return 1
+        val firstStart = geometry.words.first().word.startMs
+        return if (positionMs < firstStart) 0 else 2
+    }
 
     fun update(
         positionMs: Long,

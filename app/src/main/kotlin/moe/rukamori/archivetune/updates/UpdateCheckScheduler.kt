@@ -51,7 +51,7 @@ class UpdateCheckScheduler
                         .build()
                 val request =
                     PeriodicWorkRequestBuilder<UpdateCheckWorker>(
-                        6,
+                        12,
                         TimeUnit.HOURS,
                         30,
                         TimeUnit.MINUTES,
@@ -60,7 +60,7 @@ class UpdateCheckScheduler
 
                 WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                     WORK_NAME,
-                    ExistingPeriodicWorkPolicy.KEEP,
+                    ExistingPeriodicWorkPolicy.UPDATE,
                     request,
                 )
             }

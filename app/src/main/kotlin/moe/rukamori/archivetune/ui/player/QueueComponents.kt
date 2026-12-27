@@ -86,6 +86,7 @@ import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.ui.component.ActionPromptDialog
 import moe.rukamori.archivetune.ui.component.BottomSheetState
 import moe.rukamori.archivetune.ui.component.bottomSheetDraggable
+import moe.rukamori.archivetune.ui.utils.resize
 import moe.rukamori.archivetune.utils.makeTimeString
 import moe.rukamori.archivetune.utils.rememberPreference
 import kotlin.math.roundToInt
@@ -161,7 +162,7 @@ fun CurrentSongHeader(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             AsyncImage(
-                model = mediaMetadata?.thumbnailUrl,
+                model = mediaMetadata?.thumbnailUrl?.resize(192, 192),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier =

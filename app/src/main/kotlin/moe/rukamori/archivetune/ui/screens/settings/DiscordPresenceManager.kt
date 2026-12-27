@@ -170,10 +170,7 @@ object DiscordPresenceManager {
                     }
 
                     if (song == null) {
-                        val rpc = getOrCreateRpc(appContext, activeToken)
-                        rpc.stopActivity()
-                        setLastRpcTimestamps(null, null)
-                        consecutiveFailures = 0
+                        clearPresenceLocked(appContext, activeToken)
                         Timber.tag(LOG_TAG).d("cleared presence because no song is active")
                         return@withLock true
                     }
@@ -269,23 +266,20 @@ object DiscordPresenceManager {
         token: String? = null,
     ): Boolean {
         val existingRpc = rpcInstance
-        if (existingRpc != null) {
-            Timber.tag(LOG_TAG).d("clearPresenceLocked using existing RPC instance")
-            existingRpc.stopActivity()
+        if (existingRpc == null || !existingRpc.isRpcRunning()) {
+            rpcInstance = null
             setLastRpcTimestamps(null, null)
             consecutiveFailures = 0
+            Timber.tag(LOG_TAG).d("clearPresenceLocked skipped; Discord gateway is not connected")
             return true
         }
 
-        val activeToken = DiscordOAuthRepository.getValidAccessToken(context) ?: token.orEmpty()
-        if (activeToken.isBlank()) {
-            Timber.tag(LOG_TAG).w("clearPresenceLocked skipped because token is missing")
-            return false
-        }
-
-        Timber.tag(LOG_TAG).d("clearPresenceLocked creating RPC instance for clear")
-        val rpc = getOrCreateRpc(context, activeToken)
-        rpc.stopActivity()
+        Timber.tag(LOG_TAG).d("clearPresenceLocked clearing and closing connected RPC instance")
+        runCatching { existingRpc.stopActivity() }
+            .onFailure { Timber.tag(LOG_TAG).v(it, "clearPresenceLocked stopActivity failed") }
+        runCatching { existingRpc.closeRPC() }
+            .onFailure { Timber.tag(LOG_TAG).v(it, "clearPresenceLocked closeRPC failed") }
+        rpcInstance = null
         setLastRpcTimestamps(null, null)
         consecutiveFailures = 0
         return true

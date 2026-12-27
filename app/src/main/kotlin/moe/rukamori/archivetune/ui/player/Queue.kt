@@ -98,6 +98,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalDatabase
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AutoLoadMoreKey
@@ -407,8 +408,9 @@ fun Queue(
             defaultValue = false,
         )
 
-    LaunchedEffect(sleepTimerEnabled) {
-        if (sleepTimerEnabled) {
+    val isStarted = LocalIsActivityStarted.current
+    LaunchedEffect(sleepTimerEnabled, isStarted, playerBottomSheetState.isCollapsed) {
+        if (sleepTimerEnabled && isStarted && !playerBottomSheetState.isCollapsed) {
             while (isActive) {
                 sleepTimerTimeLeft =
                     if (playerConnection.service.sleepTimer.pauseWhenSongEnd) {

@@ -41,17 +41,8 @@ object ActivityTypes {
 }
 
 object IntentsFlags {
-    val FLAGS: Map<String, Int> =
-        mapOf(
-            "DIRECT_MESSAGES" to (1 shl 12),
-            "PRIVATE_CHANNELS" to (1 shl 18),
-            "CALLS" to (1 shl 19),
-            "USER_RELATIONSHIPS" to (1 shl 22),
-            "USER_PRESENCE" to (1 shl 23),
-            "LOBBIES" to (1 shl 27),
-            "LOBBY_DELETE" to (1 shl 28),
-            "UNKNOWN_29" to (1 shl 29),
-        )
+    // Presence updates (op=3) require no high-volume dispatch intents (DMs, calls, relationships, friend presences, lobbies).
+    val FLAGS: Map<String, Int> = emptyMap()
 }
 
 object GatewayCapabilitiesFlags {

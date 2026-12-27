@@ -61,7 +61,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
 import coil3.annotation.ExperimentalCoilApi
 import coil3.imageLoader
@@ -214,36 +217,43 @@ fun StorageSettings(
             viewModel.clearSongCache(showFeedback = false)
         }
     }
-    LaunchedEffect(imageDiskCache, isCacheClearInProgress) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, imageDiskCache, isCacheClearInProgress) {
         if (isCacheClearInProgress) return@LaunchedEffect
-        while (isActive) {
-            imageCacheSize =
-                withContext(Dispatchers.IO) {
-                    tryOrNull { imageDiskCache.size } ?: 0L
-                }
-            delay(StorageRefreshIntervalMillis)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                imageCacheSize =
+                    withContext(Dispatchers.IO) {
+                        tryOrNull { imageDiskCache.size } ?: 0L
+                    }
+                delay(StorageRefreshIntervalMillis)
+            }
         }
     }
-    LaunchedEffect(playerCache, playerCacheDir, isCacheClearInProgress) {
+    LaunchedEffect(lifecycleOwner, playerCache, playerCacheDir, isCacheClearInProgress) {
         if (isCacheClearInProgress) return@LaunchedEffect
-        while (isActive) {
-            playerCacheSize =
-                withContext(Dispatchers.IO) {
-                    val cacheSpace = tryOrNull { playerCache.cacheSpace } ?: 0L
-                    if (cacheSpace == 0L) playerCacheDir.directorySizeBytes() else cacheSpace
-                }
-            delay(StorageRefreshIntervalMillis)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                playerCacheSize =
+                    withContext(Dispatchers.IO) {
+                        val cacheSpace = tryOrNull { playerCache.cacheSpace } ?: 0L
+                        if (cacheSpace == 0L) playerCacheDir.directorySizeBytes() else cacheSpace
+                    }
+                delay(StorageRefreshIntervalMillis)
+            }
         }
     }
-    LaunchedEffect(downloadCache, downloadCacheDir, isCacheClearInProgress) {
+    LaunchedEffect(lifecycleOwner, downloadCache, downloadCacheDir, isCacheClearInProgress) {
         if (isCacheClearInProgress) return@LaunchedEffect
-        while (isActive) {
-            downloadCacheSize =
-                withContext(Dispatchers.IO) {
-                    val cacheSpace = tryOrNull { downloadCache.cacheSpace } ?: 0L
-                    if (cacheSpace == 0L) downloadCacheDir.directorySizeBytes() else cacheSpace
-                }
-            delay(StorageRefreshIntervalMillis)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                downloadCacheSize =
+                    withContext(Dispatchers.IO) {
+                        val cacheSpace = tryOrNull { downloadCache.cacheSpace } ?: 0L
+                        if (cacheSpace == 0L) downloadCacheDir.directorySizeBytes() else cacheSpace
+                    }
+                delay(StorageRefreshIntervalMillis)
+            }
         }
     }
     Scaffold(
@@ -826,7 +836,7 @@ private fun CacheUsagePreference(progress: Float) {
     )
 }
 
-private const val StorageRefreshIntervalMillis = 500L
+private const val StorageRefreshIntervalMillis = 5_000L
 private const val CacheSizeBytesPerMegabyte = 1024L * 1024L
 
 private fun cacheSizeMegabytesToBytes(sizeMegabytes: Int): Long = sizeMegabytes.toLong().coerceAtLeast(0L) * CacheSizeBytesPerMegabyte

@@ -67,6 +67,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -125,6 +126,8 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.Player.STATE_BUFFERING
 import androidx.media3.common.Player.STATE_READY
 import androidx.navigation.NavController
@@ -145,6 +148,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalDownloadUtil
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.canvas.CanvasPlaybackRequest
@@ -301,19 +305,32 @@ fun BottomSheetPlayer(
     modifier: Modifier = Modifier,
     pureBlack: Boolean,
     navigationProximityProvider: () -> Float = { 0f },
+    onLyricsVisibilityChanged: (Boolean) -> Unit = {},
     canvasViewModel: CanvasPlaybackViewModel = hiltViewModel(),
     immersivePlayerViewModel: ImmersivePlayerViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
     val menuState = LocalMenuState.current
+    val isStarted = LocalIsActivityStarted.current
 
     val bottomSheetPageState = LocalBottomSheetPageState.current
 
     val playerConnection = LocalPlayerConnection.current ?: return
-    val immersivePlayerState by immersivePlayerViewModel.state.collectAsStateWithLifecycle()
-    DisposableEffect(immersivePlayerViewModel, playerConnection) {
-        immersivePlayerViewModel.bind(playerConnection)
-        onDispose { immersivePlayerViewModel.unbind(playerConnection) }
+    val playerDesignStyle by rememberEnumPreference(
+        key = PlayerDesignStyleKey,
+        defaultValue = PlayerDesignStyle.V4,
+    )
+    val isImmersivePlayerActive =
+        playerDesignStyle == PlayerDesignStyle.V7 && !state.isCollapsed && isStarted
+    DisposableEffect(immersivePlayerViewModel, playerConnection, isImmersivePlayerActive) {
+        if (isImmersivePlayerActive) {
+            immersivePlayerViewModel.bind(playerConnection)
+        }
+        onDispose {
+            if (isImmersivePlayerActive) {
+                immersivePlayerViewModel.unbind(playerConnection)
+            }
+        }
     }
     val playbackError by playerConnection.error.collectAsStateWithLifecycle()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -337,10 +354,6 @@ fun BottomSheetPlayer(
                 }
             }
         }
-    val playerDesignStyle by rememberEnumPreference(
-        key = PlayerDesignStyleKey,
-        defaultValue = PlayerDesignStyle.V4,
-    )
     val showPlayerVolumeBar by rememberPreference(
         key = ShowPlayerVolumeBarKey,
         defaultValue = true,
@@ -477,27 +490,14 @@ fun BottomSheetPlayer(
         )
     val sliderStyle by rememberEnumPreference(SliderStyleKey, SliderStyle.Standard)
     val canvasState by canvasViewModel.state.collectAsStateWithLifecycle()
-    val canvasRequest = remember(mediaMetadata, playerDesignStyle, aodModeEnabled) {
-        mediaMetadata?.takeIf {
-            !aodModeEnabled &&
-                playerDesignStyle != PlayerDesignStyle.V5 &&
-                playerDesignStyle != PlayerDesignStyle.V7
-        }?.let { metadata ->
-            val country = Locale.getDefault().country
-            CanvasPlaybackRequest(
-                mediaId = metadata.id,
-                title = metadata.title,
-                artist = metadata.artists.firstOrNull()?.name.orEmpty(),
-                storefront = if (country.length == 2) country.lowercase(Locale.ROOT) else "us",
-                requireVertical = false,
-            )
-        }
+    var isLyricsScreenVisible by rememberSaveable {
+        mutableStateOf(false)
     }
-    LaunchedEffect(canvasViewModel, canvasRequest) {
-        canvasViewModel.setRequest(canvasRequest)
+    LaunchedEffect(isLyricsScreenVisible) {
+        onLyricsVisibilityChanged(isLyricsScreenVisible)
     }
-    DisposableEffect(canvasViewModel) {
-        onDispose { canvasViewModel.setRequest(null) }
+    DisposableEffect(Unit) {
+        onDispose { onLyricsVisibilityChanged(false) }
     }
 
     var position by rememberSaveable(mediaMetadata?.id) {
@@ -820,8 +820,8 @@ fun BottomSheetPlayer(
         mutableLongStateOf(0L)
     }
 
-    LaunchedEffect(sleepTimerEnabled) {
-        if (sleepTimerEnabled) {
+    LaunchedEffect(sleepTimerEnabled, isStarted, state.isCollapsed) {
+        if (sleepTimerEnabled && isStarted && !state.isCollapsed) {
             while (isActive) {
                 sleepTimerTimeLeft =
                     if (playerConnection.service.sleepTimer.pauseWhenSongEnd) {
@@ -857,7 +857,8 @@ fun BottomSheetPlayer(
         )
     }
 
-    LaunchedEffect(immersivePlayerViewModel, navController, mediaMetadata, sleepTimerEnabled) {
+    LaunchedEffect(immersivePlayerViewModel, navController, mediaMetadata, sleepTimerEnabled, isImmersivePlayerActive) {
+        if (!isImmersivePlayerActive) return@LaunchedEffect
         immersivePlayerViewModel.events.collect { event ->
             when (event) {
                 is ImmersivePlayerEvent.OpenAlbum -> {
@@ -916,9 +917,44 @@ fun BottomSheetPlayer(
         },
     )
 
+    DisposableEffect(playerConnection, mediaMetadata?.id, activeRemoteDevice?.deviceId) {
+        if (activeRemoteDevice != null) return@DisposableEffect onDispose {}
+        val player = playerConnection.player
+        val syncNow = {
+            val currentPos = player.currentPosition.coerceAtLeast(0L)
+            val currentDur = player.duration
+            position = currentPos
+            if (currentDur > 0L && currentDur != C.TIME_UNSET) {
+                duration = currentDur
+            }
+        }
+        val listener =
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    syncNow()
+                }
+
+                override fun onMediaItemTransition(
+                    mediaItem: MediaItem?,
+                    reason: Int,
+                ) {
+                    syncNow()
+                }
+            }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
     LaunchedEffect(
         mediaMetadata?.id,
         playbackState,
+        isPlaying,
+        isStarted,
+        state.isCollapsed,
         aodModeEnabled,
         activeRemoteDevice?.deviceId,
         activeRemoteDevice?.receivedAtLocalMs,
@@ -937,8 +973,10 @@ fun BottomSheetPlayer(
                     }
                 }
             }
+            if (!isStarted || !remote.playback.isPlaying) return@LaunchedEffect
+            val pollIntervalMs = if (aodModeEnabled || state.isCollapsed) 500L else 200L
             while (isActive && remote.playback.isPlaying) {
-                delay(if (aodModeEnabled) 500L else 200L)
+                delay(pollIntervalMs)
                 position = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
                 if (!isUserSeeking) {
                     sliderPosition?.let { target ->
@@ -952,8 +990,7 @@ fun BottomSheetPlayer(
         }
         val startTime = SystemClock.elapsedRealtime()
         if (playbackState == STATE_READY) {
-            while (isActive) {
-                delay(if (aodModeEnabled) 500L else 100L)
+            fun sampleLocalPosition() {
                 val isTransitioning = playerConnection.player.currentMediaItem?.mediaId != mediaMetadata?.id
                 val currentPlayerPosition = playerConnection.player.currentPosition
                 val currentPlayerDuration = playerConnection.player.duration
@@ -994,6 +1031,15 @@ fun BottomSheetPlayer(
                     }
                 }
             }
+
+            sampleLocalPosition()
+            if (!isPlaying || !isStarted) return@LaunchedEffect
+
+            val pollIntervalMs = if (aodModeEnabled || state.isCollapsed) 500L else 100L
+            while (isActive) {
+                delay(pollIntervalMs)
+                sampleLocalPosition()
+            }
         } else {
             mediaMetadata?.let {
                 val metaDuration = it.duration.toLong() * 1000
@@ -1031,8 +1077,33 @@ fun BottomSheetPlayer(
             initialAnchor = 0,
         )
 
-    var isLyricsScreenVisible by rememberSaveable {
-        mutableStateOf(false)
+    val isCanvasVisible =
+        !state.isCollapsed &&
+            isStarted &&
+            !isLyricsScreenVisible &&
+            !queueSheetState.isExpandedOrExpanding
+    val canvasRequest = remember(mediaMetadata, playerDesignStyle, aodModeEnabled, isCanvasVisible) {
+        mediaMetadata?.takeIf {
+            isCanvasVisible &&
+                !aodModeEnabled &&
+                playerDesignStyle != PlayerDesignStyle.V5 &&
+                playerDesignStyle != PlayerDesignStyle.V7
+        }?.let { metadata ->
+            val country = Locale.getDefault().country
+            CanvasPlaybackRequest(
+                mediaId = metadata.id,
+                title = metadata.title,
+                artist = metadata.artists.firstOrNull()?.name.orEmpty(),
+                storefront = if (country.length == 2) country.lowercase(Locale.ROOT) else "us",
+                requireVertical = false,
+            )
+        }
+    }
+    LaunchedEffect(canvasViewModel, canvasRequest) {
+        canvasViewModel.setRequest(canvasRequest)
+    }
+    DisposableEffect(canvasViewModel) {
+        onDispose { canvasViewModel.setRequest(null) }
     }
     val openQueue =
         remember(state, queueSheetState) {
@@ -1400,11 +1471,13 @@ fun BottomSheetPlayer(
                 playerCustomBlur = playerCustomBlur,
                 playerCustomContrast = playerCustomContrast,
                 playerCustomBrightness = playerCustomBrightness,
+                isPlaying = isPlaying,
             )
         }
 
 // distance
 
+        CompositionLocalProvider(LocalCanvasPlaybackAllowed provides isCanvasVisible) {
         when (LocalConfiguration.current.orientation) {
             Configuration.ORIENTATION_LANDSCAPE -> {
                 if (playerDesignStyle == PlayerDesignStyle.V5) {
@@ -1499,6 +1572,7 @@ fun BottomSheetPlayer(
                         }
                     }
                 } else if (playerDesignStyle == PlayerDesignStyle.V7) {
+                    val immersivePlayerState by immersivePlayerViewModel.state.collectAsStateWithLifecycle()
                     ImmersivePlayerScreen(
                         state = immersivePlayerState,
                         disableBlur = disableBlur,
@@ -1808,6 +1882,7 @@ fun BottomSheetPlayer(
                         }
                     }
                 } else if (playerDesignStyle == PlayerDesignStyle.V7) {
+                    val immersivePlayerState by immersivePlayerViewModel.state.collectAsStateWithLifecycle()
                     ImmersivePlayerScreen(
                         state = immersivePlayerState,
                         disableBlur = disableBlur,
@@ -2011,6 +2086,7 @@ fun BottomSheetPlayer(
                     }
                 }
             }
+        }
         }
 
         val queueOnBackgroundColor = if (useBlackBackground) Color.White else MaterialTheme.colorScheme.onSurface

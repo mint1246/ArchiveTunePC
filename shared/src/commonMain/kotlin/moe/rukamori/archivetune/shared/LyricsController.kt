@@ -33,6 +33,7 @@ data class LyricsState(
 class LyricsController(
     private val repository: LyricsRepository,
     scope: CoroutineScope,
+    private val diskCache: PersistentLyricsCache? = null,
 ) : AutoCloseable {
     private val lifecycle = SdkLifecycle.forScope(scope)
     private val workerScope = lifecycle.scope()
@@ -50,10 +51,11 @@ class LyricsController(
     private val selections = linkedMapOf<MusicTrack, Pair<LyricsVersion, List<LyricsLine>>>()
 
     init {
+        diskCache?.attachScope(workerScope)
         lifecycle.register(AutoCloseable { repository.close() })
     }
 
-    fun select(track: MusicTrack?, refresh: Boolean = false) {
+    fun select(track: MusicTrack?, refresh: Boolean = false, fetchRemote: Boolean = true) {
         if (lifecycle.isClosed) return
         currentTrack = track
         searchJob?.cancel()
@@ -63,7 +65,7 @@ class LyricsController(
         val generation = ++selectionGeneration
         selectionJob?.cancel()
         mutableState.value = if (track == null) LyricsState()
-        else LyricsState(trackId = track.id, loading = true)
+        else LyricsState(trackId = track.id, loading = fetchRemote)
         if (track == null) return
         if (!refresh) {
             val saved = selections.remove(track)
@@ -81,17 +83,54 @@ class LyricsController(
 
         selectionJob = workerScope.launch {
             try {
-                if (refresh) repository.invalidate(track)
+                if (refresh) {
+                    selections.remove(track)
+                    diskCache?.remove(track.id)
+                    repository.invalidate(track)
+                } else {
+                    val cached = diskCache?.get(track.id)
+                    if (cached != null) {
+                        if (lifecycle.isClosed || generation != selectionGeneration) return@launch
+                        mutableState.value = LyricsState(
+                            trackId = track.id,
+                            lines = cached.lines,
+                            source = cached.source,
+                            selectedVersion = cached.selectedVersion,
+                        )
+                        return@launch
+                    }
+                    if (diskCache?.isNotFoundCached(track.id) == true) {
+                        if (lifecycle.isClosed || generation != selectionGeneration) return@launch
+                        mutableState.value = LyricsState(trackId = track.id, error = LyricsError.NOT_FOUND)
+                        return@launch
+                    }
+                    if (!fetchRemote) {
+                        if (lifecycle.isClosed || generation != selectionGeneration) return@launch
+                        mutableState.value = LyricsState(trackId = track.id, loading = false)
+                        return@launch
+                    }
+                }
                 val lines = repository.fetch(track)
                 if (lifecycle.isClosed || generation != selectionGeneration) return@launch
+                val resolvedSource =
+                    if (lines.any { it.words.isNotEmpty() }) LyricsSource.YOULY_PLUS else LyricsSource.DEFAULT
+                if (lines.isNotEmpty()) {
+                    diskCache?.put(
+                        track.id,
+                        CachedLyricsEntry(lines = lines, source = resolvedSource, selectedVersion = null),
+                    )
+                }
                 mutableState.value = LyricsState(
                     trackId = track.id,
                     lines = lines,
-                    source = if (lines.any { it.words.isNotEmpty() }) LyricsSource.YOULY_PLUS else LyricsSource.DEFAULT,
+                    source = resolvedSource,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: LyricsException) {
+                if (failure.reason == LyricsError.NOT_FOUND) {
+                    diskCache?.putNotFound(track.id)
+                }
                 if (!lifecycle.isClosed && generation == selectionGeneration) {
                     mutableState.value = LyricsState(trackId = track.id, error = failure.reason)
                 }
@@ -156,11 +195,18 @@ class LyricsController(
                 selections.remove(track)
                 selections[track] = version to lines
                 while (selections.size > 24) selections.remove(selections.keys.first())
+                val resolvedSource = version.source()
+                if (lines.isNotEmpty()) {
+                    diskCache?.put(
+                        track.id,
+                        CachedLyricsEntry(lines = lines, source = resolvedSource, selectedVersion = version),
+                    )
+                }
                 mutableState.value = mutableState.value.copy(
                     lines = lines,
                     error = null,
                     versionLoading = false,
-                    source = version.source(),
+                    source = resolvedSource,
                     selectedVersion = version,
                 )
             } catch (e: CancellationException) {
@@ -176,8 +222,67 @@ class LyricsController(
         }
     }
 
-    private fun LyricsVersion.source() =
-        if (provider == LyricsProvider.YOULY_PLUS) LyricsSource.YOULY_PLUS else LyricsSource.LRCLIB_VERSION
+    fun setProviderPreferences(enableYouLyPlus: Boolean, enableLrclib: Boolean) {
+        (repository as? AndroidLyricsRepository)?.setEnabledProviders(enableYouLyPlus, enableLrclib)
+    }
+
+    fun editLyrics(rawText: String) {
+        val track = currentTrack ?: return
+        if (lifecycle.isClosed) return
+        selectionJob?.cancel()
+        versionJob?.cancel()
+        ++selectionGeneration
+        ++versionGeneration
+        val trimmed = rawText.trim()
+        val parsed = LyricsTimeline.parseSynced(trimmed).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            ?: LyricsTimeline.parsePlain(trimmed)
+        val version = LyricsVersion(
+            id = -1L,
+            title = track.title,
+            artist = track.artist,
+            album = track.albumName,
+            durationSeconds = track.durationMs?.div(1000.0),
+            isSynced = parsed.any { it.startTimeMs != null },
+            provider = LyricsProvider.LRCLIB,
+            preview = trimmed.take(250),
+            lineCount = parsed.size,
+            characterCount = trimmed.length,
+        )
+        selections.remove(track)
+        selections[track] = version to parsed
+        while (selections.size > 24) selections.remove(selections.keys.first())
+        if (parsed.isNotEmpty()) {
+            workerScope.launch {
+                diskCache?.put(
+                    track.id,
+                    CachedLyricsEntry(lines = parsed, source = LyricsSource.USER_EDITED, selectedVersion = version),
+                )
+            }
+        }
+        mutableState.value = mutableState.value.copy(
+            trackId = track.id,
+            loading = false,
+            lines = parsed,
+            error = if (parsed.isEmpty()) LyricsError.NOT_FOUND else null,
+            source = LyricsSource.USER_EDITED,
+            selectedVersion = version,
+        )
+    }
+
+    private fun LyricsVersion.source() = when {
+        id == -1L -> LyricsSource.USER_EDITED
+        provider == LyricsProvider.YOULY_PLUS -> LyricsSource.YOULY_PLUS
+        else -> LyricsSource.LRCLIB_VERSION
+    }
+
+    suspend fun flushCache() {
+        diskCache?.flush()
+    }
+
+    suspend fun clearCache() {
+        selections.clear()
+        diskCache?.clear()
+    }
 
     override fun close() {
         if (lifecycle.isClosed) return

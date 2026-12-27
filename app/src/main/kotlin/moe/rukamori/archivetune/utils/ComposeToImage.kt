@@ -30,7 +30,7 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.core.graphics.withClip
 import androidx.core.graphics.withTranslation
 import androidx.core.view.drawToBitmap
-import coil3.ImageLoader
+import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
@@ -224,7 +224,6 @@ object ComposeToImage {
             var coverArtBitmap: Bitmap? = null
             if (coverArtUrl != null) {
                 try {
-                    val imageLoader = ImageLoader(context)
                     val request =
                         ImageRequest
                             .Builder(context)
@@ -232,7 +231,7 @@ object ComposeToImage {
                             .size(max(canvasWidth, canvasHeight))
                             .allowHardware(false)
                             .build()
-                    val result = imageLoader.execute(request)
+                    val result = context.imageLoader.execute(request)
                     coverArtBitmap = result.image?.toBitmap()
                 } catch (e: Exception) {
                     reportException(e)

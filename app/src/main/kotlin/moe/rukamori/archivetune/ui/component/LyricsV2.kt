@@ -112,6 +112,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.ui.screens.social.LocalDeviceRemoteController
@@ -208,12 +211,14 @@ fun LyricsV2(
     val context = LocalContext.current
 
     val localMediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val localIsPlaying by playerConnection.isPlaying.collectAsState()
     val deviceRemote = LocalDeviceRemoteController.current
     val activeRemoteDevice = deviceRemote?.activeRemoteDevice?.collectAsState()?.value
     val mediaMetadata = remember(localMediaMetadata, activeRemoteDevice) {
         activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
     }
-    val effectiveIsPlaying = activeRemoteDevice?.playback?.isPlaying ?: player.isPlaying
+    val isStarted = LocalIsActivityStarted.current
+    val effectiveIsPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
     val latestRemoteDevice = rememberUpdatedState(activeRemoteDevice)
 
     // ── Preferences ──
@@ -403,8 +408,29 @@ fun LyricsV2(
     var activeInstrumentalIndices by remember(entriesWithWords) { mutableStateOf<Set<Int>>(emptySet()) }
     val latestSliderPositionProvider = rememberUpdatedState(sliderPositionProvider)
 
-    LaunchedEffect(entriesWithWords, entryEndTimes, isSynced, lyricsSyncOffset, effectiveIsPlaying) {
-        if (!isSynced || entriesWithWords.isEmpty()) return@LaunchedEffect
+    var seekRevision by remember(entriesWithWords) { mutableIntStateOf(0) }
+    DisposableEffect(player, activeRemoteDevice?.deviceId, isSynced) {
+        if (activeRemoteDevice != null || !isSynced) return@DisposableEffect onDispose {}
+        val listener =
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    seekRevision++
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    seekRevision++
+                }
+            }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    LaunchedEffect(entriesWithWords, entryEndTimes, isSynced, lyricsSyncOffset, effectiveIsPlaying, isStarted) {
+        if (!isSynced || entriesWithWords.isEmpty() || !isStarted) return@LaunchedEffect
         val visualClock = LyricsVisualClock()
         var lastSamplePosition = Long.MIN_VALUE
         val activeVocalMembership = BooleanArray(entriesWithWords.size)
@@ -475,14 +501,17 @@ fun LyricsV2(
         }
 
         if (!effectiveIsPlaying) {
-            while (isActive) {
+            fun syncPausedPosition() {
                 val (sampledPosition, _) = sampleCurrentPosition()
                 if (sampledPosition != lastSamplePosition) {
                     lastSamplePosition = sampledPosition
                     visualClock.updateSample(sampledPosition, System.nanoTime())
                     applyVisualPosition(sampledPosition)
                 }
-                delay(if (latestSliderPositionProvider.value() != null) 16L else 100L)
+            }
+            syncPausedPosition()
+            snapshotFlow { latestSliderPositionProvider.value() to seekRevision }.collect {
+                syncPausedPosition()
             }
             return@LaunchedEffect
         }
@@ -566,8 +595,8 @@ fun LyricsV2(
         }
     }
 
-    LaunchedEffect(isManualScrolling, lyricsScroll, isSynced, entriesWithWords) {
-        if (!lyricsScroll || isManualScrolling || !isSynced) return@LaunchedEffect
+    LaunchedEffect(isManualScrolling, lyricsScroll, isSynced, entriesWithWords, isStarted) {
+        if (!lyricsScroll || isManualScrolling || !isSynced || !isStarted) return@LaunchedEffect
 
         var anchorSpring: LyricsScrollAnchorSpring? = null
         var lastFrameNanos = 0L
@@ -1430,8 +1459,11 @@ private fun InstrumentalBreakItem(
     val springState = remember(startTimeMs, durationMs) { LyricsInterludeSpringState() }
     val drawTick = remember(startTimeMs, durationMs) { mutableIntStateOf(0) }
 
-    LaunchedEffect(startTimeMs, durationMs, isPlaying, positionState) {
-        if (!isPlaying) {
+    val isStarted = LocalIsActivityStarted.current
+    val effectivelyPlaying = isPlaying && isStarted
+    LaunchedEffect(startTimeMs, durationMs, effectivelyPlaying, isStarted, positionState) {
+        if (!isStarted) return@LaunchedEffect
+        if (!effectivelyPlaying) {
             snapshotFlow { positionState.value }.collect { posMs ->
                 springState.setTarget(
                     LyricsInterludeMotion.springTarget(startTimeMs, durationMs, posMs),

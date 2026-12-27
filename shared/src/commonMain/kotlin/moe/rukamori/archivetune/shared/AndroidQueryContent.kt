@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import moe.rukamori.archivetune.shared.resources.*
 import org.jetbrains.compose.resources.painterResource
 
@@ -48,7 +49,15 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
     menuBrowse?.let { AndroidBrowseMenuSheet(it, emptyList(), controller, onDismiss = { menuBrowse = null }) }
 
     LaunchedEffect(Unit) { withFrameNanos { }; expanded = editing }
-    LaunchedEffect(query, editing) { if (editing) controller.suggest(query) }
+    LaunchedEffect(query, editing) {
+        if (!editing) return@LaunchedEffect
+        if (query.isBlank()) {
+            controller.suggest("")
+        } else {
+            delay(250L)
+            controller.suggest(query)
+        }
+    }
 
     fun submit(value: String, targetFilter: Int = filter) {
         if (value.isBlank()) return
@@ -161,6 +170,34 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
                         modifier = Modifier.animateItem(),
                     )
                 }
+                val suggestedItems = if (settings.hideExplicit) {
+                    state.suggestedItems.filterNot { it is MusicCatalogItem.Track && it.track.explicit }
+                } else state.suggestedItems
+                if (suggestedItems.isNotEmpty()) {
+                    item { SearchSectionTitle("Top Results") }
+                    itemsIndexed(suggestedItems, key = { index, item -> "sugg_item:$index:$item" }) { _, item ->
+                        val tid = (item as? MusicCatalogItem.Track)?.track?.id
+                        SearchCatalogRow(
+                            item = item,
+                            isFavorite = tid != null && tid in favoriteIds,
+                            isDownloaded = tid != null && tid in downloadedIds,
+                            controller = controller,
+                            onTrackPlay = {
+                                editing = false
+                                expanded = false
+                                (item as? MusicCatalogItem.Track)?.track?.let(controller::playTrack)
+                            },
+                            onBrowseOpen = { browse ->
+                                editing = false
+                                expanded = false
+                                controller.openBrowse(browse)
+                            },
+                            onTrackMenu = { menuTrack = it },
+                            onBrowseMenu = { menuBrowse = it },
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                }
             }
         }
         if (!expanded) {
@@ -169,6 +206,7 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 resultFilters.forEachIndexed { index, (label, params) ->
+                    if (settings.hideVideo && label.equals("Videos", ignoreCase = true)) return@forEachIndexed
                     FilterChip(
                         selected = filter == index,
                         onClick = {
@@ -244,6 +282,7 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
                     // Categorized "All" search sections (Top result, Songs, Videos, Albums, Artists, Playlists)
                     LazyColumn(state = resultsScroll, contentPadding = PaddingValues(top = 4.dp, bottom = 110.dp)) {
                         state.searchSections.forEachIndexed { sIdx, section ->
+                            if (settings.hideVideo && section.title.equals("Videos", ignoreCase = true)) return@forEachIndexed
                             val sectionItems = if (settings.hideExplicit) {
                                 section.items.filterNot { it is MusicCatalogItem.Track && it.track.explicit }
                             } else section.items
@@ -288,6 +327,16 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
                             state.searchItems.filterNot { it is MusicCatalogItem.Track && it.track.explicit }
                         } else state.searchItems
                     }
+                    LaunchedEffect(resultsScroll, filteredItems.size, state.searchContinuation, state.loadingMoreSearch) {
+                        snapshotFlow {
+                            val lastVisible = resultsScroll.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                            lastVisible >= (filteredItems.size - 5).coerceAtLeast(0)
+                        }.collect { nearEnd ->
+                            if (nearEnd && state.searchContinuation != null && !state.loadingMoreSearch) {
+                                controller.loadMoreSearch()
+                            }
+                        }
+                    }
                     LazyColumn(state = resultsScroll, contentPadding = PaddingValues(top = 8.dp, bottom = 110.dp)) {
                         itemsIndexed(filteredItems, key = { index, item -> "$index:$item" }) { _, item ->
                             val tid = (item as? MusicCatalogItem.Track)?.track?.id
@@ -300,6 +349,13 @@ internal fun AndroidQueryContent(controller: MusicController, onBack: () -> Unit
                                 onBrowseMenu = { menuBrowse = it },
                                 modifier = Modifier.animateItem(),
                             )
+                        }
+                        if (state.loadingMoreSearch) {
+                            item(key = "search-loading-more") {
+                                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(28.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -376,6 +432,7 @@ private fun SearchCatalogRow(
     isDownloaded: Boolean,
     controller: MusicController,
     onTrackPlay: (() -> Unit)? = null,
+    onBrowseOpen: ((MusicCatalogItem.Browse) -> Unit)? = null,
     onTrackMenu: (MusicTrack) -> Unit,
     onBrowseMenu: (MusicCatalogItem.Browse) -> Unit,
     modifier: Modifier,
@@ -388,7 +445,7 @@ private fun SearchCatalogRow(
                 if (track != null) {
                     if (onTrackPlay != null) onTrackPlay() else controller.playTrack(track)
                 } else {
-                    browse?.let(controller::openBrowse)
+                    browse?.let { if (onBrowseOpen != null) onBrowseOpen(it) else controller.openBrowse(it) }
                 }
             }
             .heightIn(min = 72.dp)

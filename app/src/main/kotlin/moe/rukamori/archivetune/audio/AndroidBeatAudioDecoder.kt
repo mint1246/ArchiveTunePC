@@ -10,9 +10,14 @@ package moe.rukamori.archivetune.audio
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheDataSource
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,15 +27,81 @@ import moe.rukamori.archivetune.sdk.audio.BeatTracker
 internal data class AndroidBeatAnalysisInput(
     val uri: Uri,
     val requestHeaders: Map<String, String> = emptyMap(),
+    val dataSourceFactory: (() -> MediaDataSource)? = null,
 )
+
+/** Read-only [MediaDataSource] backed strictly by cached spans in a Media3 [Cache] (zero network). */
+internal class CachedSpanMediaDataSource(
+    cache: Cache,
+    private val mediaId: String,
+    private val uri: Uri,
+    private val knownSize: Long,
+) : MediaDataSource() {
+    private val lock = Any()
+    private val dataSource: CacheDataSource =
+        CacheDataSource
+            .Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(null)
+            .setCacheWriteDataSinkFactory(null)
+            .setFlags(CacheDataSource.FLAG_BLOCK_ON_CACHE)
+            .createDataSource()
+    private var openPosition: Long = -1L
+    private var closed = false
+
+    override fun readAt(
+        position: Long,
+        buffer: ByteArray,
+        offset: Int,
+        size: Int,
+    ): Int {
+        if (size == 0) return 0
+        if (position < 0L) return -1
+        if (knownSize > 0L && position >= knownSize) return -1
+        synchronized(lock) {
+            if (closed) return -1
+            if (openPosition != position) {
+                runCatching { dataSource.close() }
+                openPosition = -1L
+                val spec =
+                    DataSpec
+                        .Builder()
+                        .setUri(uri)
+                        .setKey(mediaId)
+                        .setPosition(position)
+                        .setLength(C.LENGTH_UNSET.toLong())
+                        .build()
+                val opened = runCatching { dataSource.open(spec) }.getOrNull() ?: return -1
+                if (opened == 0L) return -1
+                openPosition = position
+            }
+            val read = runCatching { dataSource.read(buffer, offset, size) }.getOrDefault(C.RESULT_END_OF_INPUT)
+            if (read == C.RESULT_END_OF_INPUT || read <= 0) return -1
+            openPosition += read
+            return read
+        }
+    }
+
+    override fun getSize(): Long = if (knownSize > 0L) knownSize else -1L
+
+    override fun close() {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            openPosition = -1L
+            runCatching { dataSource.close() }
+        }
+    }
+}
 
 /** MediaExtractor/MediaCodec decode into a compact mono signal used only for beat tracking. */
 internal class AndroidBeatAudioDecoder(private val context: Context) {
     suspend fun decode(input: AndroidBeatAnalysisInput): FloatArray {
         val extractor = MediaExtractor()
+        var customDataSource: MediaDataSource? = null
         var codec: MediaCodec? = null
         try {
-            setDataSource(extractor, input)
+            customDataSource = setDataSource(extractor, input)
             val trackIndex =
                 (0 until extractor.trackCount).firstOrNull { index ->
                     extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
@@ -117,14 +188,24 @@ internal class AndroidBeatAudioDecoder(private val context: Context) {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             extractor.release()
+            runCatching { customDataSource?.close() }
         }
     }
 
-    private fun setDataSource(extractor: MediaExtractor, input: AndroidBeatAnalysisInput) {
+    private fun setDataSource(
+        extractor: MediaExtractor,
+        input: AndroidBeatAnalysisInput,
+    ): MediaDataSource? {
+        input.dataSourceFactory?.let { factory ->
+            val dataSource = factory()
+            extractor.setDataSource(dataSource)
+            return dataSource
+        }
         when (input.uri.scheme?.lowercase()) {
             "content", "file", "android.resource" -> extractor.setDataSource(context, input.uri, input.requestHeaders)
             else -> extractor.setDataSource(input.uri.toString(), input.requestHeaders)
         }
+        return null
     }
 
     private companion object {

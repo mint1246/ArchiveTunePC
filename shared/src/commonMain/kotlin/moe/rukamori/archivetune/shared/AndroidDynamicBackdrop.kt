@@ -46,8 +46,8 @@ import io.ktor.client.request.get
 /** Android DynamicAppBackdrop uses a 128 px field and three radius-four box passes. */
 private const val BLUR_SIZE = 128
 
-/** Keep the ambient shader at 60 fps even on high-refresh desktop displays. */
-private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L
+/** Keep the ambient shader at 30 fps — visually identical for slow fluid drift while halving GPU shader power. */
+private const val BACKGROUND_FRAME_INTERVAL_NANOS = 1_000_000_000L / 30L
 
 /** The domain-warp SkSL source (exposed for the compile smoke test). */
 internal fun kawarpShaderSource(): String = """
@@ -196,12 +196,14 @@ internal fun AndroidDynamicBackdrop(
     artworkUri: String?,
     modifier: Modifier = Modifier,
     isPlaying: Boolean = true,
+    animationsDisabled: Boolean = false,
+    isVisible: Boolean = true,
     beatPulse: () -> Float = { 0f },
 ) {
     var effect by remember { mutableStateOf<RuntimeEffect?>(null) }
     var childShader by remember { mutableStateOf<Shader?>(null) }
     var time by remember { mutableFloatStateOf(0f) }
-    val playing by rememberUpdatedState(isPlaying)
+    val inBackground = LocalAppInBackground.current
 
     // Compile the shader once.
     LaunchedEffect(Unit) {
@@ -239,9 +241,10 @@ internal fun AndroidDynamicBackdrop(
         }
     }
 
-    // Advance the warp clock. Paused playback freezes the flow instead of burning
-    // a full-screen RuntimeShader rebuild every frame.
-    LaunchedEffect(Unit) {
+    // Advance the warp clock only when playing, animated, visible, and foregrounded.
+    // Returning early guarantees ZERO withFrameNanos callbacks when idle, occluded, or backgrounded.
+    LaunchedEffect(isPlaying, animationsDisabled, isVisible, inBackground) {
+        if (!isPlaying || animationsDisabled || !isVisible || inBackground) return@LaunchedEffect
         var lastRendered = 0L
         while (true) {
             withFrameNanos { now ->
@@ -249,11 +252,9 @@ internal fun AndroidDynamicBackdrop(
                     lastRendered = now
                     return@withFrameNanos
                 }
-
-                if (!playing) {
-                    lastRendered = now
-                } else if (now - lastRendered >= BACKGROUND_FRAME_INTERVAL_NANOS) {
-                    time += ((now - lastRendered) / 1e9f).toFloat()
+                val deltaNanos = now - lastRendered
+                if (deltaNanos >= BACKGROUND_FRAME_INTERVAL_NANOS) {
+                    time += deltaNanos / 1e9f
                     lastRendered = now
                 }
             }
@@ -263,14 +264,13 @@ internal fun AndroidDynamicBackdrop(
     Box(
         modifier
             .fillMaxSize()
-
             .drawBehind {
                 val e = effect
                 val child = childShader
                 if (e != null && child != null && size.width > 0 && size.height > 0) {
                     RuntimeShaderBuilder(e).use { builder ->
                         builder.uniform("time", time)
-                        builder.uniform("resolution", size.width.toFloat(), size.height.toFloat())
+                        builder.uniform("resolution", size.width, size.height)
                         builder.uniform("saturation", 4.25f)
                         builder.uniform("beatPulse", beatPulse().coerceIn(0f, 1f))
                         builder.child("content", child)

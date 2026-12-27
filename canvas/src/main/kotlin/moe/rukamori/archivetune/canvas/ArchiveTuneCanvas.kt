@@ -27,7 +27,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 object ArchiveTuneCanvas {
     private const val BASE_URL = "https://artwork.boidu.dev/"
-    private const val CACHE_TTL_MS = 60_000L
+    private const val CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+    private const val NEGATIVE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_CACHE_ENTRIES = 256
     private val client by lazy {
         HttpClient(OkHttp) {
             install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
@@ -40,7 +42,7 @@ object ArchiveTuneCanvas {
         }
     }
 
-    private data class CacheEntry(val artwork: CanvasArtwork, val expiresAtMs: Long)
+    private data class CacheEntry(val artwork: CanvasArtwork?, val expiresAtMs: Long)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
 
     suspend fun getBySongArtist(
@@ -112,10 +114,14 @@ object ArchiveTuneCanvas {
                 if (forceRefresh) header(HttpHeaders.CacheControl, "no-cache")
             }
             CanvasRequestPolicy.check(CanvasSource.BETTER_LYRICS)
-            if (response.status != HttpStatusCode.OK) return null
+            if (response.status != HttpStatusCode.OK) {
+                if (response.status.value in 400..499 && response.status != HttpStatusCode.TooManyRequests) {
+                    putCache(key, null, NEGATIVE_CACHE_TTL_MS)
+                }
+                return null
+            }
             val artwork = response.body<CanvasArtwork>().copy(source = CanvasSource.BETTER_LYRICS)
-            if (cache.size >= 128) cache.clear()
-            cache[key] = CacheEntry(artwork, System.currentTimeMillis() + CACHE_TTL_MS)
+            putCache(key, artwork, CACHE_TTL_MS)
             artwork
         } catch (error: CancellationException) {
             throw error
@@ -123,6 +129,15 @@ object ArchiveTuneCanvas {
             System.err.println("BetterLyrics canvas request failed: ${error.javaClass.simpleName}")
             null
         }
+    }
+
+    private fun putCache(key: String, artwork: CanvasArtwork?, ttlMs: Long) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        }
+        cache[key] = CacheEntry(artwork, now + ttlMs)
     }
 
     suspend fun isHealthy(): Boolean {

@@ -41,12 +41,44 @@ class AndroidSocialManager(
     val events: SharedFlow<SocialRealtimeEvent> = _events.asSharedFlow()
     private val lock = SocialSessionLock()
     private var closed = false
+    private var realtimeActive = true
     private var session: StoredSocialSession? = null
     private var realtimeJob: Job? = null
     @Volatile private var latestPresence = SocialPresence()
     @Volatile private var latestDevicePlayback = SocialDevicePlaybackState()
 
     private fun isClosed(): Boolean = lock.withLock { closed }
+    private fun isRealtimeActive(): Boolean = lock.withLock { !closed && realtimeActive }
+
+    fun setRealtimeActive(
+        active: Boolean,
+        refreshOnResume: Boolean = false,
+    ) {
+        val result = lock.withLock {
+            if (closed) {
+                null
+            } else {
+                val wasActive = realtimeActive
+                realtimeActive = active
+                val shouldStart = active && (session != null) && (!wasActive || realtimeJob?.isActive != true)
+                (wasActive != active) to (if (shouldStart) session?.token else null)
+            }
+        } ?: return
+        val (changed, tokenToStart) = result
+        if (!active) {
+            stopRealtime()
+            return
+        }
+        tokenToStart?.let(::startRealtime)
+        if (changed && refreshOnResume && session != null) {
+            scope.launch { refresh() }
+        }
+    }
+
+    fun pauseRealtime() = setRealtimeActive(active = false)
+
+    fun resumeRealtime(refreshOnResume: Boolean = true) =
+        setRealtimeActive(active = true, refreshOnResume = refreshOnResume)
 
     suspend fun restore() {
         if (isClosed()) return
@@ -239,13 +271,13 @@ class AndroidSocialManager(
 
     fun publishPresence(presence: SocialPresence) {
         latestPresence = presence
-        if (session == null || isClosed()) return
+        if (session == null || !isRealtimeActive()) return
         scope.launch { runCatching { realtime.publishPresence(presence) } }
     }
 
     fun publishDeviceState(playback: SocialDevicePlaybackState) {
         latestDevicePlayback = playback
-        if (session == null || isClosed()) return
+        if (session == null || !isRealtimeActive()) return
         scope.launch { runCatching { realtime.publishDeviceState(playback) } }
     }
 
@@ -335,14 +367,16 @@ class AndroidSocialManager(
         session = stored
         _state.update { it.copy(account = SocialAccountState.SignedIn(user), error = null) }
         refresh()
-        startRealtime(stored.token)
+        if (isRealtimeActive()) {
+            startRealtime(stored.token)
+        }
     }
 
     private fun startRealtime(token: String) {
         stopRealtime()
         realtimeJob = scope.launch {
             var retryDelay = 1_000L
-            while (!isClosed() && session?.token == token) {
+            while (isRealtimeActive() && session?.token == token) {
                 try {
                     realtime.connect(
                         token = token,
@@ -362,9 +396,9 @@ class AndroidSocialManager(
                 } catch (_: Throwable) {
                     // REST stays authoritative; reconnect below while the same session is active.
                 }
-                if (!isClosed() && session?.token == token) {
+                if (isRealtimeActive() && session?.token == token) {
                     delay(retryDelay)
-                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                    retryDelay = (retryDelay * 2).coerceAtMost(300_000L)
                 }
             }
         }

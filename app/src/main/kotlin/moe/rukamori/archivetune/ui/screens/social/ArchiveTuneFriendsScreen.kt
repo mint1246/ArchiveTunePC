@@ -68,6 +68,7 @@ import moe.rukamori.archivetune.social.SocialSharedQueue
 import moe.rukamori.archivetune.social.SocialSharedSong
 import moe.rukamori.archivetune.social.SocialStatisticsMedia
 import moe.rukamori.archivetune.social.SocialUser
+import moe.rukamori.archivetune.ui.utils.resize
 
 /**
  * Standalone Android social surface. The app navigation owner only needs to route to this composable;
@@ -357,7 +358,7 @@ private fun StatisticsMediaRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             media.artworkUrl?.takeIf(String::isNotBlank)?.let {
-                AsyncImage(model = it, contentDescription = null, modifier = Modifier.size(46.dp).clip(MaterialTheme.shapes.medium))
+                AsyncImage(model = it.resize(160, 160), contentDescription = null, modifier = Modifier.size(46.dp).clip(MaterialTheme.shapes.medium))
             }
             Column(Modifier.weight(1f)) {
                 Text(media.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -812,7 +813,7 @@ private fun SharedMediaCard(
     ) {
         artworkUrl?.takeIf(String::isNotBlank)?.let {
             AsyncImage(
-                model = it,
+                model = it.resize(160, 160),
                 contentDescription = null,
                 modifier = Modifier.size(50.dp).clip(MaterialTheme.shapes.medium),
             )
@@ -887,9 +888,10 @@ private fun SocialAvatar(
     user: SocialUser,
     modifier: Modifier = Modifier,
 ) {
-    if (!user.avatarUrl.isNullOrBlank()) {
+    val avatarUrl = user.avatarUrl?.takeIf { it.isNotBlank() }
+    if (avatarUrl != null) {
         AsyncImage(
-            model = user.avatarUrl,
+            model = avatarUrl.resize(160, 160),
             contentDescription = user.name,
             modifier = modifier.clip(CircleShape),
         )

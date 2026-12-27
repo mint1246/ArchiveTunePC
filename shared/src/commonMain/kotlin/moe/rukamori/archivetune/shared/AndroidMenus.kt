@@ -566,7 +566,7 @@ internal fun AndroidBrowseMenuSheet(
         MusicBrowseKind.ALBUM -> library?.savedAlbums?.any { it.id == item.id } == true
         MusicBrowseKind.ARTIST -> library?.savedArtists?.any { it.id == item.id } == true
         MusicBrowseKind.PLAYLIST -> library?.savedPlaylists?.any { it.id == item.id } == true
-        MusicBrowseKind.OTHER -> library?.savedPodcasts?.any { it.id == item.id } == true
+        MusicBrowseKind.PODCAST, MusicBrowseKind.OTHER -> library?.savedPodcasts?.any { it.id == item.id } == true
     }
     var showAddPlaylist by remember { mutableStateOf(false) }
     if (showAddPlaylist && tracks.isNotEmpty()) {

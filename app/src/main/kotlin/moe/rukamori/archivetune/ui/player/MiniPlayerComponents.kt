@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +75,7 @@ import androidx.media3.common.Player
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.EnableHapticFeedbackKey
 import moe.rukamori.archivetune.constants.MiniPlayerHeight
@@ -83,7 +85,7 @@ import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.playback.PlayerConnection
 import moe.rukamori.archivetune.social.toRemoteMediaMetadata
 import moe.rukamori.archivetune.together.isConnectedToSession
-import moe.rukamori.archivetune.utils.rememberLowDataModeActive
+import moe.rukamori.archivetune.ui.utils.resize
 import moe.rukamori.archivetune.utils.rememberPreference
 import kotlin.math.absoluteValue
 import kotlin.math.roundToInt
@@ -354,15 +356,18 @@ fun RowScope.MiniPlayerInfo(
 private fun MiniPlayerArtwork(
     mediaMetadata: MediaMetadata?,
     progress: () -> Float,
+    isPlaying: Boolean,
     isLoading: Boolean,
     colors: MiniPlayerContentColors,
     modifier: Modifier = Modifier,
 ) {
+    val isStarted = LocalIsActivityStarted.current
+    val waveActive = isPlaying && isStarted
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier.size(52.dp),
     ) {
-        if (isLoading) {
+        if (isLoading && isStarted) {
             CircularWavyProgressIndicator(
                 modifier = Modifier.fillMaxSize(),
                 color = colors.progress,
@@ -374,6 +379,8 @@ private fun MiniPlayerArtwork(
                 modifier = Modifier.fillMaxSize(),
                 color = colors.progress,
                 trackColor = colors.progressTrack,
+                amplitude = { if (waveActive) 1f else 0f },
+                waveSpeed = if (waveActive) WavyProgressIndicatorDefaults.CircularWavelength else 0.dp,
             )
         }
 
@@ -392,15 +399,8 @@ private fun MiniPlayerArtwork(
         ) {
             val baseThumbnailUrl = mediaMetadata?.thumbnailUrl
             if (baseThumbnailUrl != null) {
-                val thumbnailSwapState =
-                    rememberThumbnailSwapState(
-                        videoId = mediaMetadata.id,
-                        ytmUrl = baseThumbnailUrl,
-                        lowDataMode = rememberLowDataModeActive(),
-                        isMusicVideo = mediaMetadata.isMusicVideo,
-                    )
                 AsyncImage(
-                    model = thumbnailSwapState.displayUrl,
+                    model = baseThumbnailUrl.resize(160, 160),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -604,6 +604,7 @@ fun NewMiniPlayerContent(
         MiniPlayerArtwork(
             mediaMetadata = mediaMetadata,
             progress = progressProvider,
+            isPlaying = isPlaying,
             isLoading = isLoading,
             colors = colors,
         )

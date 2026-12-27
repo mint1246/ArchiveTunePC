@@ -7,22 +7,34 @@
 
 package moe.rukamori.archivetune.playback
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.android.scopes.ViewModelScoped
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.db.entities.FormatEntity
 import moe.rukamori.archivetune.db.entities.Song
 import moe.rukamori.archivetune.extensions.togglePlayPause
@@ -55,8 +67,9 @@ data class ImmersivePlaybackProgress(
 class ImmersivePlayerRepository @Inject constructor(
     @ApplicationContext context: Context,
 ) {
+    private val appContext = context.applicationContext
     private val connection = MutableStateFlow<PlayerConnection?>(null)
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     fun attach(playerConnection: PlayerConnection) {
         connection.value = playerConnection
@@ -116,18 +129,75 @@ class ImmersivePlayerRepository @Inject constructor(
             if (playerConnection == null) {
                 flowOf(ImmersivePlaybackProgress(0L, 0L, readVolumeFraction()))
             } else {
-                flow {
-                    while (currentCoroutineContext().isActive) {
-                        val player = playerConnection.player
+                callbackFlow {
+                    val player = playerConnection.player
+                    var cachedVolume = readVolumeFraction()
+
+                    fun sendSnapshot() {
                         val duration = player.duration.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L
-                        emit(
+                        trySend(
                             ImmersivePlaybackProgress(
                                 positionMs = player.currentPosition.coerceAtLeast(0L),
                                 durationMs = duration,
-                                volume = readVolumeFraction(),
+                                volume = cachedVolume,
                             ),
                         )
-                        delay(250L)
+                    }
+
+                    val volumeReceiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            if (intent?.action != VOLUME_CHANGED_ACTION) return
+                            cachedVolume = readVolumeFraction()
+                            sendSnapshot()
+                        }
+                    }
+                    runCatching {
+                        ContextCompat.registerReceiver(
+                            appContext,
+                            volumeReceiver,
+                            IntentFilter(VOLUME_CHANGED_ACTION),
+                            ContextCompat.RECEIVER_EXPORTED,
+                        )
+                    }
+
+                    val playerListener = object : Player.Listener {
+                        override fun onPositionDiscontinuity(
+                            oldPosition: Player.PositionInfo,
+                            newPosition: Player.PositionInfo,
+                            reason: Int,
+                        ) {
+                            sendSnapshot()
+                        }
+
+                        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                            sendSnapshot()
+                        }
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        player.addListener(playerListener)
+                        sendSnapshot()
+                    }
+
+                    val tickerJob = launch(Dispatchers.Main.immediate) {
+                        playerConnection.isPlaying.collectLatest { isPlaying ->
+                            sendSnapshot()
+                            if (!isPlaying) return@collectLatest
+                            while (isActive) {
+                                delay(250L)
+                                sendSnapshot()
+                            }
+                        }
+                    }
+
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    awaitClose {
+                        tickerJob.cancel()
+                        runCatching { appContext.unregisterReceiver(volumeReceiver) }
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            runCatching { player.removeListener(playerListener) }
+                        } else {
+                            mainHandler.post { runCatching { player.removeListener(playerListener) } }
+                        }
                     }
                 }
             }
@@ -174,6 +244,10 @@ class ImmersivePlayerRepository @Inject constructor(
         } else {
             0
         }
+
+    private companion object {
+        const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
+    }
 
     private data class TransportData(
         val playbackState: Int,

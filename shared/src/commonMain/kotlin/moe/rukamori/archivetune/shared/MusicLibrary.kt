@@ -160,7 +160,7 @@ class MusicLibrary(
 
     private val writer = serviceScope.launch {
         for (ignored in writeSignals) {
-            delay(150) // consolidate rapid user actions into one snapshot
+            delay(1_000) // consolidate rapid user actions into one snapshot
             try {
                 flush()
             } catch (cancelled: CancellationException) {
@@ -324,7 +324,7 @@ class MusicLibrary(
                 MusicBrowseKind.ALBUM -> previous.copy(savedAlbums = toggleList(previous.savedAlbums), revision = previous.revision + 1)
                 MusicBrowseKind.ARTIST -> previous.copy(savedArtists = toggleList(previous.savedArtists), revision = previous.revision + 1)
                 MusicBrowseKind.PLAYLIST -> previous.copy(savedPlaylists = toggleList(previous.savedPlaylists), revision = previous.revision + 1)
-                MusicBrowseKind.OTHER -> previous.copy(savedPodcasts = toggleList(previous.savedPodcasts), revision = previous.revision + 1)
+                MusicBrowseKind.PODCAST, MusicBrowseKind.OTHER -> previous.copy(savedPodcasts = toggleList(previous.savedPodcasts), revision = previous.revision + 1)
             }
         }
         writeSignals.trySend(Unit)
@@ -388,6 +388,7 @@ class MusicLibrary(
     fun recordCachedTrack(track: MusicTrack) {
         if (closing.value) return
         val clean = MusicLibraryJson.cleanTrack(track) ?: return
+        if (state.value.cachedTracks.firstOrNull()?.id == clean.id) return
         mutableState.update { previous ->
             previous.copy(
                 cachedTracks = (listOf(clean) + previous.cachedTracks.filterNot { it.id == clean.id }).take(200),
@@ -713,15 +714,28 @@ private object MusicLibraryJson {
     }
 
     private fun cleanArtwork(value: String?): String? {
-        val url = value ?: return null
-        if (url.length > MAX_ARTWORK_LENGTH || !url.startsWith("https://") ||
-            '?' in url || '#' in url
-        ) return null
-        // No playback hosts, expiring/signed query strings, arbitrary third-party URLs or userinfo.
-        val authority = url.removePrefix("https://").substringBefore('/')
+        val raw = value?.trim() ?: return null
+        val url = if (raw.startsWith("//")) "https:$raw" else raw
+        if (url.length > MAX_ARTWORK_LENGTH || !url.startsWith("https://") || '#' in url) return null
+        // No playback hosts, arbitrary third-party URLs or userinfo.
+        val authority = url.removePrefix("https://").substringBefore('/').substringBefore('?')
+        if ('@' in authority) return null
         val host = authority.lowercase()
-        if (host !in setOf("i.ytimg.com", "yt3.ggpht.com", "lh3.googleusercontent.com",
-                "yt3.googleusercontent.com")) return null
+        val allowedHost = host == "i.ytimg.com" || host.endsWith(".ytimg.com") ||
+            host == "yt3.ggpht.com" || host.endsWith(".ggpht.com") ||
+            host == "lh3.googleusercontent.com" || host == "yt3.googleusercontent.com" ||
+            host.endsWith(".googleusercontent.com")
+        if (!allowedHost) return null
+        val query = url.substringAfter('?', "")
+        if (query.isNotEmpty()) {
+            // Allow standard YouTube thumbnail crop/signature params (sqp, rs, etc.) while
+            // rejecting any URL carrying auth tokens or unusual secrets.
+            val forbiddenParams = setOf("token", "auth", "key", "cookie", "sig", "signature", "s")
+            val hasForbidden = query.split('&').any { pair ->
+                pair.substringBefore('=').lowercase() in forbiddenParams
+            }
+            if (hasForbidden) return null
+        }
         return url
     }
 
@@ -961,6 +975,9 @@ private object MusicLibraryJson {
             lyricsOffsetMs = (obj.long("lyricsOffsetMs") ?: d.lyricsOffsetMs).coerceIn(-5000L, 5000L),
             enableLrclib = obj.bool("enableLrclib") ?: d.enableLrclib,
             enableYouLyPlus = obj.bool("enableYouLyPlus") ?: d.enableYouLyPlus,
+            showLyricsPlayerControls = obj.bool("showLyricsPlayerControls") ?: d.showLyricsPlayerControls,
+            queueEditLock = obj.bool("queueEditLock") ?: d.queueEditLock,
+            autoLoadMore = obj.bool("autoLoadMore") ?: d.autoLoadMore,
             contentLanguage = obj.string("contentLanguage") ?: d.contentLanguage,
             contentCountry = obj.string("contentCountry") ?: d.contentCountry,
             hideExplicit = obj.bool("hideExplicit") ?: d.hideExplicit,
@@ -1023,6 +1040,9 @@ private object MusicLibraryJson {
         put("lyricsOffsetMs", s.lyricsOffsetMs)
         put("enableLrclib", s.enableLrclib)
         put("enableYouLyPlus", s.enableYouLyPlus)
+        put("showLyricsPlayerControls", s.showLyricsPlayerControls)
+        put("queueEditLock", s.queueEditLock)
+        put("autoLoadMore", s.autoLoadMore)
         put("contentLanguage", s.contentLanguage)
         put("contentCountry", s.contentCountry)
         put("hideExplicit", s.hideExplicit)

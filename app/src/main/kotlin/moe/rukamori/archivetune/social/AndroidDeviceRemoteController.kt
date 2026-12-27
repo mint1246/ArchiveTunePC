@@ -18,16 +18,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.extensions.metadata
 import moe.rukamori.archivetune.extensions.toMediaItem
@@ -112,6 +117,14 @@ class AndroidDeviceRemoteController(
     private val selectionLock = Any()
     private var selectionState = AndroidDeviceAutoSelectionState()
     private val playerConnectionFlow = MutableStateFlow<PlayerConnection?>(null)
+    private val isForeground = MutableStateFlow(true)
+    private val publishMutex = Mutex()
+    private var cachedQueueKey: QueueCacheKey? = null
+    private var cachedSharedQueue: SocialSharedQueue? = null
+
+    fun setForegroundState(foreground: Boolean) {
+        isForeground.value = foreground
+    }
 
     private val _selectedDeviceId = MutableStateFlow<String?>(null)
     val selectedDeviceId: StateFlow<String?> = _selectedDeviceId.asStateFlow()
@@ -425,15 +438,48 @@ class AndroidDeviceRemoteController(
         var lastPublished: SocialDevicePlaybackState? = null
         var lastPublishedAtMs = 0L
 
-        suspend fun maybePublish() {
-            val now = System.currentTimeMillis()
-            val candidate = readLocalPlaybackState(connection, now)
-            if (shouldPublishAndroidDeviceState(lastPublished, lastPublishedAtMs, candidate, now)) {
-                lastPublished = candidate
-                lastPublishedAtMs = now
-                social.publishDeviceState(candidate)
+        suspend fun maybePublish(forceHeartbeat: Boolean = false) {
+            if (social.state.value.account !is SocialAccountState.SignedIn) return
+            publishMutex.withLock {
+                val now = System.currentTimeMillis()
+                val candidate = readLocalPlaybackState(connection, now)
+                if (
+                    forceHeartbeat ||
+                    shouldPublishAndroidDeviceState(
+                        previous = lastPublished,
+                        previousPublishedAtMs = lastPublishedAtMs,
+                        current = candidate,
+                        nowMs = now,
+                        heartbeatIntervalMs = DEVICE_STATE_HEARTBEAT_INTERVAL_MS,
+                    )
+                ) {
+                    lastPublished = candidate
+                    lastPublishedAtMs = now
+                    social.publishDeviceState(candidate)
+                }
             }
         }
+
+        val seekTriggers = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        val playerListener = object : Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                seekTriggers.tryEmit(Unit)
+            }
+        }
+        withContext(Dispatchers.Main.immediate) {
+            connection.player.addListener(playerListener)
+        }
+
+        val signedInFlow = social.state
+            .map { it.account is SocialAccountState.SignedIn }
+            .distinctUntilChanged()
+        val hasOtherDevicesFlow = social.state
+            .map { state -> state.devices.size > 1 }
+            .distinctUntilChanged()
 
         val stateTrigger = combine(
             connection.mediaMetadata,
@@ -449,16 +495,54 @@ class AndroidDeviceRemoteController(
         ) { _, _, _ -> Unit }
 
         val collectJob = scope.launch {
-            combine(stateTrigger, queueTrigger) { _, _ -> Unit }.collect { maybePublish() }
+            signedInFlow.collectLatest { signedIn ->
+                if (!signedIn) {
+                    lastPublished = null
+                    lastPublishedAtMs = 0L
+                    return@collectLatest
+                }
+                val stateAndQueueJob = launch {
+                    combine(stateTrigger, queueTrigger) { _, _ -> Unit }.collect { maybePublish() }
+                }
+                val seekJob = launch {
+                    seekTriggers.collect { maybePublish() }
+                }
+                val otherDeviceJob = launch {
+                    hasOtherDevicesFlow.collect { hasOthers ->
+                        if (hasOthers) maybePublish()
+                    }
+                }
+                try {
+                    maybePublish()
+                    // Periodic heartbeat ONLY when signed in, actively playing, AND another device is online.
+                    combine(
+                        connection.isPlaying,
+                        hasOtherDevicesFlow,
+                        isForeground,
+                    ) { playing, hasOthers, foreground ->
+                        Triple(playing, hasOthers, foreground)
+                    }.distinctUntilChanged().collectLatest { (playing, hasOthers, foreground) ->
+                        if (foreground) maybePublish()
+                        if (!playing || !hasOthers) return@collectLatest
+                        while (isActive) {
+                            delay(DEVICE_STATE_HEARTBEAT_INTERVAL_MS)
+                            maybePublish()
+                        }
+                    }
+                } finally {
+                    stateAndQueueJob.cancel()
+                    seekJob.cancel()
+                    otherDeviceJob.cancel()
+                }
+            }
         }
         try {
-            maybePublish()
-            while (scope.isActive) {
-                delay(1_000L)
-                maybePublish()
-            }
+            collectJob.join()
         } finally {
             collectJob.cancel()
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { connection.player.removeListener(playerListener) }
+            }
         }
     }
 
@@ -474,12 +558,24 @@ class AndroidDeviceRemoteController(
             metadata != null && metadata.duration > 0 -> metadata.duration * 1_000L
             else -> 0L
         }
-        val syncedQueue = buildSocialSharedQueue(
-            title = connection.queueTitle.value,
-            metadata = connection.queueWindows.value.map { it.mediaItem.metadata },
-            currentIndex = connection.currentWindowIndex.value,
-            maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS,
-        )
+        val windows = connection.queueWindows.value
+        val currentIdx = connection.currentWindowIndex.value
+        val queueTitle = connection.queueTitle.value
+        val windowIds = windows.map { it.mediaItem.metadata?.id ?: it.mediaItem.mediaId }
+        val key = QueueCacheKey(windowIds, currentIdx, queueTitle)
+        val syncedQueue = if (key == cachedQueueKey) {
+            cachedSharedQueue
+        } else {
+            buildSocialSharedQueue(
+                title = queueTitle,
+                metadata = windows.map { it.mediaItem.metadata },
+                currentIndex = currentIdx,
+                maxSongs = MAX_DEVICE_SYNC_QUEUE_SONGS,
+            ).also {
+                cachedQueueKey = key
+                cachedSharedQueue = it
+            }
+        }
         SocialDevicePlaybackState(
             isPlaying = connection.isPlaying.value,
             songId = shareable?.id ?: metadata?.id,
@@ -497,6 +593,12 @@ class AndroidDeviceRemoteController(
             updatedAt = nowMs,
         )
     }
+
+    private data class QueueCacheKey(
+        val windowIds: List<String>,
+        val currentWindowIndex: Int,
+        val queueTitle: String?,
+    )
 
     private suspend fun observeIncomingCommands() {
         social.events
@@ -687,11 +789,14 @@ fun SocialDeviceRepeatMode?.toAndroidPlayerRepeatMode(): Int = when (this) {
     else -> Player.REPEAT_MODE_OFF
 }
 
+private const val DEVICE_STATE_HEARTBEAT_INTERVAL_MS = 45_000L
+
 internal fun shouldPublishAndroidDeviceState(
     previous: SocialDevicePlaybackState?,
     previousPublishedAtMs: Long,
     current: SocialDevicePlaybackState,
     nowMs: Long,
+    heartbeatIntervalMs: Long = 15_000L,
 ): Boolean {
     if (previous == null) return true
     if (previous.isPlaying != current.isPlaying) return true
@@ -713,7 +818,7 @@ internal fun shouldPublishAndroidDeviceState(
     if (current.isPlaying) {
         val expectedPos = previous.positionMs + elapsed
         if (abs(current.positionMs - expectedPos) >= 1_800L) return true
-        if (elapsed >= 15_000L) return true
+        if (elapsed >= heartbeatIntervalMs) return true
     } else if (abs(current.positionMs - previous.positionMs) >= 1_000L) {
         return true
     }

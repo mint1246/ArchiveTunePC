@@ -7,8 +7,14 @@
 
 package moe.rukamori.archivetune.playback
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
@@ -56,8 +62,35 @@ internal class MusicServiceWidgetUpdater(
     private val loadWidgetInsights: LoadWidgetInsightsUseCase,
 ) {
     private val widgetManager = GlanceAppWidgetManager(service)
+    private val powerManager = service.getSystemService(PowerManager::class.java)
+    private val dominantColorLock = Any()
+    private val dominantColorCache =
+        object : LinkedHashMap<String, Int>(MAX_DOMINANT_COLOR_CACHE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>): Boolean =
+                size > MAX_DOMINANT_COLOR_CACHE
+        }
     private var stateJob: Job? = null
     private var progressJob: Job? = null
+    private var screenReceiverRegistered = false
+    private val screenStateReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context?,
+                intent: Intent?,
+            ) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        progressJob?.cancel()
+                        progressJob = null
+                    }
+
+                    Intent.ACTION_SCREEN_ON -> {
+                        update()
+                        updateProgressTracking()
+                    }
+                }
+            }
+        }
 
     fun update() {
         stateJob?.cancel()
@@ -69,20 +102,60 @@ internal class MusicServiceWidgetUpdater(
 
     fun updateProgressTracking() {
         progressJob?.cancel()
+        progressJob = null
         if (player.isPlaying && player.duration > 0) {
+            ensureScreenReceiverRegistered()
+            if (powerManager?.isInteractive == false) return
             progressJob =
                 scope.launch(SilentHandler) {
                     val installedTargets = findInstalledTargets(progressWidgets)
-                    if (installedTargets.isEmpty()) return@launch
+                    if (installedTargets.isEmpty()) {
+                        unregisterScreenReceiver()
+                        return@launch
+                    }
 
                     while (isActive && player.isPlaying) {
                         delay(WIDGET_PROGRESS_UPDATE_INTERVAL_MILLIS)
-                        if (player.isPlaying) {
+                        if (player.isPlaying && powerManager?.isInteractive != false) {
                             updateProgress(installedTargets, player.playbackProgress())
                         }
                     }
                 }
+        } else {
+            unregisterScreenReceiver()
         }
+    }
+
+    fun release() {
+        stateJob?.cancel()
+        stateJob = null
+        progressJob?.cancel()
+        progressJob = null
+        unregisterScreenReceiver()
+    }
+
+    private fun ensureScreenReceiverRegistered() {
+        if (screenReceiverRegistered) return
+        val filter =
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+        runCatching {
+            ContextCompat.registerReceiver(
+                service,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        runCatching { service.unregisterReceiver(screenStateReceiver) }
     }
 
     private suspend fun pushState() {
@@ -250,7 +323,12 @@ internal class MusicServiceWidgetUpdater(
                     service.contentResolver.openInputStream(uri)?.use { src ->
                         dest.outputStream().use { dst -> src.copyTo(dst) }
                     }
-                    if (dest.exists() && dest.length() > 0) dest else null
+                    if (dest.exists() && dest.length() > 0) {
+                        pruneStaleWidgetArtwork(dest)
+                        dest
+                    } else {
+                        null
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
@@ -274,7 +352,12 @@ internal class MusicServiceWidgetUpdater(
                         dest.outputStream().use { out ->
                             bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
                         }
-                        if (dest.exists() && dest.length() > 0) dest else null
+                        if (dest.exists() && dest.length() > 0) {
+                            pruneStaleWidgetArtwork(dest)
+                            dest
+                        } else {
+                            null
+                        }
                     } else {
                         null
                     }
@@ -288,14 +371,41 @@ internal class MusicServiceWidgetUpdater(
             null
         }
 
+    private fun pruneStaleWidgetArtwork(keepFile: File) {
+        runCatching {
+            val cachedFiles =
+                service.cacheDir
+                    .listFiles { file ->
+                        file.isFile &&
+                            file.name.startsWith("widget_art_") &&
+                            file.name.endsWith(".jpg") &&
+                            file.name != keepFile.name
+                    }?.sortedByDescending { it.lastModified() }
+                    ?: return
+            val maxOthers = (MAX_CACHED_WIDGET_ART_FILES - 1).coerceAtLeast(0)
+            cachedFiles.drop(maxOthers).forEach { stale ->
+                runCatching { stale.delete() }
+            }
+        }
+    }
+
     private suspend fun extractDominantColor(file: File): Int? =
         withContext(Dispatchers.Default) {
+            val cacheKey = "${file.name}:${file.lastModified()}"
+            synchronized(dominantColorLock) {
+                dominantColorCache[cacheKey]
+            }?.let { return@withContext it }
             try {
                 val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: return@withContext null
                 val palette = Palette.from(bitmap).generate()
-                palette.getDarkVibrantColor(
-                    palette.getDominantColor(android.graphics.Color.DKGRAY),
-                )
+                val color =
+                    palette.getDarkVibrantColor(
+                        palette.getDominantColor(android.graphics.Color.DKGRAY),
+                    )
+                synchronized(dominantColorLock) {
+                    dominantColorCache[cacheKey] = color
+                }
+                color
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -330,6 +440,8 @@ internal class MusicServiceWidgetUpdater(
 
     private companion object {
         const val WIDGET_PROGRESS_UPDATE_INTERVAL_MILLIS = 30_000L
+        const val MAX_CACHED_WIDGET_ART_FILES = 5
+        const val MAX_DOMINANT_COLOR_CACHE = 32
 
         val playbackWidgets =
             listOf(

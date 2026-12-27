@@ -95,12 +95,26 @@ data class ResolvedAudio(
     override fun toString(): String = "ResolvedAudio(trackId=$trackId, mimeType=$mimeType)"
 }
 
+data class MusicSearchSuggestions(
+    val queries: List<String> = emptyList(),
+    val items: List<MusicCatalogItem> = emptyList(),
+)
+
+data class MusicSearchPage(
+    val items: List<MusicCatalogItem> = emptyList(),
+    val continuation: String? = null,
+)
+
 interface MusicCatalog : AutoCloseable {
     suspend fun searchItems(query: String, params: String?): List<MusicCatalogItem> = searchItems(query)
     suspend fun searchItems(query: String): List<MusicCatalogItem> = search(query).map { MusicCatalogItem.Track(it) }
+    suspend fun searchItemsPage(query: String, params: String?, continuation: String? = null): MusicSearchPage =
+        if (continuation == null) MusicSearchPage(searchItems(query, params), null) else MusicSearchPage()
     suspend fun searchSections(query: String): List<MusicSearchSection> =
         searchItems(query, null).takeIf { it.isNotEmpty() }?.let { listOf(MusicSearchSection("Results", it)) }.orEmpty()
     suspend fun searchSuggestions(query: String): List<String> = emptyList()
+    suspend fun searchSuggestionsRich(query: String): MusicSearchSuggestions =
+        MusicSearchSuggestions(queries = searchSuggestions(query))
     suspend fun radioQueue(clicked: MusicTrack): MusicRadioQueue = MusicRadioQueue(listOf(clicked))
     suspend fun discovery(): MusicDiscovery = MusicDiscovery()
     suspend fun moodArtwork(mood: MusicMood): String? = mood.artworkUrl

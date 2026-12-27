@@ -65,6 +65,7 @@ class DriveBackupScheduler @Inject constructor(@ApplicationContext context: Cont
     private fun constraints(settings: DriveBackupSettings) = Constraints.Builder()
         .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
         .setRequiresStorageNotLow(true)
+        .setRequiresBatteryNotLow(true)
         .build()
 
     companion object {

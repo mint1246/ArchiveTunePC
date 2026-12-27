@@ -89,7 +89,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
-import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
+import moe.rukamori.archivetune.audio.LocalAndroidBeatPulse
 import moe.rukamori.archivetune.canvas.CanvasVideo
 import moe.rukamori.archivetune.constants.BackdropBlurAmountKey
 import moe.rukamori.archivetune.constants.BackdropEnabledKey
@@ -145,8 +145,7 @@ fun Thumbnail(
         activeRemoteDevice?.toRemoteMediaMetadata() ?: localMediaMetadata
     }
     val isPlaying = activeRemoteDevice?.playback?.isPlaying ?: localIsPlaying
-    val beatPulse = rememberPlayerBeatPulse(isPlaying)
-    val beatScale = 1f + 0.030f * beatPulse
+    val beatPulseState = LocalAndroidBeatPulse.current
     val queueTitle = if (isRemoteControlActive) {
         activeRemoteDevice.playback.queue?.title?.takeIf(String::isNotBlank) ?: activeRemoteDevice.name
     } else {
@@ -496,6 +495,7 @@ fun Thumbnail(
                                     Modifier
                                         .size(containerMaxWidth - (PlayerHorizontalPadding * 2))
                                         .graphicsLayer {
+                                            val beatScale = 1f + 0.030f * beatPulseState.value
                                             scaleX = beatScale
                                             scaleY = beatScale
                                         }

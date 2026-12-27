@@ -55,6 +55,8 @@ object AppleMusicProvider {
 
     private const val AMP_BASE_URL = "https://amp-api.music.apple.com"
     private const val CACHE_TTL_MS = 1000L * 60 * 60 * 24 // 24 hours
+    private const val MAX_CACHE_ENTRIES = 256
+    private const val MAX_ALBUM_DETAIL_LOOKUPS = 3
 
     // ── Networking ───────────────────────────────────────────────────────────────────
 
@@ -143,6 +145,15 @@ object AppleMusicProvider {
 
     // ── Public API ───────────────────────────────────────────────────────────────────
 
+    private fun putCache(key: String, value: CanvasArtwork?) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        }
+        cache[key] = CacheEntry(value, now + CACHE_TTL_MS)
+    }
+
     suspend fun getByAlbumArtist(
         album: String,
         artist: String,
@@ -152,9 +163,8 @@ object AppleMusicProvider {
         Log.d("getByAlbumArtist: album='$album', artist='$artist'")
         val key = cacheKey("sa", album, artist, storefront)
         cache[key]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { return it.value }
-        val result = searchAndFetchMotion(album, artist, album, storefront, "albums")
-        if (cache.size >= 128) cache.clear()
-        if (result != null) cache[key] = CacheEntry(result, System.currentTimeMillis() + CACHE_TTL_MS)
+        val (result, cacheable) = searchAndFetchMotion(album, artist, album, storefront, "albums")
+        if (cacheable) putCache(key, result)
         return result
     }
 
@@ -172,9 +182,8 @@ object AppleMusicProvider {
         } else {
             cache[key]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { return it.value }
         }
-        val result = searchAndFetchMotion(song, artist, album, storefront, "songs", forceRefresh)
-        if (cache.size >= 128) cache.clear()
-        if (result != null) cache[key] = CacheEntry(result, System.currentTimeMillis() + CACHE_TTL_MS)
+        val (result, cacheable) = searchAndFetchMotion(song, artist, album, storefront, "songs", forceRefresh)
+        if (cacheable) putCache(key, result)
         return result
     }
 
@@ -186,7 +195,7 @@ object AppleMusicProvider {
         val key = cacheKey("id", albumId, storefront)
         cache[key]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { return it.value }
         val result = fetchMotionArtwork(albumId, storefront, null)
-        cache[key] = CacheEntry(result, System.currentTimeMillis() + CACHE_TTL_MS)
+        putCache(key, result)
         return result
     }
 
@@ -203,7 +212,7 @@ object AppleMusicProvider {
         storefront: String,
         type: String, // "albums" or "songs"
         forceRefresh: Boolean = false,
-    ): CanvasArtwork? {
+    ): Pair<CanvasArtwork?, Boolean> {
         CanvasRequestPolicy.check(CanvasSource.APPLE_MUSIC)
         return runCatching {
             Log.d("searching for $type: $term (album: $album) in $storefront")
@@ -225,7 +234,7 @@ object AppleMusicProvider {
                 }
             if (response.status != HttpStatusCode.OK) {
                 Log.w("search failed with status ${response.status}")
-                return@runCatching null
+                return@runCatching null to false
             }
 
             val root = response.body<JsonObject>()
@@ -236,21 +245,18 @@ object AppleMusicProvider {
                     ?.jsonObject
                     ?.get("data")
                     ?.jsonArray
-                    ?: return@runCatching null
+                    ?: return@runCatching null to true
 
             val scoredResults =
                 results
                     .mapNotNull { scoreAndFilterItem(it.jsonObject, term, artist, album) }
+                    .filter { it.first >= 12 }
                     .sortedByDescending { it.first }
+                    .take(MAX_ALBUM_DETAIL_LOOKUPS)
 
-            Log.d("Found ${scoredResults.size} scored results for term '$term'")
+            Log.d("Found ${scoredResults.size} top scored results for term '$term'")
 
-            for ((score, obj) in scoredResults) {
-                if (score < 12) {
-                    Log.d("skipping result with low score: $score")
-                    continue
-                }
-
+            for ((_, obj) in scoredResults) {
                 val attributes = obj["attributes"]?.jsonObject ?: continue
                 val resultName = attributes["name"]?.jsonPrimitive?.contentOrNull ?: ""
                 val resultArtistName = attributes["artistName"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -281,7 +287,7 @@ object AppleMusicProvider {
                             albumName = resolvedAlbumName,
                             animated = videoUrls.animated,
                             animatedVertical = videoUrls.animatedVertical,
-                        )
+                        ) to true
                     }
                 }
 
@@ -295,14 +301,14 @@ object AppleMusicProvider {
                         artistOverride = if (itemType == "songs") resultArtistName else null,
                         forceRefresh = forceRefresh,
                     )
-                if (fetched != null) return@runCatching fetched
+                if (fetched != null) return@runCatching fetched to true
             }
             Log.d("no canvas found in resolution/lookup for $term after ${scoredResults.size} results")
-            null
+            null to true
         }.onFailure {
             if (it is CancellationException) throw it
             Log.e(it, "error in searchAndFetchMotion for $term")
-        }.getOrNull()
+        }.getOrElse { null to false }
     }
 
     private suspend fun fetchMotionArtwork(

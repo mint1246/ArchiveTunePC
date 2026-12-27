@@ -357,8 +357,8 @@ class GatewayClient {
         val capabilities = GatewayCapabilitiesFlags.FLAGS
         val intents = IntentsFlags.FLAGS
 
-        val capsBitfield = capabilities.values.reduce { a, b -> a or b }
-        val intentsBitfield = intents.values.reduce { a, b -> a or b }
+        val capsBitfield = capabilities.values.fold(0) { a, b -> a or b }
+        val intentsBitfield = intents.values.fold(0) { a, b -> a or b }
 
         val d = JSONObject()
         d.put("capabilities", capsBitfield)

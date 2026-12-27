@@ -8,6 +8,9 @@
 
 package moe.rukamori.archivetune.shared
 
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.annotation.ExperimentalCoilApi
 import kotlinx.cinterop.cValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -18,29 +21,37 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import platform.AVFoundation.AVMetadataCommonKeyArtist
+import platform.AVFoundation.AVMetadataCommonKeyTitle
+import platform.AVFoundation.AVMetadataItem
+import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.commonKey
+import platform.AVFoundation.commonMetadata
+import platform.AVFoundation.stringValue
 import platform.CoreGraphics.CGPointMake
 import platform.CoreGraphics.CGRect
 import platform.CoreGraphics.CGRectMake
 import platform.CoreGraphics.CGSizeMake
+import platform.CoreMedia.CMTimeGetSeconds
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSCachesDirectory
 import platform.Foundation.NSData
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSFileSize
 import platform.Foundation.NSHTTPCookie
+import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSNumber
 import platform.Foundation.NSString
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLRequest
 import platform.Foundation.NSURLSession
-import platform.Foundation.dataTaskWithURL
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUUID
 import platform.Foundation.NSUserDomainMask
 import platform.Foundation.dataWithContentsOfURL
-import platform.Foundation.create
+import platform.Foundation.downloadTaskWithRequest
+import platform.Foundation.setValue
 import platform.Foundation.stringWithContentsOfFile
-import platform.Foundation.writeToFile
 import platform.UIKit.*
 import platform.UniformTypeIdentifiers.UTTypeAudio
 import platform.UniformTypeIdentifiers.UTTypeJSON
@@ -65,6 +76,8 @@ internal class IosPlatformBridge : MusicPlatformBridge {
     override val canSignInYouTube: Boolean = true
     override val canBackupRestore: Boolean = true
     private var retainedDelegate: NSObject? = null
+    private var keepScreenAwakeRequested: Boolean = false
+    private var appInBackground: Boolean = false
 
     private fun appSupportSubdir(name: String): String {
         val fm = NSFileManager.defaultManager
@@ -85,7 +98,14 @@ internal class IosPlatformBridge : MusicPlatformBridge {
     }
 
     private fun topPresenter(): UIViewController? {
-        val root = UIApplication.sharedApplication.keyWindow?.rootViewController ?: return null
+        val sceneRoot = UIApplication.sharedApplication.connectedScenes
+            .mapNotNull { it as? UIWindowScene }
+            .sortedByDescending { it.activationState == UISceneActivationStateForegroundActive }
+            .firstNotNullOfOrNull { scene ->
+                val windows = scene.windows.mapNotNull { it as? UIWindow }
+                (windows.firstOrNull { it.isKeyWindow() } ?: windows.firstOrNull())?.rootViewController
+            }
+        val root = sceneRoot ?: UIApplication.sharedApplication.keyWindow?.rootViewController ?: return null
         var presenter: UIViewController = root
         while (presenter.presentedViewController != null) {
             presenter = presenter.presentedViewController!!
@@ -117,7 +137,15 @@ internal class IosPlatformBridge : MusicPlatformBridge {
 
     override fun setKeepScreenAwake(enabled: Boolean) {
         dispatch_async(dispatch_get_main_queue()) {
-            UIApplication.sharedApplication.idleTimerDisabled = enabled
+            keepScreenAwakeRequested = enabled
+            UIApplication.sharedApplication.idleTimerDisabled = enabled && !appInBackground
+        }
+    }
+
+    fun onAppForegroundChanged(inBackground: Boolean) {
+        dispatch_async(dispatch_get_main_queue()) {
+            appInBackground = inBackground
+            UIApplication.sharedApplication.idleTimerDisabled = keepScreenAwakeRequested && !inBackground
         }
     }
 
@@ -126,6 +154,13 @@ internal class IosPlatformBridge : MusicPlatformBridge {
         source: ResolvedAudio,
         onProgress: (Float) -> Unit,
     ): Result<Pair<String, Long>> = withContext(Dispatchers.Default) {
+        if (source.mimeType.contains("mpegurl", ignoreCase = true) ||
+            source.url.contains(".m3u8", ignoreCase = true)
+        ) {
+            return@withContext Result.failure(
+                IllegalStateException("HLS streams cannot be saved directly for offline playback."),
+            )
+        }
         val url = NSURL(string = source.url)
             ?: return@withContext Result.failure(IllegalArgumentException("Invalid download URL"))
         val safeId = trackId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(64).ifBlank { "track" }
@@ -136,29 +171,44 @@ internal class IosPlatformBridge : MusicPlatformBridge {
             else -> "m4a"
         }
         val targetPath = "${appSupportSubdir("downloads")}/$safeId.$ext"
+        val request = NSMutableURLRequest(uRL = url).apply {
+            source.headers.forEach { (k, v) -> setValue(v, forHTTPHeaderField = k) }
+        }
         onProgress(0.15f)
-        val dataResult = suspendCancellableCoroutine<Result<NSData>> { cont ->
-            val task = NSURLSession.sharedSession.dataTaskWithURL(
-                url = url,
-                completionHandler = { data, _, error ->
-                    if (!cont.isActive) return@dataTaskWithURL
-                    if (error != null || data == null || data.length.toLong() <= 0L) {
+        val movedSize = suspendCancellableCoroutine<Result<Long>> { cont ->
+            val task = NSURLSession.sharedSession.downloadTaskWithRequest(
+                request = request,
+                completionHandler = { tempUrl, _, error ->
+                    if (!cont.isActive) return@downloadTaskWithRequest
+                    val tempPath = tempUrl?.path
+                    if (error != null || tempPath.isNullOrBlank()) {
                         cont.resume(Result.failure(IllegalStateException("Download failed")))
+                        return@downloadTaskWithRequest
+                    }
+                    val fm = NSFileManager.defaultManager
+                    fm.removeItemAtPath(targetPath, error = null)
+                    val moved = fm.moveItemAtPath(tempPath, toPath = targetPath, error = null)
+                    if (!moved) {
+                        cont.resume(Result.failure(IllegalStateException("Could not save downloaded file")))
+                        return@downloadTaskWithRequest
+                    }
+                    val attrs = fm.attributesOfItemAtPath(targetPath, error = null)
+                    val size = (attrs?.get(NSFileSize) as? NSNumber)?.longLongValue ?: 0L
+                    if (size <= 0L) {
+                        fm.removeItemAtPath(targetPath, error = null)
+                        cont.resume(Result.failure(IllegalStateException("Downloaded file was empty")))
                     } else {
-                        cont.resume(Result.success(data))
+                        cont.resume(Result.success(size))
                     }
                 },
             )
             cont.invokeOnCancellation { task.cancel() }
             task.resume()
         }
-        val data = dataResult.getOrElse { return@withContext Result.failure(it) }
-        onProgress(0.85f)
-        val ok = data.writeToFile(targetPath, atomically = true)
-        if (!ok) return@withContext Result.failure(IllegalStateException("Could not save downloaded file"))
+        val sizeBytes = movedSize.getOrElse { return@withContext Result.failure(it) }
         onProgress(1f)
         val fileUrl = NSURL.fileURLWithPath(targetPath).absoluteString ?: "file://$targetPath"
-        Result.success(fileUrl to data.length.toLong())
+        Result.success(fileUrl to sizeBytes)
     }
 
     override fun deleteLocalFile(fileUrl: String) {
@@ -195,11 +245,19 @@ internal class IosPlatformBridge : MusicPlatformBridge {
                         fm.removeItemAtPath(dstPath, error = null)
                         val copied = fm.copyItemAtPath(srcPath, toPath = dstPath, error = null)
                         if (!copied) return@mapNotNull null
-                        val fileUrl = NSURL.fileURLWithPath(dstPath).absoluteString ?: "file://$dstPath"
+                        val dstUrl = NSURL.fileURLWithPath(dstPath)
+                        val fileUrl = dstUrl.absoluteString ?: "file://$dstPath"
+                        val asset = AVURLAsset(uRL = dstUrl, options = null)
+                        val durationSec = CMTimeGetSeconds(asset.duration)
+                        val durationMs = if (durationSec.isFinite() && durationSec > 0.0) (durationSec * 1000.0).toLong() else null
+                        val common = asset.commonMetadata.mapNotNull { it as? AVMetadataItem }
+                        val tagTitle = common.firstOrNull { it.commonKey == AVMetadataCommonKeyTitle }?.stringValue?.trim()?.takeIf(String::isNotEmpty)
+                        val tagArtist = common.firstOrNull { it.commonKey == AVMetadataCommonKeyArtist }?.stringValue?.trim()?.takeIf(String::isNotEmpty)
                         MusicTrack(
                             id = id,
-                            title = title,
-                            artist = "Local File",
+                            title = tagTitle ?: title,
+                            artist = tagArtist ?: "Local File",
+                            durationMs = durationMs,
                             localFilePath = fileUrl,
                         )
                     }
@@ -362,7 +420,11 @@ internal class IosPlatformBridge : MusicPlatformBridge {
         imageCacheBytes = directorySizeBytes(cachesSubdir("coil3_disk_cache")),
     )
 
+    @OptIn(ExperimentalCoilApi::class)
     override fun clearImageCache() {
+        val loader = SingletonImageLoader.get(PlatformContext.INSTANCE)
+        loader.memoryCache?.clear()
+        loader.diskCache?.clear()
         clearDirectory(cachesSubdir("coil3_disk_cache"))
     }
 

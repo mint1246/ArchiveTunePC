@@ -137,6 +137,8 @@ import moe.rukamori.archivetune.statistics.wrapped.WrappedPeriod
 import moe.rukamori.archivetune.statistics.wrapped.WrappedReceiptLine
 import moe.rukamori.archivetune.statistics.wrapped.WrappedReport
 import moe.rukamori.archivetune.statistics.wrapped.WrappedSlideKind
+import moe.rukamori.archivetune.LocalAnimationsDisabled
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.statistics.wrapped.WrappedStoryTheme
 import moe.rukamori.archivetune.viewmodels.YearInMusicUiState
 import moe.rukamori.archivetune.viewmodels.YearInMusicViewModel
@@ -155,13 +157,23 @@ fun AndroidWrappedLaunchBanner(
     onOpenWrapped: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val infinite = rememberInfiniteTransition(label = "androidWrappedBanner")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(9_000, easing = LinearEasing), RepeatMode.Restart),
-        label = "androidBannerPhase",
-    )
+    val isStarted = LocalIsActivityStarted.current
+    val animationsDisabled = LocalAnimationsDisabled.current
+    val animate = isStarted && !animationsDisabled
+    val phase =
+        if (animate) {
+            val infinite = rememberInfiniteTransition(label = "androidWrappedBanner")
+            val animatedPhase by infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * PI).toFloat(),
+                animationSpec = infiniteRepeatable(tween(9_000, easing = LinearEasing), RepeatMode.Restart),
+                label = "androidBannerPhase",
+            )
+            animatedPhase
+        } else {
+            0f
+        }
+    val contourPath = remember { Path() }
 
     Surface(
         onClick = onOpenWrapped,
@@ -185,18 +197,18 @@ fun AndroidWrappedLaunchBanner(
                 val cy = size.height * 0.45f
                 for (ring in 1..5) {
                     val baseR = 28f + ring * 26f
-                    val path = Path()
+                    contourPath.reset()
                     val steps = 40
                     for (i in 0..steps) {
                         val theta = (i.toFloat() / steps) * 2f * PI.toFloat()
                         val wobble = sin(theta * 3f + phase + ring * 0.5f) * 8f
                         val x = cx + cos(theta) * (baseR + wobble)
                         val y = cy + sin(theta) * (baseR * 0.72f + wobble)
-                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        if (i == 0) contourPath.moveTo(x, y) else contourPath.lineTo(x, y)
                     }
-                    path.close()
+                    contourPath.close()
                     drawPath(
-                        path = path,
+                        path = contourPath,
                         color = if (ring % 2 == 0) Color(0x401ED760) else Color(0x45FF2D78),
                         style = Stroke(width = 1.6f),
                     )
@@ -353,9 +365,10 @@ private fun AndroidWrappedStoryScreen(
     val topSongId = report.topSong?.id
     val isSoundtrackPlaying = topSongId != null && playingMedia?.id == topSongId && isPlaying
 
+    val isStarted = LocalIsActivityStarted.current
     val quizBlocking = currentSlide == WrappedSlideKind.TOP_SONG_QUIZ && quizChoiceId == null
     val timerPaused =
-        isManuallyPaused || isHolding || showReceiptsSheet || showPostStorySheet || quizBlocking || !report.hasData || safeIndex == slides.lastIndex
+        !isStarted || isManuallyPaused || isHolding || showReceiptsSheet || showPostStorySheet || quizBlocking || !report.hasData || safeIndex == slides.lastIndex
 
     LaunchedEffect(safeIndex, timerPaused, report.period) {
         if (safeIndex == slides.lastIndex) {
@@ -696,19 +709,32 @@ private fun AndroidTopographicBackdrop(
     isAudioActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val infinite = rememberInfiniteTransition(label = "androidTopo")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(13_000, easing = LinearEasing), RepeatMode.Restart),
-        label = "androidTopoPhase",
-    )
-    val pulse by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isAudioActive) 1f else 0.25f,
-        animationSpec = infiniteRepeatable(tween(1_100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "androidAudioPulse",
-    )
+    val isStarted = LocalIsActivityStarted.current
+    val animationsDisabled = LocalAnimationsDisabled.current
+    val animate = isStarted && !animationsDisabled
+    val phase: Float
+    val pulse: Float
+    if (animate) {
+        val infinite = rememberInfiniteTransition(label = "androidTopo")
+        val animatedPhase by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(13_000, easing = LinearEasing), RepeatMode.Restart),
+            label = "androidTopoPhase",
+        )
+        val animatedPulse by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = if (isAudioActive) 1f else 0.25f,
+            animationSpec = infiniteRepeatable(tween(1_100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+            label = "androidAudioPulse",
+        )
+        phase = animatedPhase
+        pulse = animatedPulse
+    } else {
+        phase = 0f
+        pulse = 0f
+    }
+    val topoPath = remember { Path() }
 
     Canvas(modifier) {
         drawRect(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
@@ -736,18 +762,18 @@ private fun AndroidTopographicBackdrop(
         val stepR = size.minDimension * 0.09f
         for (ring in 1..7) {
             val radius = stepR * (ring + 0.6f) * (1f + pulse * 0.03f)
-            val path = Path()
+            topoPath.reset()
             val steps = 48
             for (s in 0..steps) {
                 val theta = (s.toFloat() / steps) * 2f * PI.toFloat()
                 val wobble = sin(theta * 3f + phase + ring * 0.55f) * (12f + pulse * 6f)
                 val x = cx + cos(theta) * (radius + wobble)
                 val y = cy + sin(theta) * (radius * 0.8f + wobble)
-                if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                if (s == 0) topoPath.moveTo(x, y) else topoPath.lineTo(x, y)
             }
-            path.close()
+            topoPath.close()
             drawPath(
-                path = path,
+                path = topoPath,
                 color = (if (ring % 2 == 0) palette.contour else palette.accent).copy(alpha = (0.22f - ring * 0.02f).coerceAtLeast(0.05f)),
                 style = Stroke(width = 1.5f),
             )
@@ -789,8 +815,15 @@ private fun AndroidIntroSlide(
     palette: AndroidSlidePalette,
     onBegin: () -> Unit,
 ) {
-    val infinite = rememberInfiniteTransition(label = "aIntroSpin")
-    val spin by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(18_000, easing = LinearEasing)), label = "aIntroAngle")
+    val animate = LocalIsActivityStarted.current && !LocalAnimationsDisabled.current
+    val spin =
+        if (animate) {
+            val infinite = rememberInfiniteTransition(label = "aIntroSpin")
+            val animatedSpin by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(18_000, easing = LinearEasing)), label = "aIntroAngle")
+            animatedSpin
+        } else {
+            0f
+        }
 
     Column(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.SpaceBetween) {
         Surface(shape = CircleShape, color = palette.accent.copy(alpha = 0.24f), border = BorderStroke(1.dp, palette.accent)) {
@@ -973,8 +1006,15 @@ private fun AndroidTopSongSlide(
     onPlaySong: (String) -> Unit,
 ) {
     val song = report.topSong ?: return
-    val infinite = rememberInfiniteTransition(label = "aVinyl")
-    val discAngle by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(9_000, easing = LinearEasing)), label = "aVinylA")
+    val animate = LocalIsActivityStarted.current && !LocalAnimationsDisabled.current
+    val discAngle =
+        if (animate) {
+            val infinite = rememberInfiniteTransition(label = "aVinyl")
+            val animatedAngle by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(9_000, easing = LinearEasing)), label = "aVinylA")
+            animatedAngle
+        } else {
+            0f
+        }
 
     Column(Modifier.fillMaxSize().padding(vertical = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -616,11 +616,11 @@ class SyncUtils
                                 dbWriteSemaphore.withPermit {
                                     if (!isSyncStillEnabled(gen)) return@withPermit
                                     val dbAlbum = database.album(album.id).firstOrNull()
-                                    YouTube
-                                        .album(album.browseId)
-                                        .onSuccess { albumPage ->
-                                            if (!isSyncStillEnabled(gen)) return@onSuccess
-                                            if (dbAlbum == null) {
+                                    if (dbAlbum == null) {
+                                        YouTube
+                                            .album(album.browseId)
+                                            .onSuccess { albumPage ->
+                                                if (!isSyncStillEnabled(gen)) return@onSuccess
                                                 try {
                                                     database.insert(albumPage)
                                                     database.album(album.id).firstOrNull()?.let { newDbAlbum ->
@@ -630,13 +630,13 @@ class SyncUtils
                                                     if (e is CancellationException || propagateFailures) throw e
                                                     Timber.w("syncLikedAlbums: Failed to insert album ${album.id}", e)
                                                 }
-                                            } else if (dbAlbum.album.bookmarkedAt == null) {
-                                                database.update(dbAlbum.album.localToggleLike())
+                                            }.onFailure { e ->
+                                                if (e is CancellationException || propagateFailures) throw e
+                                                Timber.w("syncLikedAlbums: Failed to fetch album ${album.id}", e)
                                             }
-                                        }.onFailure { e ->
-                                            if (e is CancellationException || propagateFailures) throw e
-                                            Timber.w("syncLikedAlbums: Failed to fetch album ${album.id}", e)
-                                        }
+                                    } else if (dbAlbum.album.bookmarkedAt == null) {
+                                        database.update(dbAlbum.album.localToggleLike())
+                                    }
                                 }
                             }
                         }

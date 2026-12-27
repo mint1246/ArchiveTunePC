@@ -32,11 +32,11 @@ class AndroidSocialRealtime(
                 connectTimeout(15, TimeUnit.SECONDS)
                 readTimeout(30, TimeUnit.SECONDS)
                 writeTimeout(15, TimeUnit.SECONDS)
-                pingInterval(25, TimeUnit.SECONDS)
+                pingInterval(45, TimeUnit.SECONDS)
                 retryOnConnectionFailure(true)
             }
         }
-        install(WebSockets) { pingIntervalMillis = 25_000 }
+        install(WebSockets)
     }
     private val sendMutex = Mutex()
 

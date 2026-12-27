@@ -23,6 +23,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.View
 import android.view.WindowManager
@@ -116,6 +117,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,6 +126,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -193,9 +196,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.aod.ACTION_AOD_MODE
-import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
+import moe.rukamori.archivetune.audio.LocalAndroidBeatPulse
+import moe.rukamori.archivetune.audio.rememberPlayerBeatPulseState
 import moe.rukamori.archivetune.constants.AodAutoStartScreenOffKey
 import moe.rukamori.archivetune.constants.AppBarHeight
 import moe.rukamori.archivetune.constants.AppFontPreference
@@ -314,6 +320,7 @@ import moe.rukamori.archivetune.ui.theme.extractWallpaperThemeColor
 import moe.rukamori.archivetune.ui.utils.appBarScrollBehavior
 import moe.rukamori.archivetune.ui.utils.backToMain
 import moe.rukamori.archivetune.ui.utils.resetHeightOffset
+import moe.rukamori.archivetune.ui.utils.resize
 import moe.rukamori.archivetune.updates.ObserveUpdateSettingsUseCase
 import moe.rukamori.archivetune.utils.PreferenceStore
 import moe.rukamori.archivetune.utils.SyncUtils
@@ -368,11 +375,18 @@ class MainActivity : ComponentActivity() {
     private var latestUpdateChannel by mutableStateOf(defaultUpdateChannel)
 
     private var playerConnection by mutableStateOf<PlayerConnection?>(null)
+    private var isActivityStarted by mutableStateOf(false)
     private lateinit var socialManager: AndroidSocialManager
     private lateinit var deviceRemoteController: moe.rukamori.archivetune.social.AndroidDeviceRemoteController
     private var showDevicesSheet by mutableStateOf(false)
     private var isMusicServiceBound = false
     private var immersiveStatusBarsHidden = false
+    private val socialStatisticsStore by lazy { AndroidStatisticsStore(database) }
+    private val statisticsUploadMutex = Mutex()
+    @Volatile
+    private var statisticsDirty = false
+    @Volatile
+    private var lastStatisticsUploadAtMs = 0L
 
     private val aodScreenOffReceiver =
         object : BroadcastReceiver() {
@@ -394,6 +408,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 isMusicServiceBound = true
                 if (service is MusicBinder) {
+                    playerConnection?.dispose()
                     playerConnection =
                         PlayerConnection(this@MainActivity, service, database, lifecycleScope)
                     playPendingDeepLinkQueueIfReady()
@@ -517,8 +532,39 @@ class MainActivity : ComponentActivity() {
         return hasRestorablePlayback(connection)
     }
 
+    private suspend fun flushSocialStatisticsIfNeeded(force: Boolean) {
+        if (!::socialManager.isInitialized) return
+        if (socialManager.state.value.account !is moe.rukamori.archivetune.social.SocialAccountState.SignedIn) {
+            return
+        }
+        statisticsUploadMutex.withLock {
+            if (!statisticsDirty) return
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - lastStatisticsUploadAtMs
+            if (!force && lastStatisticsUploadAtMs != 0L && elapsed < STATISTICS_UPLOAD_MIN_INTERVAL_MS) {
+                return
+            }
+            val snapshot =
+                withContext(Dispatchers.IO) {
+                    socialStatisticsStore.socialSnapshot()
+                }
+            val result = socialManager.uploadStatistics(snapshot)
+            if (result.isSuccess) {
+                statisticsDirty = false
+                lastStatisticsUploadAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
     override fun onStart() {
         super.onStart()
+        isActivityStarted = true
+        if (::deviceRemoteController.isInitialized) {
+            deviceRemoteController.setForegroundState(true)
+        }
+        if (::socialManager.isInitialized) {
+            socialManager.setRealtimeActive(active = true, refreshOnResume = true)
+        }
         registerAodScreenOffReceiver()
         isMusicServiceBound =
             bindService(
@@ -543,6 +589,24 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        isActivityStarted = false
+        if (::deviceRemoteController.isInitialized) {
+            deviceRemoteController.setForegroundState(false)
+        }
+        if (::socialManager.isInitialized) {
+            if (statisticsDirty && socialManager.state.value.account is moe.rukamori.archivetune.social.SocialAccountState.SignedIn) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { flushSocialStatisticsIfNeeded(force = true) }
+                }
+            }
+            val isActivelyPlaying =
+                playerConnection?.isPlaying?.value == true ||
+                    (::deviceRemoteController.isInitialized &&
+                        deviceRemoteController.activeRemoteDevice.value?.playback?.isPlaying == true)
+            if (!isActivelyPlaying) {
+                socialManager.setRealtimeActive(active = false)
+            }
+        }
         unregisterAodScreenOffReceiver()
         if (!isMusicServiceBound || playerConnection?.aodModeEnabled?.value == true) {
             super.onStop()
@@ -557,6 +621,8 @@ class MainActivity : ComponentActivity() {
         if (::socialManager.isInitialized) socialManager.close()
         aodPreferenceReadJob?.cancel()
         aodPreferenceReadJob = null
+        pendingAodModeJob?.cancel()
+        pendingAodModeJob = null
         super.onDestroy()
 
         val shouldStopOnTaskClear =
@@ -570,8 +636,9 @@ class MainActivity : ComponentActivity() {
             playerConnection?.service?.stopAndClearPlayback(clearPersistentState = true)
             safeUnbindMusicService()
             stopService(Intent(this, MusicService::class.java))
-            playerConnection = null
         }
+        playerConnection?.dispose()
+        playerConnection = null
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -674,8 +741,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val socialStatisticsStore = remember(database) { AndroidStatisticsStore(database) }
-            LaunchedEffect(socialStatisticsStore) {
+            LaunchedEffect(Unit) {
                 combine(
                     socialManager.state
                         .map { state -> state.account is moe.rukamori.archivetune.social.SocialAccountState.SignedIn }
@@ -685,14 +751,17 @@ class MainActivity : ComponentActivity() {
                     .distinctUntilChanged()
                     .collectLatest { (signedIn, _) ->
                         if (!signedIn) return@collectLatest
-                        // Coalesce bursts of player events while keeping desktop's "publish on
-                        // authoritative-statistics revision" behavior.
-                        delay(1_500L)
-                        val snapshot =
-                            withContext(Dispatchers.IO) {
-                                socialStatisticsStore.socialSnapshot()
+                        statisticsDirty = true
+                        val now = SystemClock.elapsedRealtime()
+                        val remainingMs =
+                            if (lastStatisticsUploadAtMs == 0L) {
+                                1_500L
+                            } else {
+                                (STATISTICS_UPLOAD_MIN_INTERVAL_MS - (now - lastStatisticsUploadAtMs))
+                                    .coerceAtLeast(1_500L)
                             }
-                        socialManager.uploadStatistics(snapshot)
+                        delay(remainingMs)
+                        flushSocialStatisticsIfNeeded(force = false)
                     }
             }
 
@@ -987,7 +1056,8 @@ class MainActivity : ComponentActivity() {
                                     imageLoader.execute(
                                         ImageRequest
                                             .Builder(this@MainActivity)
-                                            .data(thumbnailUrl)
+                                            .data(thumbnailUrl.resize(200, 200))
+                                            .size(128, 128)
                                             .allowHardware(false)
                                             .build(),
                                     )
@@ -1032,15 +1102,22 @@ class MainActivity : ComponentActivity() {
                     }.distinctUntilChanged()
                 }
             val dynamicBackdropIsPlaying by dynamicBackdropPlayingFlow.collectAsStateWithLifecycle(initialValue = false)
-            val dynamicBackdropBeatPulse =
-                if (playerConnection != null) {
-                    rememberPlayerBeatPulse(
+            val shouldKeepSocialRealtime = isActivityStarted || dynamicBackdropIsPlaying
+            LaunchedEffect(shouldKeepSocialRealtime) {
+                socialManager.setRealtimeActive(
+                    active = shouldKeepSocialRealtime,
+                    refreshOnResume = isActivityStarted,
+                )
+            }
+            val sharedBeatPulseState: State<Float> =
+                if (playerConnection != null && !disableAnimations) {
+                    rememberPlayerBeatPulseState(
                         isPlaying = dynamicBackdropIsPlaying,
-                        enabledOverride = enableDynamicTheme && !pureBlack && beatSyncedVisualsEnabled,
+                        enabledOverride = beatSyncedVisualsEnabled,
                         playerConnectionOverride = playerConnection,
                     )
                 } else {
-                    0f
+                    remember { mutableFloatStateOf(0f) }
                 }
 
             val dynamicBackdropActive =
@@ -1095,6 +1172,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val showDynamicAppBackdrop = dynamicBackdropActive
+                var isLyricsOverlayVisible by remember { mutableStateOf(false) }
                 BoxWithConstraints(
                     modifier =
                         Modifier
@@ -1113,7 +1191,8 @@ class MainActivity : ComponentActivity() {
                         enabled = showDynamicAppBackdrop,
                         isPlaying = dynamicBackdropIsPlaying,
                         animationsDisabled = disableAnimations,
-                        beatPulse = dynamicBackdropBeatPulse,
+                        beatPulseState = sharedBeatPulseState,
+                        isVisible = isActivityStarted && !isLyricsOverlayVisible,
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -1820,6 +1899,8 @@ class MainActivity : ComponentActivity() {
                     CompositionLocalProvider(
                         LocalHapticFeedback provides customHaptic,
                         LocalAnimationsDisabled provides disableAnimations,
+                        LocalIsActivityStarted provides isActivityStarted,
+                        LocalAndroidBeatPulse provides sharedBeatPulseState,
                         LocalDatabase provides database,
                         LocalContentColor provides if (pureBlack) Color.White else contentColorFor(MaterialTheme.colorScheme.surface),
                         LocalPlayerConnection provides playerConnection,
@@ -2472,6 +2553,7 @@ class MainActivity : ComponentActivity() {
                                             navController = navController,
                                             pureBlack = pureBlack,
                                             navigationProximityProvider = navigationProximityProvider,
+                                            onLyricsVisibilityChanged = { isLyricsOverlayVisible = it },
                                         )
 
                                         if (useRail) return@Box
@@ -3297,9 +3379,11 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val ACTION_SEARCH = "moe.rukamori.archivetune.action.SEARCH"
         const val ACTION_LIBRARY = "moe.rukamori.archivetune.action.LIBRARY"
+        private const val STATISTICS_UPLOAD_MIN_INTERVAL_MS = 5L * 60_000L
     }
 }
 
+val LocalIsActivityStarted = compositionLocalOf { true }
 val LocalDatabase = staticCompositionLocalOf<MusicDatabase> { error("No database provided") }
 val LocalPlayerConnection =
     staticCompositionLocalOf<PlayerConnection?> { error("No PlayerConnection provided") }

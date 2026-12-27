@@ -71,7 +71,7 @@ internal class AndroidBeatAnalysisCoordinator(
         }
     }
 
-    override fun close() {
+    fun suspendAnalysis() {
         generation.incrementAndGet()
         nextGeneration.incrementAndGet()
         currentJob?.cancel()
@@ -80,6 +80,10 @@ internal class AndroidBeatAnalysisCoordinator(
         nextJob = null
         currentIdentity = null
         nextIdentity = null
+    }
+
+    override fun close() {
+        suspendAnalysis()
         _currentAnalysis.value = null
     }
 }

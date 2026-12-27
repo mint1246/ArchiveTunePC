@@ -21,11 +21,17 @@ import kotlinx.serialization.json.Json
 import moe.rukamori.archivetune.canvas.models.CanvasArtwork
 import moe.rukamori.archivetune.canvas.models.matchesSongIdentity
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 object TidalCanvasProvider {
     private const val SEARCH_URL = "https://api.tidal.com/v1/search"
     private const val EMBED_TOKEN = "vNVdglQOjFJJGG2U"
+    private const val POSITIVE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+    private const val NEGATIVE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_CACHE_ENTRIES = 256
     private val coverIdPattern = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+    private data class CacheEntry(val artwork: CanvasArtwork?, val expiresAtMs: Long)
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val client by lazy {
         HttpClient(OkHttp) {
             engine {
@@ -44,6 +50,9 @@ object TidalCanvasProvider {
     }
 
     suspend fun getBySongArtist(song: String, artist: String, storefront: String): CanvasArtwork? {
+        val key = "${song.trim().lowercase(Locale.ROOT)}|${artist.trim().lowercase(Locale.ROOT)}|${storefront.trim().lowercase(Locale.ROOT)}"
+        val now = System.currentTimeMillis()
+        cache[key]?.takeIf { it.expiresAtMs > now }?.let { return it.artwork }
         val results = search("$artist $song", storefront, 10)
         for (track in results.tracks.items) {
             val album = track.album ?: continue
@@ -56,9 +65,22 @@ object TidalCanvasProvider {
                 static = coverUrl(album.cover, "images", "640x640.jpg"),
                 videoUrl = video,
             )
-            if (artwork.matchesSongIdentity(song, artist)) return artwork
+            if (artwork.matchesSongIdentity(song, artist)) {
+                putCache(key, artwork, POSITIVE_CACHE_TTL_MS)
+                return artwork
+            }
         }
+        putCache(key, null, NEGATIVE_CACHE_TTL_MS)
         return null
+    }
+
+    private fun putCache(key: String, artwork: CanvasArtwork?, ttlMs: Long) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        }
+        cache[key] = CacheEntry(artwork, now + ttlMs)
     }
 
     suspend fun isHealthy(): Boolean = search("music", "US", 1).tracks.items.isNotEmpty()

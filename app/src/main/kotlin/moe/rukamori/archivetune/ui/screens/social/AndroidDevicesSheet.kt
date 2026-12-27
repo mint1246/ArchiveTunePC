@@ -63,6 +63,7 @@ import moe.rukamori.archivetune.social.AndroidDeviceRemoteController
 import moe.rukamori.archivetune.social.AndroidSocialManager
 import moe.rukamori.archivetune.social.SocialAccountState
 import moe.rukamori.archivetune.social.SocialDevicePlatform
+import moe.rukamori.archivetune.ui.utils.resize
 
 val LocalOpenDevicesSheet = staticCompositionLocalOf<(() -> Unit)?> { null }
 val LocalDeviceRemoteController = staticCompositionLocalOf<AndroidDeviceRemoteController?> { null }
@@ -431,7 +432,7 @@ private fun AndroidDeviceArtwork(
         )
         if (!url.isNullOrBlank()) {
             AsyncImage(
-                model = url,
+                model = url.resize(160, 160),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

@@ -9,17 +9,19 @@ package moe.rukamori.archivetune.sponsorblock
 
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.rukamori.archivetune.sponsorblock.core.SponsorBlockRange
 import moe.rukamori.archivetune.sponsorblock.core.SponsorBlockSkipPlanner
 import timber.log.Timber
@@ -34,6 +36,7 @@ class SponsorBlockPlaybackController
         private val getSegments: GetSponsorBlockSegmentsUseCase,
     ) {
         private val currentMediaId = MutableStateFlow<String?>(null)
+        private val playbackWakeup = Channel<Unit>(Channel.CONFLATED)
         private var attachedPlayer: Player? = null
         private var observationJob: Job? = null
 
@@ -44,6 +47,7 @@ class SponsorBlockPlaybackController
                     reason: Int,
                 ) {
                     currentMediaId.value = mediaItem.normalizedMediaId()
+                    playbackWakeup.trySend(Unit)
                 }
 
                 override fun onTimelineChanged(
@@ -51,6 +55,27 @@ class SponsorBlockPlaybackController
                     reason: Int,
                 ) {
                     currentMediaId.value = attachedPlayer?.currentMediaItem.normalizedMediaId()
+                    playbackWakeup.trySend(Unit)
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    playbackWakeup.trySend(Unit)
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    playbackWakeup.trySend(Unit)
+                }
+
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    playbackWakeup.trySend(Unit)
+                }
+
+                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                    playbackWakeup.trySend(Unit)
                 }
             }
 
@@ -117,21 +142,39 @@ class SponsorBlockPlaybackController
             mediaId: String,
             segments: List<SponsorBlockSegment>,
         ) {
-            val planner = SponsorBlockSkipPlanner(segments.map { SponsorBlockRange(it.startMs, it.endMs) })
+            val orderedSegments = segments.sortedBy { it.startMs }
+            val planner = SponsorBlockSkipPlanner(orderedSegments.map { SponsorBlockRange(it.startMs, it.endMs) })
             while (
                 currentCoroutineContext().isActive &&
                 attachedPlayer === player &&
                 player.currentMediaItem.normalizedMediaId() == mediaId
             ) {
                 if (!player.isPlaying || player.playbackState != Player.STATE_READY) {
-                    delay(INACTIVE_POLL_INTERVAL_MILLIS)
+                    playbackWakeup.receive()
                     continue
                 }
 
                 val positionMs = player.currentPosition.coerceAtLeast(0L)
                 val knownDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
-                planner.targetPosition(positionMs, knownDuration)?.let(player::seekTo)
-                delay(ACTIVE_POLL_INTERVAL_MILLIS)
+                val target = planner.targetPosition(positionMs, knownDuration)
+                if (target != null) {
+                    player.seekTo(target)
+                    withTimeoutOrNull(MIN_WATCH_DELAY_MILLIS) { playbackWakeup.receive() }
+                    continue
+                }
+
+                val nextSegment = orderedSegments.firstOrNull { it.startMs > positionMs }
+                if (nextSegment == null) {
+                    // No further segments ahead on this track; wait until seek/media/state change.
+                    playbackWakeup.receive()
+                    continue
+                }
+
+                val speed = player.playbackParameters.speed.coerceIn(0.25f, 4f)
+                val delayMs =
+                    (((nextSegment.startMs - positionMs) / speed).toLong())
+                        .coerceIn(MIN_WATCH_DELAY_MILLIS, MAX_WATCH_DELAY_MILLIS)
+                withTimeoutOrNull(delayMs) { playbackWakeup.receive() }
             }
         }
 
@@ -143,7 +186,7 @@ class SponsorBlockPlaybackController
 
         private companion object {
             const val TAG = "SponsorBlock"
-            const val ACTIVE_POLL_INTERVAL_MILLIS = 200L
-            const val INACTIVE_POLL_INTERVAL_MILLIS = 750L
+            const val MIN_WATCH_DELAY_MILLIS = 150L
+            const val MAX_WATCH_DELAY_MILLIS = 5_000L
         }
     }

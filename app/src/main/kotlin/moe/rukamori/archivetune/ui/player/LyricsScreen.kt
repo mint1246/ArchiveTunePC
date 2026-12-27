@@ -59,6 +59,7 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,6 +92,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.Player.STATE_BUFFERING
 import androidx.media3.common.Player.STATE_READY
 import androidx.navigation.NavController
@@ -110,6 +114,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.LocalDatabase
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.chords.ChordRequest
@@ -118,7 +123,7 @@ import moe.rukamori.archivetune.chords.ChordTrackSource
 import moe.rukamori.archivetune.chords.AndroidNeuralChordAnalyzer
 import moe.rukamori.archivetune.chords.SongsterrChordClient
 import moe.rukamori.archivetune.chords.resolveAndroidChordPriority
-import moe.rukamori.archivetune.audio.rememberPlayerBeatPulse
+import moe.rukamori.archivetune.audio.LocalAndroidBeatPulse
 import moe.rukamori.archivetune.constants.BlurRadiusKey
 import moe.rukamori.archivetune.constants.DisableAnimationsKey
 import moe.rukamori.archivetune.constants.DisableBlurKey
@@ -340,12 +345,8 @@ fun LyricsScreen(
 
     val useDynamicLyricsBackdrop =
         dynamicThemeEnabled && lyricsBackground == LyricsBackgroundStyle.DEFAULT
-    val lyricsBackdropBeatPulse =
-        rememberPlayerBeatPulse(
-            isPlaying = isPlaying,
-            enabledOverride = useDynamicLyricsBackdrop,
-            playerConnectionOverride = playerConnection,
-        )
+    val isStarted = LocalIsActivityStarted.current
+    val lyricsBackdropBeatPulseState = LocalAndroidBeatPulse.current
 
     val gradientColorsCache =
         remember {
@@ -431,9 +432,40 @@ fun LyricsScreen(
         }
     }
 
+    DisposableEffect(player, activeRemoteDevice?.deviceId) {
+        if (activeRemoteDevice != null) return@DisposableEffect onDispose {}
+        val syncNow = {
+            positionState.longValue = player.currentPosition.coerceAtLeast(0L)
+            durationState.longValue = player.duration
+            pitchState.floatValue = player.playbackParameters.pitch
+        }
+        val listener =
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    syncNow()
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    syncNow()
+                }
+
+                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                    pitchState.floatValue = playbackParameters.pitch
+                }
+            }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
     LaunchedEffect(
         player,
         playbackState,
+        isPlaying,
+        isStarted,
         mediaMetadata.id,
         activeRemoteDevice?.deviceId,
         activeRemoteDevice?.receivedAtLocalMs,
@@ -449,6 +481,7 @@ fun LyricsScreen(
                     ?: C.TIME_UNSET
             positionState.longValue = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
             pitchState.floatValue = 1f
+            if (!isStarted || !remote.playback.isPlaying) return@LaunchedEffect
             while (isActive && remote.playback.isPlaying) {
                 delay(200L)
                 positionState.longValue = remote.playback.estimatedPositionMs(remote.receivedAtLocalMs, System.currentTimeMillis())
@@ -456,11 +489,15 @@ fun LyricsScreen(
             return@LaunchedEffect
         }
         if (playbackState != STATE_READY && playbackState != STATE_BUFFERING) return@LaunchedEffect
+        positionState.longValue = player.currentPosition.coerceAtLeast(0L)
+        durationState.longValue = player.duration
+        pitchState.floatValue = player.playbackParameters.pitch
+        if (!isPlaying || !isStarted) return@LaunchedEffect
         while (isActive) {
+            delay(250)
             positionState.longValue = player.currentPosition.coerceAtLeast(0L)
             durationState.longValue = player.duration
             pitchState.floatValue = player.playbackParameters.pitch
-            delay(250)
         }
     }
 
@@ -580,8 +617,9 @@ fun LyricsScreen(
             dynamicPalette = lyricsBackdropPalette,
             dynamicEnabled = useDynamicLyricsBackdrop,
             isPlaying = isPlaying,
+            isStarted = isStarted,
             animationsDisabled = animationsDisabled,
-            beatPulse = lyricsBackdropBeatPulse,
+            beatPulseState = lyricsBackdropBeatPulseState,
             disableBlur = disableBlur,
             blurRadius = blurRadius,
             playerCustomImageUri = playerCustomImageUri,
@@ -973,8 +1011,9 @@ private fun LyricsScreenBackground(
     dynamicPalette: ThemeSeedPalette?,
     dynamicEnabled: Boolean,
     isPlaying: Boolean,
+    isStarted: Boolean,
     animationsDisabled: Boolean,
-    beatPulse: Float,
+    beatPulseState: State<Float>,
     disableBlur: Boolean,
     blurRadius: Float,
     playerCustomImageUri: String,
@@ -1004,7 +1043,8 @@ private fun LyricsScreenBackground(
                         enabled = true,
                         isPlaying = isPlaying,
                         animationsDisabled = animationsDisabled,
-                        beatPulse = beatPulse,
+                        beatPulseState = beatPulseState,
+                        isVisible = isStarted,
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
@@ -1035,6 +1075,7 @@ private fun LyricsScreenBackground(
                     playerCustomBlur = playerCustomBlur,
                     playerCustomContrast = playerCustomContrast,
                     playerCustomBrightness = playerCustomBrightness,
+                    isPlaying = isPlaying,
                 )
             }
         }

@@ -26,6 +26,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.shared.resources.*
 import moe.rukamori.archivetune.social.AndroidSocialState
@@ -344,12 +346,74 @@ private fun FriendDirectChatView(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    val playback by controller.playback.collectAsState()
+    val currentTrack by remember(controller) {
+        controller.playback.map { it.track }.distinctUntilChanged()
+    }.collectAsState(controller.playback.value.track)
     val uiState by controller.state.collectAsState()
+    val library = controller.library?.collectAsState()?.value
     val messages = sdkState.chats[friend.id].orEmpty()
     val loading = friend.id in sdkState.loadingChats
     var draft by remember { mutableStateOf("") }
     var shareMenu by remember { mutableStateOf(false) }
+    var sharePlaylistDialog by remember { mutableStateOf(false) }
+
+    if (sharePlaylistDialog) {
+        val savedPlaylists = library?.savedPlaylists.orEmpty()
+        val localPlaylists = library?.playlists.orEmpty()
+        AlertDialog(
+            onDismissRequest = { sharePlaylistDialog = false },
+            title = { Text("Share playlist") },
+            text = {
+                if (savedPlaylists.isEmpty() && localPlaylists.isEmpty()) {
+                    Text("No playlists to share yet.")
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(savedPlaylists, key = { "sp:${it.id}" }) { pl ->
+                            ListItem(
+                                headlineContent = { Text(pl.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = pl.subtitle?.takeIf(String::isNotBlank)?.let { s -> { Text(s, maxLines = 1) } },
+                                modifier = Modifier.clickable {
+                                    sharePlaylistDialog = false
+                                    scope.launch {
+                                        social.sendPlaylist(
+                                            friend.id,
+                                            SocialSharedPlaylist(
+                                                id = pl.id,
+                                                title = pl.title,
+                                                subtitle = pl.subtitle?.takeIf(String::isNotBlank),
+                                                artworkUrl = pl.artworkUrl,
+                                            ),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        items(localPlaylists, key = { "lp:${it.id}" }) { pl ->
+                            ListItem(
+                                headlineContent = { Text(pl.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = { Text("${pl.tracks.size} songs") },
+                                modifier = Modifier.clickable {
+                                    sharePlaylistDialog = false
+                                    scope.launch {
+                                        social.sendPlaylist(
+                                            friend.id,
+                                            SocialSharedPlaylist(
+                                                id = pl.id,
+                                                title = pl.name,
+                                                subtitle = "${pl.tracks.size} songs",
+                                                artworkUrl = pl.tracks.firstOrNull()?.artworkUrl,
+                                            ),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { sharePlaylistDialog = false }) { Text("Close") } },
+        )
+    }
 
     LaunchedEffect(friend.id) { social.loadChat(friend.id) }
 
@@ -394,7 +458,6 @@ private fun FriendDirectChatView(
             Box {
                 IconButton(onClick = { shareMenu = true }) { Icon(painterResource(Res.drawable.add_circle), "Share music") }
                 DropdownMenu(expanded = shareMenu, onDismissRequest = { shareMenu = false }) {
-                    val currentTrack = playback.track
                     DropdownMenuItem(
                         text = { Text("Share current song") },
                         enabled = currentTrack != null,
@@ -422,6 +485,14 @@ private fun FriendDirectChatView(
                                     ),
                                 )
                             }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share playlist") },
+                        enabled = (library?.savedPlaylists?.isNotEmpty() == true) || (library?.playlists?.isNotEmpty() == true),
+                        onClick = {
+                            shareMenu = false
+                            sharePlaylistDialog = true
                         },
                     )
                 }

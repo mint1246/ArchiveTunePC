@@ -11,8 +11,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -29,6 +31,7 @@ import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.Player
 import coil3.imageLoader
 import coil3.request.ImageRequest
@@ -91,6 +94,10 @@ internal class HyperIslandPlaybackCoordinator(
 ) : AutoCloseable {
     private val notificationManager = NotificationManagerCompat.from(service)
     private val powerManager = service.getSystemService(PowerManager::class.java)
+    private val isSupportedDevice: Boolean =
+        HyperIslandEnvironment.inspect(service).let { status ->
+            status.supportsNativeHyperIsland || status.supportsAndroidLiveUpdates
+        }
     private val prefsFlow = MutableStateFlow(HyperIslandPreferences())
     private val preparedLyricsFlow = MutableStateFlow<PreparedLyrics?>(null)
     private val currentFormatState = MutableStateFlow<FormatEntity?>(null)
@@ -103,11 +110,38 @@ internal class HyperIslandPlaybackCoordinator(
     private var lastAlignerWasActive: Boolean = false
     private var lastAlignerMediaId: String? = null
     private var lastReplaceStockMediaMode: Boolean = false
+    private var screenReceiverRegistered: Boolean = false
+
+    private val screenStateReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context?,
+                intent: Intent?,
+            ) {
+                if (!isSupportedDevice) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        lyricsSyncTickerJob?.cancel()
+                        lyricsSyncTickerJob = null
+                    }
+
+                    Intent.ACTION_SCREEN_ON -> {
+                        refreshNowPlaying(force = false)
+                        restartLyricsTicker()
+                    }
+                }
+            }
+        }
 
     private val jobs = mutableListOf<Job>()
 
     fun start() {
+        if (!isSupportedDevice) {
+            Timber.tag(TAG).d("HyperIsland/Live Updates unsupported on this device; coordinator disabled")
+            return
+        }
         ensureNotificationChannel(service)
+        registerScreenReceiver()
 
         // 1. Observe HyperIsland preferences
         jobs +=
@@ -229,6 +263,7 @@ internal class HyperIslandPlaybackCoordinator(
     }
 
     fun onPlaybackStateOrPositionChanged() {
+        if (!isSupportedDevice) return
         refreshNowPlaying(force = false)
         restartLyricsTicker()
     }
@@ -237,6 +272,7 @@ internal class HyperIslandPlaybackCoordinator(
         title: String,
         message: String,
     ) {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         if (!prefs.enabled || !prefs.partyEnabled) return
         val sessionState = togetherSessionState.value
@@ -285,17 +321,46 @@ internal class HyperIslandPlaybackCoordinator(
     }
 
     override fun close() {
+        unregisterScreenReceiver()
         jobs.forEach { it.cancel() }
         jobs.clear()
         artworkLoadJob?.cancel()
         lyricsSyncTickerJob?.cancel()
-        cancelAllIslands()
+        lyricsSyncTickerJob = null
+        if (isSupportedDevice) {
+            cancelAllIslands()
+        }
         HyperIslandMediaExtrasBridge.clear()
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiverRegistered) return
+        val filter =
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+        runCatching {
+            ContextCompat.registerReceiver(
+                service,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        runCatching { service.unregisterReceiver(screenStateReceiver) }
     }
 
     // ── Feature 1 & 7: Now Playing + Expanded Live Synced Lyrics + Dynamic Background ──
 
     private fun loadArtworkThemeAsync(metadata: MediaMetadata) {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         val artworkUrl = metadata.thumbnailUrl
         val cacheKey = "${metadata.id}|${artworkUrl.orEmpty()}|${prefs.playerBackgroundStyle.name}"
@@ -338,15 +403,19 @@ internal class HyperIslandPlaybackCoordinator(
 
     private fun restartLyricsTicker() {
         lyricsSyncTickerJob?.cancel()
+        lyricsSyncTickerJob = null
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         if (!prefs.enabled || (!prefs.nowPlayingEnabled && !prefs.statusBarLyricsBroadcast)) return
         if (!player.isPlaying) return
+        if (runCatching { powerManager?.isInteractive == false }.getOrDefault(false)) return
 
         lyricsSyncTickerJob =
             scope.launch {
                 while (isActive && player.isPlaying) {
-                    val currentPrefs = prefsFlow.value
                     val screenOn = runCatching { powerManager?.isInteractive != false }.getOrDefault(true)
+                    if (!screenOn) break
+                    val currentPrefs = prefsFlow.value
                     val prepared = preparedLyricsFlow.value
                     val posMs = player.currentPosition.coerceAtLeast(0L)
                     val matched =
@@ -361,9 +430,7 @@ internal class HyperIslandPlaybackCoordinator(
                     // Zero refresh spam! Native Chronometer ticks elapsed time automatically;
                     // wake strictly on lyric line transitions (or gently every 10s when no synced lyrics).
                     val delayMs =
-                        if (!screenOn) {
-                            SCREEN_OFF_POLL_MS
-                        } else if (currentPrefs.expandedLyricsEnabled && matched?.nextTransitionMs != null) {
+                        if (currentPrefs.expandedLyricsEnabled && matched?.nextTransitionMs != null) {
                             val rawUntilNext = ((matched.nextTransitionMs - posMs - 150L) / speed).toLong()
                             rawUntilNext.coerceIn(MIN_LYRIC_TICK_MS, MAX_LYRIC_WAIT_MS)
                         } else {
@@ -375,6 +442,8 @@ internal class HyperIslandPlaybackCoordinator(
                         val stillOn = runCatching { powerManager?.isInteractive != false }.getOrDefault(true)
                         if (stillOn) {
                             refreshNowPlaying(force = false)
+                        } else {
+                            break
                         }
                     }
                 }
@@ -382,6 +451,7 @@ internal class HyperIslandPlaybackCoordinator(
     }
 
     private fun refreshNowPlaying(force: Boolean) {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         val metadata = currentMediaMetadata.value
         if (!prefs.enabled || metadata == null) {
@@ -749,6 +819,7 @@ internal class HyperIslandPlaybackCoordinator(
     // ── Feature 2: Sleep Timer Native Countdown Island ──
 
     private fun refreshSleepTimer(snapshot: SleepTimerSnapshot) {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         if (!prefs.enabled || !prefs.sleepTimerEnabled || !snapshot.isActive) {
             cancelSafely(NOTIFICATION_ID_SLEEP_TIMER)
@@ -881,6 +952,7 @@ internal class HyperIslandPlaybackCoordinator(
     // ── Feature 4: Music Together Party Island ──
 
     private fun refreshParty(state: TogetherSessionState) {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         if (!prefs.enabled || !prefs.partyEnabled || state is TogetherSessionState.Idle) {
             cancelSafely(NOTIFICATION_ID_PARTY)
@@ -1017,6 +1089,7 @@ internal class HyperIslandPlaybackCoordinator(
     }
 
     private fun refreshAiTasks() {
+        if (!isSupportedDevice) return
         val prefs = prefsFlow.value
         if (!prefs.enabled || !prefs.aiTasksEnabled) {
             cancelSafely(NOTIFICATION_ID_AI_TASK)
@@ -1252,7 +1325,6 @@ internal class HyperIslandPlaybackCoordinator(
 
         private const val MIN_LYRIC_TICK_MS = 350L
         private const val MAX_LYRIC_WAIT_MS = 15_000L
-        private const val SCREEN_OFF_POLL_MS = 12_000L
         private const val NO_LYRICS_PROGRESS_TICK_MS = 10_000L
         private const val AI_COMPLETION_TIMEOUT_MS = 4_000L
 

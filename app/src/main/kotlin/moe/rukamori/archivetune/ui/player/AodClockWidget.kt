@@ -26,7 +26,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +45,7 @@ import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.delay
+import java.util.TimeZone
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AodClockStyle
 
@@ -68,37 +67,47 @@ fun AodClockWidget(
     var batteryLevel by remember { mutableIntStateOf(-1) }
     var isCharging by remember { mutableStateOf(false) }
 
-    fun updateClock() {
-        val now = Date()
-        val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+    val locale = Locale.getDefault()
+    val timeFormatter = remember(clockStyle, is24Hour, locale) {
         val timePattern = when (clockStyle) {
             AodClockStyle.BOLD_DIGITAL -> if (is24Hour) "HH:mm" else "h:mm a"
             AodClockStyle.MINIMAL -> if (is24Hour) "HH:mm" else "h:mm a"
             AodClockStyle.ELEGANT_THIN -> if (is24Hour) "HH:mm" else "h:mm a"
             AodClockStyle.PIXEL_STACKED -> if (is24Hour) "HH:mm" else "h:mm"
         }
-        formattedTime = SimpleDateFormat(timePattern, Locale.getDefault()).format(now)
-        formattedDate = SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(now)
-        formattedHours = SimpleDateFormat(if (is24Hour) "HH" else "hh", Locale.getDefault()).format(now)
-        formattedMinutes = SimpleDateFormat("mm", Locale.getDefault()).format(now)
+        SimpleDateFormat(timePattern, locale)
     }
+    val dateFormatter = remember(locale) { SimpleDateFormat("EEE, MMM d", locale) }
+    val hoursFormatter = remember(is24Hour, locale) { SimpleDateFormat(if (is24Hour) "HH" else "hh", locale) }
+    val minutesFormatter = remember(locale) { SimpleDateFormat("mm", locale) }
 
-    LaunchedEffect(clockStyle) {
-        while (true) {
-            updateClock()
-            delay(1000L)
+    fun updateClock(refreshTimeZone: Boolean = false) {
+        if (refreshTimeZone) {
+            val tz = TimeZone.getDefault()
+            timeFormatter.timeZone = tz
+            dateFormatter.timeZone = tz
+            hoursFormatter.timeZone = tz
+            minutesFormatter.timeZone = tz
         }
+        val now = Date()
+        formattedTime = timeFormatter.format(now)
+        formattedDate = dateFormatter.format(now)
+        formattedHours = hoursFormatter.format(now)
+        formattedMinutes = minutesFormatter.format(now)
     }
 
-    DisposableEffect(context, clockStyle) {
-        updateClock()
+    DisposableEffect(context, clockStyle, is24Hour, locale) {
+        updateClock(refreshTimeZone = true)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_TIME_TICK,
-                    Intent.ACTION_TIME_CHANGED,
-                    Intent.ACTION_TIMEZONE_CHANGED -> {
+                    Intent.ACTION_TIME_CHANGED -> {
                         updateClock()
+                    }
+                    Intent.ACTION_TIMEZONE_CHANGED -> {
+                        updateClock(refreshTimeZone = true)
                     }
                     Intent.ACTION_BATTERY_CHANGED -> {
                         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)

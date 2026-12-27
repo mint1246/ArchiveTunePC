@@ -80,8 +80,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,10 +124,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.LocalAnimationsDisabled
+import moe.rukamori.archivetune.LocalIsActivityStarted
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.DarkModeKey
@@ -638,25 +643,58 @@ fun Lyrics(
         mutableStateOf(false)
     }
 
-    LaunchedEffect(lyrics, lines, isAppMinimized) {
+    val isStarted = LocalIsActivityStarted.current
+    val isPlaying by playerConnection.isPlaying.collectAsState()
+    val latestSliderProvider = rememberUpdatedState(sliderPositionProvider)
+    val latestLyricsLines = rememberUpdatedState(lines)
+    val latestSyncOffset = rememberUpdatedState(lyricsSyncOffset)
+
+    DisposableEffect(playerConnection, lyrics) {
+        if (lyrics.isNullOrEmpty() || (!isLineSyncedLrc(lyrics) && !isTtml(lyrics))) {
+            return@DisposableEffect onDispose {}
+        }
+        val player = playerConnection.player
+        val syncNow = {
+            if (latestSliderProvider.value() == null) {
+                val position = player.currentPosition
+                val offset = latestSyncOffset.value.toLong()
+                val syncedPosition = (position + wordSyncLeadMs + offset).coerceAtLeast(0L)
+                if (currentPlaybackPosition != syncedPosition) {
+                    currentPlaybackPosition = syncedPosition
+                }
+                val newLineIndex = findCurrentLineIndex(latestLyricsLines.value, position + offset, leadMs = lineSyncLeadMs)
+                if (currentLineIndex != newLineIndex) {
+                    currentLineIndex = newLineIndex
+                }
+            }
+        }
+        val listener =
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    syncNow()
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    syncNow()
+                }
+            }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    LaunchedEffect(lyrics, lines, isAppMinimized, isStarted, isPlaying) {
         if (lyrics.isNullOrEmpty() || (!isLineSyncedLrc(lyrics) && !isTtml(lyrics))) {
             currentLineIndex = -1
             currentPlaybackPosition = 0L
             return@LaunchedEffect
         }
+        if (isAppMinimized || !isStarted) return@LaunchedEffect
 
-        val isTtmlLyrics = isTtml(lyrics!!)
-        while (isActive) {
-            if (isAppMinimized) {
-                delay(250L)
-                continue
-            }
-            if (isTtmlLyrics) {
-                withFrameNanos { }
-            } else {
-                delay(50L)
-            }
-            val sliderPosition = sliderPositionProvider()
+        fun updateForPosition(sliderPosition: Long?) {
             val seekingNow = sliderPosition != null
             if (isSeeking != seekingNow) {
                 isSeeking = seekingNow
@@ -670,6 +708,24 @@ fun Lyrics(
             if (currentLineIndex != newLineIndex) {
                 currentLineIndex = newLineIndex
             }
+        }
+
+        updateForPosition(latestSliderProvider.value())
+        if (!isPlaying) {
+            snapshotFlow { latestSliderProvider.value() }.collect { sliderPosition ->
+                updateForPosition(sliderPosition)
+            }
+            return@LaunchedEffect
+        }
+
+        val isTtmlLyrics = isTtml(lyrics!!)
+        while (isActive) {
+            if (isTtmlLyrics) {
+                withFrameNanos { }
+            } else {
+                delay(50L)
+            }
+            updateForPosition(latestSliderProvider.value())
         }
     }
 

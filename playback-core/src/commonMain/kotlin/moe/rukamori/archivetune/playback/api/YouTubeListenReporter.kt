@@ -149,7 +149,7 @@ class YouTubeListenReporter(
                 session.listenedMs += credited
                 session.pendingMs += credited
             }
-            val threshold = if (!session.hasEnqueued) minimumListenMs().coerceAtLeast(1_000L) else 15_000L
+            val threshold = if (!session.hasEnqueued) minimumListenMs().coerceAtLeast(1_000L) else STEADY_FLUSH_INTERVAL_MS
             if (session.pendingMs >= threshold || (previousPlaying && !playing)) flush(session)
         }
         previousTime = nowMs
@@ -170,6 +170,7 @@ class YouTubeListenReporter(
     }
 
     private companion object {
+        const val STEADY_FLUSH_INTERVAL_MS = 45_000L
         val VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
         const val NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         fun nonce() = buildString { repeat(16) { append(NONCE_ALPHABET[Random.nextInt(64)]) } }

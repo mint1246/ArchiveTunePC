@@ -9,12 +9,14 @@
 
 package moe.rukamori.archivetune.ui.player
 
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +35,11 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -49,6 +55,7 @@ import moe.rukamori.archivetune.innertube.YouTube
 import moe.rukamori.archivetune.utils.StreamClientUtils
 import okhttp3.OkHttpClient
 import timber.log.Timber
+import java.io.File
 import java.io.IOException
 import java.net.Proxy
 import java.net.ProxySelector
@@ -58,6 +65,33 @@ import java.util.Locale
 
 private const val CanvasPlaybackStallCheckIntervalMs = 1_000L
 private const val CanvasPlaybackStallTimeoutMs = 5_000L
+private const val CanvasHlsCacheMaxBytes = 64L * 1024L * 1024L
+
+internal val LocalCanvasPlaybackAllowed = compositionLocalOf { true }
+
+private object CanvasPlaybackSharedResources {
+    val baseOkHttpClient: OkHttpClient by lazy { OkHttpClient() }
+
+    @Volatile
+    private var hlsCache: SimpleCache? = null
+
+    fun getHlsCache(context: Context): SimpleCache? {
+        hlsCache?.let { return it }
+        return synchronized(this) {
+            hlsCache ?: runCatching {
+                val appContext = context.applicationContext
+                val cacheDir = File(appContext.cacheDir, "canvas_hls_cache").apply { mkdirs() }
+                SimpleCache(
+                    cacheDir,
+                    LeastRecentlyUsedCacheEvictor(CanvasHlsCacheMaxBytes),
+                    StandaloneDatabaseProvider(appContext),
+                )
+            }.onFailure { error ->
+                Timber.tag(CanvasPlaybackLogTag).w(error, "Failed to initialize canvas HLS cache")
+            }.getOrNull()?.also { hlsCache = it }
+        }
+    }
+}
 
 @Composable
 internal fun CanvasArtworkPlayer(
@@ -83,16 +117,18 @@ internal fun CanvasArtworkPlayer(
     var currentUrl by remember(initial) { mutableStateOf(initial) }
     var isVideoReady by remember(initial) { mutableStateOf(false) }
     var hasPlaybackFailed by remember(initial) { mutableStateOf(false) }
-    val shouldPlay by rememberUpdatedState(isPlaying)
-    val isStarted = remember(lifecycleOwner) {
-        { lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
+    val canvasPlaybackAllowed = LocalCanvasPlaybackAllowed.current
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
+    val effectivePlay = isPlaying && canvasPlaybackAllowed && isStarted
+    val shouldPlay by rememberUpdatedState(effectivePlay)
 
     val okHttpClient =
         remember(provider) {
             val streamProxy = YouTube.streamOkHttpProxy
-            OkHttpClient
-                .Builder()
+            CanvasPlaybackSharedResources.baseOkHttpClient
+                .newBuilder()
                 .proxySelector(CanvasPlaybackProxySelector(streamProxy))
                 .addInterceptor { chain -> CanvasNetworkAccess.intercept(chain, provider) }
                 .addInterceptor { chain ->
@@ -120,13 +156,24 @@ internal fun CanvasArtworkPlayer(
                 }.build()
         }
     val mediaSourceFactory =
-        remember(okHttpClient) {
-            DefaultMediaSourceFactory(
+        remember(context, okHttpClient) {
+            val upstreamFactory =
                 DefaultDataSource.Factory(
                     context,
                     OkHttpDataSource.Factory(okHttpClient),
-                ),
-            )
+                )
+            val cache = CanvasPlaybackSharedResources.getHlsCache(context)
+            val dataSourceFactory =
+                if (cache != null) {
+                    CacheDataSource
+                        .Factory()
+                        .setCache(cache)
+                        .setUpstreamDataSourceFactory(upstreamFactory)
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                } else {
+                    upstreamFactory
+                }
+            DefaultMediaSourceFactory(dataSourceFactory)
         }
     val renderersFactory =
         remember(context) {
@@ -147,31 +194,26 @@ internal fun CanvasArtworkPlayer(
                             .build()
                     volume = 0f
                     repeatMode = Player.REPEAT_MODE_ONE
-                    playWhenReady = isPlaying
+                    playWhenReady = effectivePlay
                 }
         }
 
-    LaunchedEffect(isPlaying, exoPlayer) {
-        if (hasPlaybackFailed || !isStarted()) {
+    LaunchedEffect(effectivePlay, exoPlayer) {
+        if (hasPlaybackFailed || !effectivePlay) {
             exoPlayer.pause()
         } else {
-            exoPlayer.setCanvasPlayback(isPlaying)
+            exoPlayer.setCanvasPlayback(true)
         }
     }
 
-    LaunchedEffect(currentUrl, isPlaying, primary, fallback, exoPlayer) {
-        if (!isPlaying || fallback.isNullOrBlank() || currentUrl != primary) return@LaunchedEffect
+    LaunchedEffect(currentUrl, effectivePlay, primary, fallback, exoPlayer) {
+        if (!effectivePlay || fallback.isNullOrBlank() || currentUrl != primary) return@LaunchedEffect
 
         var lastPosition = exoPlayer.currentPosition
         var stalledForMs = 0L
 
-        while (isActive && isPlaying && currentUrl == primary) {
+        while (isActive && effectivePlay && currentUrl == primary) {
             delay(CanvasPlaybackStallCheckIntervalMs)
-            if (!isStarted()) {
-                stalledForMs = 0L
-                lastPosition = exoPlayer.currentPosition
-                continue
-            }
 
             val currentPosition = exoPlayer.currentPosition
             val playbackState = exoPlayer.playbackState
@@ -198,18 +240,19 @@ internal fun CanvasArtworkPlayer(
         }
     }
 
-    DisposableEffect(exoPlayer, lifecycleOwner, okHttpClient) {
+    DisposableEffect(exoPlayer, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
+                    isStarted = true
                     if (!hasPlaybackFailed && exoPlayer.playerError == null) {
                         exoPlayer.prepare()
                         exoPlayer.setCanvasPlayback(shouldPlay)
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    isStarted = false
                     exoPlayer.stop()
-                    okHttpClient.dispatcher.cancelAll()
                 }
                 else -> Unit
             }
@@ -240,13 +283,13 @@ internal fun CanvasArtworkPlayer(
 
                 override fun onRenderedFirstFrame() {
                     isVideoReady = true
-                    if (isStarted() && shouldPlay && !hasPlaybackFailed && exoPlayer.playerError == null) {
+                    if (isStarted && shouldPlay && !hasPlaybackFailed && exoPlayer.playerError == null) {
                         exoPlayer.setCanvasPlayback(isPlaying = true)
                     }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (!isStarted() || !shouldPlay || hasPlaybackFailed || exoPlayer.playerError != null) return
+                    if (!isStarted || !shouldPlay || hasPlaybackFailed || exoPlayer.playerError != null) return
                     exoPlayer.setCanvasPlayback(isPlaying = true)
                 }
 
@@ -254,13 +297,13 @@ internal fun CanvasArtworkPlayer(
                     playWhenReady: Boolean,
                     reason: Int,
                 ) {
-                    if (isStarted() && shouldPlay && !playWhenReady && !hasPlaybackFailed && exoPlayer.playerError == null) {
+                    if (isStarted && shouldPlay && !playWhenReady && !hasPlaybackFailed && exoPlayer.playerError == null) {
                         exoPlayer.setCanvasPlayback(isPlaying = true)
                     }
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (isStarted() && shouldPlay && !isPlaying && !hasPlaybackFailed && exoPlayer.playerError == null) {
+                    if (isStarted && shouldPlay && !isPlaying && !hasPlaybackFailed && exoPlayer.playerError == null) {
                         exoPlayer.setCanvasPlayback(isPlaying = true)
                     }
                 }
@@ -293,16 +336,15 @@ internal fun CanvasArtworkPlayer(
 
         exoPlayer.stop()
         exoPlayer.setMediaItem(mediaItem)
-        if (isStarted()) {
+        if (isStarted) {
             exoPlayer.prepare()
-            exoPlayer.setCanvasPlayback(isPlaying)
+            exoPlayer.setCanvasPlayback(shouldPlay)
         }
     }
 
     DisposableEffect(exoPlayer) {
         onDispose {
             exoPlayer.release()
-            okHttpClient.dispatcher.cancelAll()
         }
     }
 

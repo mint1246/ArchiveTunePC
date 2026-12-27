@@ -9,8 +9,13 @@ package moe.rukamori.archivetune
 
 import android.app.ActivityManager
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -34,6 +39,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import moe.rukamori.archivetune.canvas.StartCanvasPolicyUseCase
 import moe.rukamori.archivetune.constants.*
 import moe.rukamori.archivetune.downloads.DownloadedArtworkRepository
@@ -71,6 +77,7 @@ import java.net.Proxy
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import kotlin.coroutines.resume
 import kotlin.system.exitProcess
 
 @HiltAndroidApp
@@ -133,22 +140,96 @@ class App :
         initializeDeferredAsync()
     }
 
+    private fun isProcessForeground(): Boolean {
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        return activityManager.runningAppProcesses?.any { processInfo ->
+            processInfo.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND &&
+                processInfo.processName == packageName
+        } == true
+    }
+
+    private fun isNetworkConnected(connectivityManager: ConnectivityManager): Boolean {
+        val network = connectivityManager.activeNetwork ?: return false
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private suspend fun awaitNetworkConnected() {
+        val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        if (isNetworkConnected(connectivityManager)) return
+        suspendCancellableCoroutine<Unit> { continuation ->
+            val callback =
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                            networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                            continuation.isActive
+                        ) {
+                            runCatching { connectivityManager.unregisterNetworkCallback(this) }
+                            continuation.resume(Unit)
+                        }
+                    }
+
+                    override fun onAvailable(network: Network) {
+                        val capabilities = connectivityManager.getNetworkCapabilities(network)
+                        if (capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                            continuation.isActive
+                        ) {
+                            runCatching { connectivityManager.unregisterNetworkCallback(this) }
+                            continuation.resume(Unit)
+                        }
+                    }
+                }
+            val request =
+                NetworkRequest
+                    .Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+            val registered = runCatching { connectivityManager.registerNetworkCallback(request, callback) }.isSuccess
+            if (!registered) {
+                if (continuation.isActive) continuation.resume(Unit)
+                return@suspendCancellableCoroutine
+            }
+            if (isNetworkConnected(connectivityManager) && continuation.isActive) {
+                runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+                continuation.resume(Unit)
+                return@suspendCancellableCoroutine
+            }
+            continuation.invokeOnCancellation {
+                runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+            }
+        }
+    }
+
     private fun initializeGatekeeper() {
         applicationScope.launch(Dispatchers.IO) {
+            var attempt = 0
             while (isActive) {
+                awaitNetworkConnected()
                 val result = runGatekeeperCheckUseCase()
                 when (result) {
                     GatekeeperResult.Allowed -> return@launch
                     GatekeeperResult.Unavailable -> Unit
                     is GatekeeperResult.Blocked -> if (!result.retryable) return@launch
                 }
-                delay(GATEKEEPER_RETRY_INTERVAL_MILLIS)
+                val delayMs = GATEKEEPER_RETRY_BACKOFF_MILLIS[attempt.coerceAtMost(GATEKEEPER_RETRY_BACKOFF_MILLIS.lastIndex)]
+                attempt++
+                delay(delayMs)
             }
         }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            applicationScope.launch {
+                BotGuardTokenGenerator.onAppBackgrounded()
+            }
+        }
         youtubeiStreamRepository.trimMemory(level)
     }
 
@@ -279,7 +360,9 @@ class App :
                     if (previousFingerprint != authState.fingerprint) {
                         YTPlayerUtils.clearPlaybackAuthCaches()
                         youtubeiStreamRepository.invalidateSessions()
-                        YTPlayerUtils.preWarmYoutubeiPoTokens(authState)
+                        if (isProcessForeground()) {
+                            YTPlayerUtils.preWarmYoutubeiPoTokens(authState)
+                        }
                     }
                 }
         }
@@ -399,7 +482,7 @@ class App :
     }
 
     companion object {
-        private const val GATEKEEPER_RETRY_INTERVAL_MILLIS = 30_000L
+        private val GATEKEEPER_RETRY_BACKOFF_MILLIS = longArrayOf(30_000L, 60_000L, 120_000L, 300_000L, 900_000L)
 
         lateinit var instance: App
             private set

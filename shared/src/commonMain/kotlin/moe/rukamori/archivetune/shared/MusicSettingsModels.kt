@@ -129,6 +129,9 @@ data class MusicSettings(
     val lyricsOffsetMs: Long = 0L,
     val enableLrclib: Boolean = true,
     val enableYouLyPlus: Boolean = true,
+    val showLyricsPlayerControls: Boolean = true,
+    val queueEditLock: Boolean = false,
+    val autoLoadMore: Boolean = true,
     // Content
     val contentLanguage: String = "system",
     val contentCountry: String = "system",

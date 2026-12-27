@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Keep this host composed over the application's content for both player anchors. */
@@ -44,9 +46,14 @@ internal fun AndroidPlayerHost(
     collapsedBottomInset: Dp = 0.dp,
     onProgressChange: (Float) -> Unit = {},
     onPresenceChange: (Float) -> Unit = {},
+    onLyricsVisibilityChange: (Boolean) -> Unit = {},
 ) {
-    val playback by controller.playback.collectAsState()
-    if (playback.track == null) return
+    val playbackTrack by remember(controller) {
+        controller.playback.map { it.track }.distinctUntilChanged()
+    }.collectAsState(controller.playback.value.track)
+    val uiState by controller.state.collectAsState()
+    val activeTrack = playbackTrack ?: uiState.queue.getOrNull(uiState.queueIndex)
+    if (activeTrack == null) return
     BoxWithConstraints(modifier.fillMaxSize()) {
         val height = maxHeight
         val collapsed = (70.dp + collapsedBottomInset).coerceAtMost(height)
@@ -138,7 +145,12 @@ internal fun AndroidPlayerHost(
                 .clip(RoundedCornerShape(topStart = if (progress < 1f) 16.dp else 0.dp, topEnd = if (progress < 1f) 16.dp else 0.dp)),
         ) {
             if (progress > 0f) Box(Modifier.fillMaxSize().graphicsLayer { alpha = ((progress - .25f) * 4f).coerceIn(0f, 1f) }) {
-                AndroidFullPlayer(controller, onClose = { settle(false, true) }, onOverlayVisibilityChange = { overlayOpen = it })
+                AndroidFullPlayer(
+                    controller,
+                    onClose = { settle(false, true) },
+                    onOverlayVisibilityChange = { overlayOpen = it },
+                    onLyricsVisibilityChange = onLyricsVisibilityChange,
+                )
             }
             if (progress < 1f) Box(Modifier.fillMaxWidth().height(collapsed).graphicsLayer { alpha = 1f - (progress * 4f).coerceAtMost(1f) }) {
                 AndroidMiniPlayer(controller, onOpen = { settle(true, true) }, navigationProximity = navigationProximity * presence,

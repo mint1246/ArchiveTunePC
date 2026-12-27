@@ -8,6 +8,7 @@
 package moe.rukamori.archivetune.lyrics
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,6 +34,33 @@ class LyricsFetchCoordinatorTest {
         val low = fakeProvider("low") { Result.success("a much richer lower-priority translation") }
 
         assertEquals("short", coordinator.fetchOrdered(listOf(high, low), query))
+    }
+
+    @Test
+    fun fetchOrdered_cancelsLowerPriorityProvidersOnceHigherPrioritySucceeds() = runBlocking {
+        val coordinator = coordinator(timeoutMs = 10_000L)
+        val slowStarted = CompletableDeferred<Unit>()
+        var lowerCancelled = false
+        val high =
+            fakeProvider("high", getLyrics = {
+                slowStarted.await()
+                Result.success("winner")
+            })
+        val slowLow =
+            fakeProvider("slowLow", getLyrics = {
+                slowStarted.complete(Unit)
+                try {
+                    delay(10_000L)
+                    Result.success("slow")
+                } catch (e: CancellationException) {
+                    lowerCancelled = true
+                    throw e
+                }
+            })
+
+        val result = coordinator.fetchOrdered(listOf(high, slowLow), query)
+        assertEquals("winner", result)
+        assertTrue(lowerCancelled)
     }
 
     @Test

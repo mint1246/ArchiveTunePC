@@ -46,16 +46,25 @@ import coil3.compose.AsyncImage
 import moe.rukamori.archivetune.shared.resources.*
 import org.jetbrains.compose.resources.painterResource
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 
+val LocalAppInBackground = staticCompositionLocalOf { false }
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ArchiveTuneApp(controller: MusicController) {
+fun ArchiveTuneApp(
+    controller: MusicController,
+    isAppInBackground: StateFlow<Boolean>? = null,
+) {
+    val appInBackground = isAppInBackground?.collectAsState()?.value ?: false
     val browse by controller.browse.collectAsState()
     val library = controller.library?.collectAsState()?.value
-    val track by remember(controller) { controller.playback.map { it.track }.distinctUntilChanged() }.collectAsState(null)
+    val uiState by controller.state.collectAsState()
+    val playbackTrack by remember(controller) { controller.playback.map { it.track }.distinctUntilChanged() }.collectAsState(null)
+    val track = playbackTrack ?: uiState.queue.getOrNull(uiState.queueIndex)
     val settings = library?.settings ?: MusicSettings()
     val newsState = controller.news?.state?.collectAsState()?.value
     val hasUnreadNews = remember(newsState?.items, library?.readNewsIds) {
@@ -63,11 +72,27 @@ fun ArchiveTuneApp(controller: MusicController) {
         items.isNotEmpty() && items.any { it.id !in library?.readNewsIds.orEmpty() }
     }
     var page by rememberSaveable { mutableStateOf(settings.defaultOpenTab.routeName) }
+    var userSwitchedTab by rememberSaveable { mutableStateOf(false) }
+    var appliedDefaultTab by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(library?.isLoaded, settings.defaultOpenTab) {
+        if (library?.isLoaded == true && !appliedDefaultTab && !userSwitchedTab) {
+            page = settings.defaultOpenTab.routeName
+            appliedDefaultTab = true
+        }
+    }
     var route by rememberSaveable { mutableStateOf("main") }
     var playerOpen by rememberSaveable { mutableStateOf(false) }
+    var lyricsOpen by remember { mutableStateOf(false) }
     var playerProgress by remember { mutableFloatStateOf(0f) }
     var playerPresence by remember { mutableFloatStateOf(0f) }
     var more by remember { mutableStateOf(false) }
+    DisposableEffect(controller) {
+        controller.setDeferLyricsUntilVisible(true)
+        onDispose { controller.setDeferLyricsUntilVisible(false) }
+    }
+    LaunchedEffect(controller, playerOpen, lyricsOpen) {
+        controller.setLyricsVisible(playerOpen && lyricsOpen)
+    }
     val theme = settings.theme
     val screenStates = rememberSaveableStateHolder()
     val scrollRequests = remember { MutableSharedFlow<String>(extraBufferCapacity = 1) }
@@ -95,14 +120,23 @@ fun ArchiveTuneApp(controller: MusicController) {
     val doubleTapTimeout = LocalViewConfiguration.current.doubleTapTimeoutMillis
     var lastSearchClick by remember { mutableStateOf<Long?>(null) }
     val useDynamicBackdrop = settings.dynamicTheme && !settings.disableBlur && settings.playerBackgroundStyle != MusicPlayerBackgroundStyle.SOLID
+    val shellBackdropVisible = route != "wrapped" &&
+        !(playerOpen && settings.playerBackgroundStyle != MusicPlayerBackgroundStyle.DEFAULT) &&
+        !(playerOpen && lyricsOpen)
+    CompositionLocalProvider(LocalAppInBackground provides appInBackground) {
     ArchiveTuneTheme(
         theme = theme,
         artworkUrl = if (useDynamicBackdrop) track?.artworkUrl else null,
         pureBlack = settings.pureBlack,
         dynamicTheme = useDynamicBackdrop,
+        disableAnimations = settings.disableAnimations,
     ) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(alpha = 1f))) {
-            if (useDynamicBackdrop) ShellArtworkBackdrop(controller)
+            if (useDynamicBackdrop) ShellArtworkBackdrop(
+                controller,
+                animationsDisabled = settings.disableAnimations,
+                isVisible = shellBackdropVisible,
+            )
             // MainActivity hides the shell's drawing as soon as the dynamic player's
             // expanded anchor is targeted. Keep its composition/scroll state alive.
             Box(Modifier.fillMaxSize().drawWithContent { if (!playerOpen) drawContent() }
@@ -189,6 +223,7 @@ fun ArchiveTuneApp(controller: MusicController) {
                                         scrollRequests.tryEmit(destination)
                                         navigationScope.launch { currentHeader.state.resetAndroidHeaderOffset() }
                                     }
+                                    userSwitchedTab = true
                                     page = destination; route = if (doubleSearch) "query" else "main"; controller.clearBrowse()
                                 }, modifier = Modifier.weight(1f), icon = {
                                     Crossfade(targetState = page == destination, animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(), label = "navigationItemIcon") { selected ->
@@ -219,17 +254,30 @@ fun ArchiveTuneApp(controller: MusicController) {
                 AndroidPlayerHost(controller, expanded = playerOpen, onExpandedChange = { playerOpen = it }, modifier = Modifier.zIndex(1f),
                     navigationProximity = navProximity,
                     collapsedBottomInset = bottomInset + navHeight + 14.dp * navProximity,
-                    onProgressChange = { playerProgress = it }, onPresenceChange = { playerPresence = it })
+                    onProgressChange = { playerProgress = it }, onPresenceChange = { playerPresence = it },
+                    onLyricsVisibilityChange = { lyricsOpen = it })
             }
             AndroidPlaybackErrorDialog(controller)
         }
     }
+    }
 }
 
 @Composable
-private fun ShellArtworkBackdrop(controller: MusicController) {
+private fun ShellArtworkBackdrop(
+    controller: MusicController,
+    animationsDisabled: Boolean = false,
+    isVisible: Boolean = true,
+) {
+    val uiState by controller.state.collectAsState()
     val artwork by remember(controller) { controller.playback.map { it.track?.artworkUrl to it.isPlaying }.distinctUntilChanged() }.collectAsState(null to false)
-    if (artwork.first != null) AndroidDynamicBackdrop(artwork.first, isPlaying = artwork.second)
+    val effectiveArtwork = artwork.first ?: uiState.queue.getOrNull(uiState.queueIndex)?.artworkUrl
+    if (effectiveArtwork != null) AndroidDynamicBackdrop(
+        effectiveArtwork,
+        isPlaying = artwork.second,
+        animationsDisabled = animationsDisabled,
+        isVisible = isVisible,
+    )
 }
 
 @Composable

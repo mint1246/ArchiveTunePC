@@ -429,10 +429,20 @@ internal object CatalogParsing {
     fun homeContinuation(response: JsonElement): String? {
         var token: String? = null
         walkRenderers(response) { key, child ->
-            if (key == "nextContinuationData") {
-                if (token == null) token = child.field("continuation").str()
-                true
-            } else false
+            when (key) {
+                "nextContinuationData" -> {
+                    if (token == null) token = child.field("continuation").str()
+                    true
+                }
+                "continuationItemRenderer" -> {
+                    if (token == null) {
+                        token = child.field("continuationEndpoint").field("continuationCommand").field("token").str()
+                            ?: child.field("continuationEndpoint").field("nextContinuationData").field("continuation").str()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
         return token
     }
@@ -460,16 +470,34 @@ internal object CatalogParsing {
         return account
     }
 
-    fun searchSuggestions(response: JsonElement): List<String> {
+    fun searchSuggestions(response: JsonElement): List<String> = searchSuggestionsRich(response).queries
+
+    fun searchSuggestionsRich(response: JsonElement): MusicSearchSuggestions {
         val queries = mutableListOf<String>()
+        val items = linkedMapOf<String, MusicCatalogItem>()
         walkRenderers(response) { key, value ->
-            if (key == "searchSuggestionRenderer") {
-                value.field("suggestion").displayText()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 }
-                    ?.let { if (queries.size < 20 && it !in queries) queries += it }
-                true
-            } else false
+            when (key) {
+                "searchSuggestionRenderer" -> {
+                    value.field("suggestion").displayText()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 }
+                        ?.let { if (queries.size < 20 && it !in queries) queries += it }
+                    true
+                }
+                "musicResponsiveListItemRenderer" -> {
+                    if (items.size < 10) {
+                        parseCatalogItem(key, value)?.let { item ->
+                            val id = when (item) {
+                                is MusicCatalogItem.Track -> "track:${item.track.id}"
+                                is MusicCatalogItem.Browse -> "browse:${item.id}"
+                            }
+                            if (!items.containsKey(id)) items[id] = item
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
         }
-        return queries
+        return MusicSearchSuggestions(queries = queries, items = items.values.toList())
     }
 
     private const val MAX_SEARCH_RESULTS = 60
@@ -484,6 +512,7 @@ internal object CatalogParsing {
     )
     private val durationPattern = Regex("""^\d{1,3}:\d{2}(?::\d{2})?$""")
     private val codecPattern = Regex("""(?i)\bcodecs\s*=\s*["']?([^"';\s]+)""")
+    private val hlsAttributePattern = Regex("""([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))""")
     private val aacItags = setOf(139, 140, 141, 256, 258, 325, 328)
 
     fun search(response: JsonElement): List<MusicTrack> {
@@ -646,38 +675,241 @@ internal object CatalogParsing {
         return chips
     }
 
-    fun browse(response: JsonElement): MusicBrowsePage {
+    fun browse(response: JsonElement, browseId: String? = null): MusicBrowsePage {
         var title: String? = null
         var subtitle: String? = null
         var image: String? = null
         var metadata: String? = null
         var description: String? = null
+        var artistName: String? = null
+        var artistId: String? = null
+        var playlistId: String? = null
+        var isAlbumHeader = browseId?.startsWith("MPRE", ignoreCase = true) == true
+        var isArtistPage = browseId?.startsWith("UC") == true || browseId?.startsWith("MPLA") == true
+        var isPodcastPage = browseId?.startsWith("MPSPP") == true
         val tracks = mutableListOf<MusicTrack>()
+        val gridItems = mutableListOf<MusicCatalogItem>()
         var continuation: String? = null
+
+        // Background artwork is frequently the highest-resolution cover on Album & Artist pages.
+        val backgroundImage = artwork(response.field("background"))
+
+        fun extractHeaderArtist(header: JsonObject) {
+            val straplineRuns = header.field("straplineTextOne").field("runs").elements()
+            if (straplineRuns.isNotEmpty()) {
+                val names = mutableListOf<String>()
+                straplineRuns.forEach { run ->
+                    val text = run.field("text").str()?.trim()
+                    if (!text.isNullOrBlank() && text != "•" && text != "·" && text != "&" && text != ",") {
+                        names += text
+                    }
+                    val endpoint = run.field("navigationEndpoint").field("browseEndpoint")
+                    val id = endpoint.field("browseId").str()
+                    if (artistId == null && id != null && (id.startsWith("UC") ||
+                            endpoint.field("browseEndpointContextSupportedConfigs")
+                                .field("browseEndpointContextMusicConfig").field("pageType").str()
+                                .orEmpty().contains("ARTIST"))) {
+                        artistId = id
+                    }
+                }
+                if (artistName == null && names.isNotEmpty()) {
+                    artistName = names.joinToString(", ")
+                }
+            }
+            if (artistName == null) {
+                val subtitleRuns = header.field("subtitle").field("runs").elements()
+                subtitleRuns.forEach { run ->
+                    val endpoint = run.field("navigationEndpoint").field("browseEndpoint")
+                    val id = endpoint.field("browseId").str()
+                    val text = run.field("text").str()?.trim()
+                    if (id != null && !text.isNullOrBlank() &&
+                        (id.startsWith("UC") ||
+                            endpoint.field("browseEndpointContextSupportedConfigs")
+                                .field("browseEndpointContextMusicConfig").field("pageType").str()
+                                .orEmpty().contains("ARTIST"))
+                    ) {
+                        if (artistName == null) artistName = text
+                        if (artistId == null) artistId = id
+                    }
+                }
+            }
+        }
+
+        fun extractPlaylistId(node: JsonElement?) {
+            if (playlistId != null || node == null) return
+            val candidates = listOf(
+                node.field("watchPlaylistEndpoint").field("playlistId").str(),
+                node.field("watchEndpoint").field("playlistId").str(),
+                node.field("navigationEndpoint").field("watchPlaylistEndpoint").field("playlistId").str(),
+                node.field("navigationEndpoint").field("watchEndpoint").field("playlistId").str(),
+                node.field("playNavigationEndpoint").field("watchPlaylistEndpoint").field("playlistId").str(),
+                node.field("playNavigationEndpoint").field("watchEndpoint").field("playlistId").str(),
+            )
+            playlistId = candidates.firstOrNull { !it.isNullOrBlank() }
+        }
+
+        fun consumeHeader(header: JsonObject) {
+            if (title == null) {
+                title = header.field("title").displayText()
+            }
+            if (subtitle == null) {
+                subtitle = header.field("subtitle").displayText() ?: header.field("secondSubtitle").displayText()
+            }
+            if (image == null) {
+                image = artwork(header)
+                    ?: artwork(header.field("foregroundThumbnail"))
+            }
+            if (metadata == null) {
+                metadata = header.field("secondSubtitle").displayText()
+            }
+            if (description == null) {
+                description = header.field("description").field("musicDescriptionShelfRenderer").field("description").displayText()
+                    ?: header.field("description").displayText()
+            }
+            val subtitleLower = header.field("subtitle").displayText().orEmpty().lowercase()
+            if (subtitleLower.startsWith("album") || subtitleLower.startsWith("ep") || subtitleLower.startsWith("single")) {
+                isAlbumHeader = true
+            }
+            extractHeaderArtist(header)
+            extractPlaylistId(header.field("playButton").field("buttonRenderer"))
+            header.field("buttons").elements().forEach { btn ->
+                extractPlaylistId(btn.field("musicPlayButtonRenderer"))
+                extractPlaylistId(btn.field("buttonRenderer"))
+            }
+        }
+
+        val headerRenderers = setOf(
+            "musicDetailHeaderRenderer",
+            "musicResponsiveHeaderRenderer",
+            "musicImmersiveHeaderRenderer",
+            "musicVisualHeaderRenderer",
+            "musicHeaderRenderer",
+        )
         walkRenderers(response) { key, child ->
             when {
                 key == "nextContinuationData" -> {
                     if (continuation == null) continuation = child.field("continuation").str()
                     true
                 }
-                key in setOf("musicDetailHeaderRenderer", "musicResponsiveHeaderRenderer", "musicImmersiveHeaderRenderer") -> {
-                    if (title == null) {
-                        title = child.field("title").displayText()
-                        subtitle = child.field("subtitle").displayText() ?: child.field("secondSubtitle").displayText()
-                        image = artwork(child)
-                        metadata = child.field("secondSubtitle").displayText()
-                        description = child.field("description").displayText()
+                key == "continuationItemRenderer" -> {
+                    if (continuation == null) {
+                        continuation = child.field("continuationEndpoint").field("continuationCommand").field("token").str()
+                            ?: child.field("continuationEndpoint").field("nextContinuationData").field("continuation").str()
                     }
+                    true
+                }
+                key == "musicEditablePlaylistDetailHeaderRenderer" -> {
+                    (child.field("header").field("musicResponsiveHeaderRenderer") as? JsonObject)?.let(::consumeHeader)
+                    (child.field("header").field("musicDetailHeaderRenderer") as? JsonObject)?.let(::consumeHeader)
+                    false
+                }
+                key in headerRenderers -> {
+                    consumeHeader(child)
+                    false
+                }
+                key == "gridHeaderRenderer" -> {
+                    if (title == null) title = child.field("title").displayText()
+                    true
+                }
+                key == "gridRenderer" || key == "gridContinuation" -> {
+                    if (title == null) {
+                        title = child.field("header").field("gridHeaderRenderer").field("title").displayText()
+                    }
+                    child.field("items").elements().take(200).forEach { wrapper ->
+                        (wrapper as? JsonObject)?.forEach { (type, renderer) ->
+                            if (renderer is JsonObject && type in rendererNames + "musicMultiRowListItemRenderer") {
+                                parseCatalogItem(type, renderer)?.let(gridItems::add)
+                            }
+                        }
+                    }
+                    // Also check continuations inside gridRenderer/gridContinuation
+                    if (continuation == null) {
+                        continuation = child.field("continuations").elements().firstNotNullOfOrNull {
+                            it.field("nextContinuationData").field("continuation").str()
+                        }
+                    }
+                    true
+                }
+                key == "musicPlayButtonRenderer" -> {
+                    extractPlaylistId(child)
                     false
                 }
                 key == "musicResponsiveListItemRenderer" && tracks.size < 500 -> {
                     parseSearchRenderer(key, child)?.let(tracks::add)
                     true
                 }
+                key == "musicMultiRowListItemRenderer" && tracks.size < 500 -> {
+                    parseSearchRenderer(key, child)?.let(tracks::add)
+                    true
+                }
                 else -> false
             }
         }
-        return MusicBrowsePage(title.orEmpty(), subtitle, image, tracks, home(response), continuation, metadata, description)
+
+        // Also check microformat / urlCanonical for playlistId if still missing
+        if (playlistId == null) {
+            val canonical = response.field("microformat").field("microformatDataRenderer").field("urlCanonical").str()
+            if (canonical != null && "list=" in canonical) {
+                playlistId = canonical.substringAfter("list=").substringBefore('&').takeIf(String::isNotBlank)
+            }
+        }
+
+        val resolvedImage = image ?: backgroundImage
+        val resolvedTitle = title.orEmpty()
+
+        // Propagate album/podcast header metadata onto tracks that omit per-row artwork/artist
+        // (matching Android AlbumPage.getSong and PodcastPage).
+        val enrichedTracks = tracks.map { track ->
+            val fallbackArtist = when {
+                isAlbumHeader -> artistName.orEmpty()
+                isArtistPage -> resolvedTitle
+                isPodcastPage -> artistName ?: resolvedTitle
+                else -> artistName.orEmpty()
+            }
+            val fallbackArtistId = when {
+                isArtistPage -> browseId
+                else -> artistId
+            }
+            track.copy(
+                artworkUrl = track.artworkUrl ?: resolvedImage,
+                artist = track.artist.ifBlank { fallbackArtist },
+                artistId = track.artistId ?: fallbackArtistId,
+                albumId = track.albumId ?: if (isAlbumHeader) browseId else null,
+                albumName = track.albumName ?: if (isAlbumHeader && resolvedTitle.isNotBlank()) resolvedTitle else null,
+            )
+        }
+
+        // On Artist pages, home(response) also picks up the Top Songs musicShelfRenderer whose
+        // tracks were already collected into enrichedTracks. Avoid rendering Songs twice!
+        val trackIdSet = enrichedTracks.map { it.id }.toSet()
+        val parsedShelves = home(response).filterNot { shelf ->
+            isArtistPage &&
+                trackIdSet.isNotEmpty() &&
+                shelf.items.isNotEmpty() &&
+                shelf.items.all { it is MusicCatalogItem.Track && it.track.id in trackIdSet }
+        }
+
+        val distinctGridItems = gridItems.distinctBy { item ->
+            when (item) {
+                is MusicCatalogItem.Track -> "track:${item.track.id}"
+                is MusicCatalogItem.Browse -> "browse:${item.id}:${item.params.orEmpty()}"
+            }
+        }
+
+        return MusicBrowsePage(
+            title = resolvedTitle,
+            subtitle = subtitle,
+            artworkUrl = resolvedImage,
+            tracks = enrichedTracks,
+            shelves = parsedShelves,
+            continuation = continuation,
+            metadata = metadata,
+            description = description,
+            artistName = artistName,
+            artistId = artistId,
+            playlistId = playlistId,
+            gridItems = distinctGridItems,
+        )
     }
 
     private fun parseCatalogItem(type: String, renderer: JsonObject): MusicCatalogItem? {
@@ -696,9 +928,10 @@ internal object CatalogParsing {
             val pageType = endpoint.field("browseEndpointContextSupportedConfigs")
                 .field("browseEndpointContextMusicConfig").field("pageType").str().orEmpty()
             val kind = when {
-                pageType.contains("ARTIST") || id.startsWith("UC") -> MusicBrowseKind.ARTIST
+                pageType.contains("ARTIST") || id.startsWith("UC") || id.startsWith("MPLA") -> MusicBrowseKind.ARTIST
                 pageType.contains("ALBUM") || id.startsWith("MPRE") -> MusicBrowseKind.ALBUM
-                pageType.contains("PLAYLIST") || id.startsWith("VL") -> MusicBrowseKind.PLAYLIST
+                pageType.contains("PODCAST") || id.startsWith("MPSPP") -> MusicBrowseKind.PODCAST
+                pageType.contains("PLAYLIST") || id.startsWith("VL") || id.startsWith("OLAK") || id.startsWith("PL") -> MusicBrowseKind.PLAYLIST
                 else -> MusicBrowseKind.OTHER
             }
             return MusicCatalogItem.Browse(id, title, secondary, artwork(renderer), kind, endpoint.field("params").str())
@@ -710,12 +943,15 @@ internal object CatalogParsing {
         val candidates = listOf(
             renderer.field("thumbnail").field("musicThumbnailRenderer").field("thumbnail"),
             renderer.field("thumbnailRenderer").field("musicThumbnailRenderer").field("thumbnail"),
-            renderer.field("thumbnail"), renderer.field("thumbnailRenderer").field("thumbnail"),
+            renderer.field("musicThumbnailRenderer").field("thumbnail"),
+            renderer.field("thumbnail").field("croppedSquareThumbnailRenderer").field("thumbnail"),
+            renderer.field("thumbnail"),
+            renderer.field("thumbnailRenderer").field("thumbnail"),
         )
         return candidates.firstNotNullOfOrNull { candidate ->
             (candidate.field("thumbnails").elements() + candidate.field("croppedSquareThumbnailRenderer")
                 .field("thumbnail").field("thumbnails").elements()).asReversed()
-                .firstNotNullOfOrNull { it.field("url").str()?.takeIf(::isPublicThumbnail) }
+                .firstNotNullOfOrNull { normalizedPublicThumbnail(it.field("url").str()) }
         }
     }
 
@@ -861,28 +1097,65 @@ internal object CatalogParsing {
         )
     }
 
-    /** Bounded HLS projection: prefer AAC-LC's audio-only rendition, retain master otherwise. */
-    fun hlsAudioRendition(manifest: String): String? {
+    /** Bounded HLS projection: select an audio-only rendition matching [audioQuality], never video. */
+    fun hlsAudioRendition(
+        manifest: String,
+        audioQuality: MusicAudioQuality = MusicAudioQuality.AUTO,
+    ): String? {
         if (manifest.length > 512_000 || !manifest.trimStart().startsWith("#EXTM3U")) return null
         val lines = manifest.lineSequence().take(2000).toList()
         fun attributes(line: String): Map<String, String> =
-            Regex("([A-Z0-9-]+)=(?:\"([^\"]*)\"|([^,]*))").findAll(line.substringAfter(':'))
-                .associate { it.groupValues[1] to (it.groups[2]?.value ?: it.groupValues[3]) }
+            hlsAttributePattern.findAll(line.substringAfter(':'))
+                .associate { it.groupValues[1] to (it.groups[2]?.value ?: it.groups[3]?.value.orEmpty()) }
         val codecs = mutableMapOf<String, String>()
+        val bandwidths = mutableMapOf<String, Long>()
         lines.filter { it.startsWith("#EXT-X-STREAM-INF:") }.forEach { line ->
             val fields = attributes(line)
-            fields["AUDIO"]?.let { codecs[it] = fields["CODECS"].orEmpty() }
+            val groupId = fields["AUDIO"] ?: return@forEach
+            val codec = fields["CODECS"].orEmpty()
+            if (codec.isNotEmpty() && codecs[groupId].isNullOrEmpty()) {
+                codecs[groupId] = codec
+            }
+            val bw = fields["AVERAGE-BANDWIDTH"]?.toLongOrNull()
+                ?: fields["BANDWIDTH"]?.toLongOrNull()
+            if (bw != null && bw > 0L) {
+                val existing = bandwidths[groupId]
+                if (existing == null || bw < existing) bandwidths[groupId] = bw
+            }
         }
-        return lines.asSequence().filter { it.startsWith("#EXT-X-MEDIA:") }.map(::attributes)
+        val preferLow = audioQuality == MusicAudioQuality.LOW
+        val candidates = lines.asSequence().filter { it.startsWith("#EXT-X-MEDIA:") }.map(::attributes)
             .filter { it["TYPE"] == "AUDIO" }
             .mapNotNull { fields ->
                 val url = validatedMediaUrl(fields["URI"])?.takeUnless(::hasEncryptedSignature) ?: return@mapNotNull null
-                val codec = codecs[fields["GROUP-ID"]].orEmpty()
-                val rank = when { "mp4a.40.2" in codec -> 2; "mp4a.40.5" in codec -> 1; else -> 0 }
-                Triple(rank, fields["DEFAULT"] == "YES", url)
-            }.sortedWith(compareByDescending<Triple<Int, Boolean, String>> { it.first }.thenByDescending { it.second })
-            .firstOrNull()?.third
+                val groupId = fields["GROUP-ID"]
+                val codec = codecs[groupId].orEmpty()
+                val bandwidth = bandwidths[groupId]
+                val codecRank = if (preferLow) {
+                    when { "mp4a.40.5" in codec -> 2; "mp4a.40.2" in codec -> 1; else -> 0 }
+                } else {
+                    when { "mp4a.40.2" in codec -> 2; "mp4a.40.5" in codec -> 1; else -> 0 }
+                }
+                HlsAudioCandidate(codecRank, bandwidth, fields["DEFAULT"] == "YES", url)
+            }
+        val comparator = if (preferLow) {
+            compareByDescending<HlsAudioCandidate> { it.codecRank }
+                .thenBy { it.bandwidth ?: Long.MAX_VALUE }
+                .thenByDescending { it.isDefault }
+        } else {
+            compareByDescending<HlsAudioCandidate> { it.codecRank }
+                .thenByDescending { it.bandwidth ?: 0L }
+                .thenByDescending { it.isDefault }
+        }
+        return candidates.sortedWith(comparator).firstOrNull()?.url
     }
+
+    private data class HlsAudioCandidate(
+        val codecRank: Int,
+        val bandwidth: Long?,
+        val isDefault: Boolean,
+        val url: String,
+    )
 
     internal fun isYouTubeVideoId(id: String): Boolean =
         id.length == 11 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
@@ -955,9 +1228,12 @@ internal object CatalogParsing {
                 ?: artistFromRuns(renderer.field("subtitle"))
                 ?: ""
         ).trim()
-        val durationText = renderer.field("fixedColumns").elements().firstOrNull()
-            .field("musicResponsiveListItemFixedColumnRenderer").field("text").displayText()
+        val durationText = renderer.field("fixedColumns").elements().firstOrNull()?.let { col ->
+            col.field("musicResponsiveListItemFixedColumnRenderer").field("text").displayText()
+                ?: col.field("musicResponsiveListItemFlexColumnRenderer").field("text").displayText()
+        }
             ?: renderer.field("lengthText").displayText()
+            ?: renderer.field("playbackProgress").field("musicPlaybackProgressRenderer").field("durationText").displayText()
             ?: renderer.field("thumbnailOverlays").elements().firstOrNull()
                 .field("thumbnailOverlayTimeStatusRenderer").field("text").displayText()
         val duration = parseDuration(durationText)
@@ -969,6 +1245,8 @@ internal object CatalogParsing {
         val thumbnails = listOf(
             renderer.field("thumbnail").field("musicThumbnailRenderer").field("thumbnail").field("thumbnails"),
             renderer.field("thumbnailRenderer").field("musicThumbnailRenderer").field("thumbnail").field("thumbnails"),
+            renderer.field("thumbnail").field("musicAnimatedThumbnailRenderer").field("backupRenderer")
+                .field("musicThumbnailRenderer").field("thumbnail").field("thumbnails"),
             renderer.field("thumbnail").field("thumbnails"),
             renderer.field("thumbnailRenderer").field("thumbnail").field("thumbnails"),
             renderer.field("thumbnail").field("musicThumbnailRenderer").field("thumbnail")
@@ -976,7 +1254,7 @@ internal object CatalogParsing {
         )
         val artwork = thumbnails.firstNotNullOfOrNull { thumbList ->
             thumbList.elements().asReversed().firstNotNullOfOrNull { thumb ->
-                thumb.field("url").str()?.takeIf(::isPublicThumbnail)
+                normalizedPublicThumbnail(thumb.field("url").str())
             }
         }
         return MusicTrack(
@@ -992,13 +1270,34 @@ internal object CatalogParsing {
         )
     }
 
-    private fun artistFromRuns(text: JsonElement?): String? =
-        text.field("runs").elements().mapNotNull { it.field("text").str()?.trim() }
+    private val noiseMetadataPattern = Regex(
+        """^(\d{4}|\d+(?:[.,]\d+)?[KMBkmb]?\s+(?:plays?|views?|listeners?|subscribers?|songs?|tracks?|episodes?)|episode)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun artistFromRuns(text: JsonElement?): String? {
+        val runs = text.field("runs").elements()
+        // Prefer runs that explicitly carry an ARTIST navigation endpoint.
+        val linkedArtists = runs.mapNotNull { run ->
+            val endpoint = run.field("navigationEndpoint").field("browseEndpoint")
+            val browseId = endpoint.field("browseId").str()
+            val pageType = endpoint.field("browseEndpointContextSupportedConfigs")
+                .field("browseEndpointContextMusicConfig").field("pageType").str().orEmpty()
+            val label = run.field("text").str()?.trim()
+            if (browseId != null && !label.isNullOrBlank() &&
+                (pageType.contains("ARTIST") || browseId.startsWith("UC"))
+            ) label else null
+        }
+        if (linkedArtists.isNotEmpty()) return linkedArtists.joinToString(", ")
+
+        return runs.mapNotNull { it.field("text").str()?.trim() }
             .firstOrNull { part ->
-                part.isNotBlank() && part != "•" && part != "-" && part != "·" &&
-                    part.lowercase() !in setOf("song", "video", "album", "single", "artist", "episode") &&
-                    parseDuration(part) == null
-            } ?: text.field("simpleText").str()
+                part.isNotBlank() && part != "•" && part != "-" && part != "·" && part != "&" && part != "," &&
+                    part.lowercase() !in setOf("song", "video", "album", "single", "ep", "artist", "episode", "podcast") &&
+                    parseDuration(part) == null &&
+                    !noiseMetadataPattern.matches(part)
+            } ?: text.field("simpleText").str()?.takeUnless { noiseMetadataPattern.matches(it.trim()) }
+    }
 
     private fun parseDuration(value: String?): Long? {
         val valueTrimmed = value?.trim() ?: return null
@@ -1034,6 +1333,12 @@ internal object CatalogParsing {
 
     private fun hasEncryptedSignature(url: String): Boolean =
         try { Url(url).parameters["s"] != null } catch (_: Exception) { true }
+
+    private fun normalizedPublicThumbnail(value: String?): String? {
+        val trimmed = value?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
+        return normalized.takeIf(::isPublicThumbnail)
+    }
 
     private fun isPublicThumbnail(value: String): Boolean {
         if (!value.startsWith("https://", ignoreCase = true)) return false

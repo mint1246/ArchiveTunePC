@@ -111,16 +111,29 @@ class LyricsFetchCoordinator(
         query: LyricsQuery,
     ): String {
         if (providers.isEmpty()) return LYRICS_NOT_FOUND
-        val results =
-            supervisorScope {
-                providers
-                    .map { provider ->
-                        async(lyricsIoDispatcher) {
-                            providerPermits.withPermit { fetchProvider(provider, query) }
+        return supervisorScope {
+            val jobs =
+                providers.map { provider ->
+                    async(lyricsIoDispatcher) {
+                        providerPermits.withPermit { fetchProvider(provider, query) }
+                    }
+                }
+            try {
+                for (i in jobs.indices) {
+                    val result = jobs[i].await()
+                    if (result != null && result.isNotBlank() && config.isMeaningful(result)) {
+                        for (j in (i + 1) until jobs.size) {
+                            jobs[j].cancel()
                         }
-                    }.map { it.await() }
+                        return@supervisorScope result
+                    }
+                }
+                LYRICS_NOT_FOUND
+            } catch (cancellation: CancellationException) {
+                jobs.forEach { it.cancel() }
+                throw cancellation
             }
-        return selectProviderOrderedLyrics(results) ?: LYRICS_NOT_FOUND
+        }
     }
 
     /**

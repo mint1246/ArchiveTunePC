@@ -1854,11 +1854,19 @@ fun LocalThumbnail(
         val shouldApplySquareCrop = cropThumbnailToSquare && isYouTubeThumb && kotlin.math.abs(thumbnailRatio - 1f) < 0.001f
         val widthPx = if (maxWidth == Dp.Infinity) null else with(density) { maxWidth.roundToPx().coerceAtLeast(1) }
         val heightPx = if (maxHeight == Dp.Infinity) null else with(density) { maxHeight.roundToPx().coerceAtLeast(1) }
-        val request =
+        val resizedThumbnailUrl =
             remember(thumbnailUrl, widthPx, heightPx) {
+                if (thumbnailUrl != null && (widthPx != null || heightPx != null)) {
+                    thumbnailUrl.resize(widthPx, heightPx)
+                } else {
+                    thumbnailUrl
+                }
+            }
+        val request =
+            remember(resizedThumbnailUrl, widthPx, heightPx) {
                 ImageRequest
                     .Builder(context)
-                    .data(thumbnailUrl)
+                    .data(resizedThumbnailUrl)
                     .allowHardware(true)
                     .apply {
                         if (widthPx != null && heightPx != null) {

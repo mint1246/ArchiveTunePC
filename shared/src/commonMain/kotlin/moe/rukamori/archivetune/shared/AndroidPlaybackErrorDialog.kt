@@ -20,6 +20,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.painterResource
 import moe.rukamori.archivetune.shared.resources.*
 
@@ -27,10 +29,14 @@ import moe.rukamori.archivetune.shared.resources.*
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AndroidPlaybackErrorDialog(controller: MusicController) {
-    val playback by controller.playback.collectAsState()
+    val initialPlayback = controller.playback.value
+    val playbackFailure by remember(controller) {
+        controller.playback.map { it.track?.id to it.error }.distinctUntilChanged()
+    }.collectAsState(initialPlayback.track?.id to initialPlayback.error)
     val state by controller.state.collectAsState()
-    val message = playback.error ?: state.error?.takeIf { state.failedPlayback }
-    val failure = Triple(playback.track?.id, state.resolvingTrackId, message)
+    val (playbackTrackId, playbackError) = playbackFailure
+    val message = playbackError ?: state.error?.takeIf { state.failedPlayback }
+    val failure = Triple(playbackTrackId, state.resolvingTrackId, message)
     var dismissed by remember { mutableStateOf<Triple<String?, String?, String?>?>(null) }
     LaunchedEffect(message) { if (message == null) dismissed = null }
     if (message == null || dismissed == failure) return

@@ -154,6 +154,7 @@ object CanvasArtworkPlaybackCache {
     suspend fun put(
         mediaId: String,
         artwork: CanvasArtwork,
+        preferVertical: Boolean = false,
     ): CanvasArtwork =
         withContext(Dispatchers.IO) {
             if (maxSizeBytes == 0L || mediaId.isBlank()) return@withContext artwork
@@ -177,6 +178,7 @@ object CanvasArtworkPlaybackCache {
                 directory = directory,
                 mediaId = mediaId,
                 artwork = artworkToCache,
+                preferVertical = preferVertical,
             )
 
             artworkToCache
@@ -185,6 +187,7 @@ object CanvasArtworkPlaybackCache {
     suspend fun replace(
         mediaId: String,
         artwork: CanvasArtwork,
+        preferVertical: Boolean = false,
     ): CanvasArtwork =
         withContext(Dispatchers.IO) {
             if (maxSizeBytes == 0L || mediaId.isBlank()) return@withContext artwork
@@ -209,6 +212,7 @@ object CanvasArtworkPlaybackCache {
                 directory = directory,
                 mediaId = mediaId,
                 artwork = artwork,
+                preferVertical = preferVertical,
             )
             artwork
         }
@@ -217,6 +221,7 @@ object CanvasArtworkPlaybackCache {
         directory: File,
         mediaId: String,
         artwork: CanvasArtwork,
+        preferVertical: Boolean,
     ) {
         synchronized(this@CanvasArtworkPlaybackCache) {
             val source = artwork.source ?: throw IOException("Canvas artwork has no provider identity")
@@ -231,6 +236,7 @@ object CanvasArtworkPlaybackCache {
                             directory = directory,
                             mediaId = mediaId,
                             artwork = artwork,
+                            preferVertical = preferVertical,
                         )
                     } catch (error: CancellationException) {
                         throw error
@@ -258,6 +264,7 @@ object CanvasArtworkPlaybackCache {
         directory: File,
         mediaId: String,
         artwork: CanvasArtwork,
+        preferVertical: Boolean,
     ) {
         val source = artwork.source ?: throw IOException("Canvas artwork has no provider identity")
         CanvasNetworkAccess.check(source)
@@ -265,38 +272,36 @@ object CanvasArtworkPlaybackCache {
         val regularUrl = artwork.downloadableRegularUrl()
         val verticalUrl = artwork.downloadableVerticalUrl()
         val sharedVideo = regularUrl != null && regularUrl == verticalUrl
-        val regularFileName =
-            cacheCanvasVideo(
-                directory = directory,
-                mediaId = mediaId,
-                variant = CanvasVideoVariant.Regular,
-                source = source,
-                url = regularUrl,
-                currentFileName = current?.regularFileName ?: current?.verticalFileName.takeIf { sharedVideo },
-            )
-        persistEntry(
-            directory = directory,
-            entry =
-                CanvasCacheEntry(
+
+        var regularFileName = current?.regularFileName
+        var verticalFileName = current?.verticalFileName
+
+        if (preferVertical) {
+            verticalFileName =
+                cacheCanvasVideo(
+                    directory = directory,
                     mediaId = mediaId,
-                    artwork = artwork,
-                    regularFileName = regularFileName,
-                    verticalFileName = current?.verticalFileName,
-                    createdAtMs = current?.createdAtMs ?: System.currentTimeMillis(),
-                    lastAccessedAtMs = System.currentTimeMillis(),
-                ),
-        )
-        val verticalFileName = if (sharedVideo && regularFileName != null) {
-            regularFileName
+                    variant = CanvasVideoVariant.Vertical,
+                    source = source,
+                    url = verticalUrl,
+                    currentFileName = current?.verticalFileName ?: current?.regularFileName.takeIf { sharedVideo },
+                )
+            if (sharedVideo && verticalFileName != null) {
+                regularFileName = verticalFileName
+            }
         } else {
-            cacheCanvasVideo(
-                directory = directory,
-                mediaId = mediaId,
-                variant = CanvasVideoVariant.Vertical,
-                source = source,
-                url = verticalUrl,
-                currentFileName = current?.verticalFileName,
-            )
+            regularFileName =
+                cacheCanvasVideo(
+                    directory = directory,
+                    mediaId = mediaId,
+                    variant = CanvasVideoVariant.Regular,
+                    source = source,
+                    url = regularUrl,
+                    currentFileName = current?.regularFileName ?: current?.verticalFileName.takeIf { sharedVideo },
+                )
+            if (sharedVideo && regularFileName != null) {
+                verticalFileName = regularFileName
+            }
         }
 
         val now = System.currentTimeMillis()
