@@ -725,9 +725,25 @@ private fun PlaybackSettingsPage(controller: MusicController, settings: MusicSet
         }
         if (settings.spatialAudioEnabled) {
             item {
+                AndroidSwitchPreference(
+                    title = "Auto-tune per song",
+                    subtitle = "Tests multiple spatial configs live on each track and locks onto the widest clean match",
+                    checked = settings.spatialAudioAutoMode,
+                    icon = Res.drawable.auto_awesome,
+                    onCheckedChange = { v -> controller.updateSettings { it.copy(spatialAudioAutoMode = v) } },
+                )
+            }
+            item {
+                val pct = (settings.spatialAudioStrength * 100f).roundToInt().coerceIn(0, 100)
+                val label = when {
+                    pct <= 25 -> "Subtle ($pct%)"
+                    pct <= 55 -> "Balanced ($pct%)"
+                    pct <= 80 -> "Wide 3D ($pct%)"
+                    else -> "Max 3D ($pct%)"
+                }
                 AndroidSliderPreference(
-                    title = "Spatial soundstage width",
-                    valueText = "${(settings.spatialAudioStrength * 100f).roundToInt()}%",
+                    title = "Spatial intensity",
+                    valueText = label,
                     value = settings.spatialAudioStrength,
                     valueRange = 0f..1f,
                     steps = 19,

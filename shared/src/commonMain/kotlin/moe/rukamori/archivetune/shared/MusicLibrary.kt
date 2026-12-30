@@ -964,6 +964,7 @@ private object MusicLibraryJson {
             audioNormalization = obj.bool("audioNormalization") ?: d.audioNormalization,
             skipSilence = obj.bool("skipSilence") ?: d.skipSilence,
             spatialAudioEnabled = obj.bool("spatialAudioEnabled") ?: d.spatialAudioEnabled,
+            spatialAudioAutoMode = obj.bool("spatialAudioAutoMode") ?: d.spatialAudioAutoMode,
             spatialAudioStrength = (obj.float("spatialAudioStrength") ?: d.spatialAudioStrength).coerceIn(0f, 1f),
             autoDownloadOnLike = obj.bool("autoDownloadOnLike") ?: d.autoDownloadOnLike,
             keepScreenAwake = obj.bool("keepScreenAwake") ?: d.keepScreenAwake,
@@ -1031,6 +1032,7 @@ private object MusicLibraryJson {
         put("audioNormalization", s.audioNormalization)
         put("skipSilence", s.skipSilence)
         put("spatialAudioEnabled", s.spatialAudioEnabled)
+        put("spatialAudioAutoMode", s.spatialAudioAutoMode)
         put("spatialAudioStrength", s.spatialAudioStrength.coerceIn(0f, 1f))
         put("autoDownloadOnLike", s.autoDownloadOnLike)
         put("keepScreenAwake", s.keepScreenAwake)

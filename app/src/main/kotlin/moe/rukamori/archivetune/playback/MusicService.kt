@@ -197,6 +197,7 @@ import moe.rukamori.archivetune.constants.ScrobbleMinSongDurationKey
 import moe.rukamori.archivetune.constants.ShowLyricsKey
 import moe.rukamori.archivetune.constants.SkipSilenceKey
 import moe.rukamori.archivetune.constants.SmartTrimmerKey
+import moe.rukamori.archivetune.constants.SpatialAudioAutoModeKey
 import moe.rukamori.archivetune.constants.SpatialAudioEnabledKey
 import moe.rukamori.archivetune.constants.SpatialAudioStrengthKey
 import moe.rukamori.archivetune.spatial.SpatializerSettings
@@ -1761,9 +1762,14 @@ class MusicService :
             val offload = prefs[AudioOffload] ?: false
             val crossfadePrefEnabled = prefs[CrossfadeEnabledKey] ?: false
             val spatialPrefEnabled = prefs[SpatialAudioEnabledKey] ?: false
+            val spatialPrefAutoMode = prefs[SpatialAudioAutoModeKey] ?: true
             val spatialPrefStrength = prefs[SpatialAudioStrengthKey] ?: 0.70f
             spatializerRuntime.updateSettings(
-                SpatializerSettings(enabled = spatialPrefEnabled, strength = spatialPrefStrength),
+                SpatializerSettings(
+                    enabled = spatialPrefEnabled,
+                    autoMode = spatialPrefAutoMode,
+                    strength = spatialPrefStrength,
+                ),
                 scope,
             )
             val preferredOutputId = prefs[PreferredAudioOutputKey]
@@ -1953,9 +1959,10 @@ class MusicService :
 
         combine(
             dataStore.data.map { it[SpatialAudioEnabledKey] ?: false },
+            dataStore.data.map { it[SpatialAudioAutoModeKey] ?: true },
             dataStore.data.map { it[SpatialAudioStrengthKey] ?: 0.70f },
-        ) { enabled, strength ->
-            SpatializerSettings(enabled = enabled, strength = strength).normalized()
+        ) { enabled, autoMode, strength ->
+            SpatializerSettings(enabled = enabled, autoMode = autoMode, strength = strength).normalized()
         }.distinctUntilChanged()
             .collectLatest(scope) { spatialSettings ->
                 spatializerRuntime.updateSettings(spatialSettings, scope)

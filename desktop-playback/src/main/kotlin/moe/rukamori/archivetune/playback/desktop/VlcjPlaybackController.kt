@@ -1106,15 +1106,16 @@ class VlcjPlaybackController(
                     val newSpatialOutput =
                         if (spatialAudioSettings.enabled) {
                             spatialAudioWeights?.let { weights ->
-                                VlcjSpatialAudioOutput(weights, spatialAudioSettings, logger).also { out ->
+                                VlcjSpatialAudioOutput(newFactory, weights, spatialAudioSettings, logger).also { out ->
                                     out.attachTo(newPlayer)
                                 }
                             }
                         } else {
                             null
                         }
-                    val newEqualizerBackend = VlcjEqualizerBackend(newFactory, newPlayer)
-                    val newOutputVolumeBackend = OutputVolumeBackend { percent -> newPlayer.audio().setVolume(percent) }
+                    val audioRenderPlayer = newSpatialOutput?.outputPlayer ?: newPlayer
+                    val newEqualizerBackend = VlcjEqualizerBackend(newFactory, audioRenderPlayer)
+                    val newOutputVolumeBackend = OutputVolumeBackend { percent -> audioRenderPlayer.audio().setVolume(percent) }
                     val newListener = createEventListener()
                     newPlayer.events().addMediaPlayerEventListener(newListener)
                     factory = newFactory
@@ -1128,7 +1129,7 @@ class VlcjPlaybackController(
                     listener = newListener
                     outputGain.attach(newOutputVolumeBackend)
                     vlcjAudioEffects.attach(newEqualizerBackend)
-                    audioOutputSelection.replaceBackend(VlcjAudioOutputBackend(newPlayer))
+                    audioOutputSelection.replaceBackend(VlcjAudioOutputBackend(audioRenderPlayer))
                     newPlayer
                 } catch (error: Throwable) {
                     newNativeLogListener?.let { eventListener ->
@@ -1145,7 +1146,7 @@ class VlcjPlaybackController(
         LogEventListener { level, module, file, line, name, header, id, message ->
             val nativeMessage = message.orEmpty()
             if (
-                (activeCallbackMedia != null || secondaryCrossfadeCallbackMedia != null) &&
+                (activeCallbackMedia != null || secondaryCrossfadeCallbackMedia != null || spatialAudioOutput != null) &&
                 module == "imem" &&
                 nativeMessage.contains("Invalid get/release function pointers", ignoreCase = true)
             ) {

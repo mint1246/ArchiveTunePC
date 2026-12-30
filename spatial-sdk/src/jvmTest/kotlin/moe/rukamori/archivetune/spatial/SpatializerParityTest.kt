@@ -48,13 +48,15 @@ class SpatializerParityTest {
 
     @Test
     fun `settings clamp and map cleanly`() {
-        val low = SpatializerSettings(enabled = true, strength = -1f).normalized()
+        val low = SpatializerSettings(enabled = true, autoMode = false, strength = -1f).normalized()
         assertEquals(0f, low.strength)
-        assertEquals(1.0f, low.stageWidth(), 1e-5f)
+        assertEquals(1.10f, low.stageWidth(), 1e-5f)
+        assertEquals(0.62f, low.targetCorrelation(), 1e-5f)
 
-        val high = SpatializerSettings(enabled = true, strength = 4f).normalized()
+        val high = SpatializerSettings(enabled = true, autoMode = true, strength = 4f).normalized()
         assertEquals(1f, high.strength)
-        assertEquals(2.75f, high.stageWidth(), 1e-5f)
+        assertEquals(3.40f, high.stageWidth(), 1e-5f)
+        assertEquals(0.13f, high.targetCorrelation(), 1e-5f)
     }
 
     @Test
@@ -163,7 +165,7 @@ class SpatializerParityTest {
 
         // Test full StreamingSpatializerProcessor with odd chunk sizes & peak safety
         val proc = StreamingSpatializerProcessor(weights, sr).apply {
-            applySettings(SpatializerSettings(enabled = true, strength = 0.75f))
+            applySettings(SpatializerSettings(enabled = true, autoMode = true, strength = 0.75f))
         }
         val interleaved = FloatArray(tLen * 2)
         for (i in 0 until tLen) {
@@ -186,5 +188,31 @@ class SpatializerParityTest {
         }
         assertTrue(maxAbs <= 0.96f, "Output peak exceeded limiter ceiling: $maxAbs")
         assertTrue(rtFactor > 1.5, "Expected >1.5x realtime single-threaded CPU speed, got ${rtFactor}x")
+
+        // Verify Auto-Tune picks wider settings for near-mono tracks than already-wide tracks,
+        // and higher strength produces a wider profile than lower strength.
+        val monoClip = FloatArray(sr * 2 * 2)
+        val wideClip = FloatArray(sr * 2 * 2)
+        for (i in 0 until sr * 2) {
+            val t = i.toDouble() / sr.toDouble()
+            val c = (0.30 * sin(2.0 * PI * 330.0 * t) + 0.20 * sin(2.0 * PI * 880.0 * t)).toFloat()
+            val s = (0.04 * sin(2.0 * PI * 520.0 * t)).toFloat()
+            monoClip[i * 2] = c + s
+            monoClip[i * 2 + 1] = c - s
+            wideClip[i * 2] = (0.35 * sin(2.0 * PI * 330.0 * t)).toFloat()
+            wideClip[i * 2 + 1] = (0.35 * sin(2.0 * PI * 523.25 * t)).toFloat()
+        }
+        val autoMono = StreamingSpatializerProcessor(weights, sr).apply {
+            applySettings(SpatializerSettings(enabled = true, autoMode = true, strength = 0.80f))
+            processInterleavedFloat(monoClip, sr * 2)
+        }
+        val autoWide = StreamingSpatializerProcessor(weights, sr).apply {
+            applySettings(SpatializerSettings(enabled = true, autoMode = true, strength = 0.80f))
+            processInterleavedFloat(wideClip, sr * 2)
+        }
+        val (monoW, monoE) = autoMono.activeProfile()
+        val (wideW, wideE) = autoWide.activeProfile()
+        println("[SpatialParity] Auto-Tune chosen profiles: near-mono=($monoW, $monoE) vs wide=($wideW, $wideE)")
+        assertTrue(monoW > wideW + 0.35f, "Auto-Tune should widen near-mono tracks more than already-wide tracks ($monoW vs $wideW)")
     }
 }

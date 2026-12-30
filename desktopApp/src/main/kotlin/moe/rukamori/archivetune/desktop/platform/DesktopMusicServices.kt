@@ -470,6 +470,7 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
                 playback.audioEffects.setSpatialAudio(
                     SpatializerSettings(
                         enabled = restored.spatialAudioEnabled,
+                        autoMode = restored.spatialAudioAutoMode,
                         strength = restored.spatialAudioStrength,
                     ),
                 )

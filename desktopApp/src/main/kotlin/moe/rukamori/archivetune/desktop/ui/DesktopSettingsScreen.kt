@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Check
@@ -394,6 +395,7 @@ fun DesktopSettingsPanel(
                             audioEffects?.setSpatialAudio(
                                 SpatializerSettings(
                                     enabled = enabled,
+                                    autoMode = settings.spatialAudioAutoMode,
                                     strength = settings.spatialAudioStrength,
                                 ),
                             )
@@ -406,8 +408,41 @@ fun DesktopSettingsPanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (settings.spatialAudioEnabled) {
+                    ToggleRow(
+                        "Auto-tune per song",
+                        settings.spatialAudioAutoMode,
+                        Icons.Rounded.AutoAwesome,
+                    ) { auto ->
+                        update { it.copy(spatialAudioAutoMode = auto) }
+                        scope.launch {
+                            runCatching {
+                                audioEffects?.setSpatialAudio(
+                                    SpatializerSettings(
+                                        enabled = true,
+                                        autoMode = auto,
+                                        strength = settings.spatialAudioStrength,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        if (settings.spatialAudioAutoMode) {
+                            "Tests multiple spatial configs live on each track and locks onto the widest clean match for your intensity target."
+                        } else {
+                            "Manual mode: applies a fixed stage width and 3D room depth directly from the intensity slider."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     val widthPct = (settings.spatialAudioStrength * 100f).roundToInt().coerceIn(0, 100)
-                    SettingSlider("Spatial soundstage width", "$widthPct%", Icons.Rounded.GraphicEq)
+                    val intensityLabel = when {
+                        widthPct <= 25 -> "Subtle ($widthPct%)"
+                        widthPct <= 55 -> "Balanced ($widthPct%)"
+                        widthPct <= 80 -> "Wide 3D ($widthPct%)"
+                        else -> "Max 3D ($widthPct%)"
+                    }
+                    SettingSlider("Spatial intensity", intensityLabel, Icons.Rounded.GraphicEq)
                     Slider(
                         value = settings.spatialAudioStrength,
                         onValueChange = { value ->
@@ -416,7 +451,11 @@ fun DesktopSettingsPanel(
                             scope.launch {
                                 runCatching {
                                     audioEffects?.setSpatialAudio(
-                                        SpatializerSettings(enabled = true, strength = clamped),
+                                        SpatializerSettings(
+                                            enabled = true,
+                                            autoMode = settings.spatialAudioAutoMode,
+                                            strength = clamped,
+                                        ),
                                     )
                                 }
                             }

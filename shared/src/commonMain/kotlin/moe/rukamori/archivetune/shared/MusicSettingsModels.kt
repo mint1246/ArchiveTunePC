@@ -117,6 +117,7 @@ data class MusicSettings(
     val audioNormalization: Boolean = true,
     val skipSilence: Boolean = false,
     val spatialAudioEnabled: Boolean = false,
+    val spatialAudioAutoMode: Boolean = true,
     val spatialAudioStrength: Float = 0.70f,
     val autoDownloadOnLike: Boolean = false,
     val keepScreenAwake: Boolean = false,

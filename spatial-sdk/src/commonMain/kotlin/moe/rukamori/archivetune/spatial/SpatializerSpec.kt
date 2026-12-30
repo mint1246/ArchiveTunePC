@@ -37,23 +37,38 @@ object SpatializerModelSpec {
  * Runtime configuration for the streaming 3D neural spatializer.
  *
  * @property enabled Master on/off toggle (smoothly crossfades live without stopping playback).
- * @property strength Normalized user width/depth control in `0.0..1.0` (0.5 = Natural Wide, 0.75 = Wide 3D, 1.0 = Ultra Wide).
+ * @property autoMode When true, probes candidate `(stageWidth, externalize)` profiles on each song's
+ *           live FOA stream and locks onto the clean config that best achieves the requested spatial
+ *           difference for that track (adapts automatically to mono-heavy vs already-wide masters).
+ * @property strength Desired spatial difference / intensity in `0.0..1.0`:
+ *           `0.25` Subtle, `0.50` Balanced, `0.70` Wide 3D, `1.00` Max 3D.
  */
 data class SpatializerSettings(
     val enabled: Boolean = false,
+    val autoMode: Boolean = true,
     val strength: Float = 0.70f,
 ) {
     fun normalized(): SpatializerSettings =
         copy(strength = strength.takeIf(Float::isFinite)?.coerceIn(0f, 1f) ?: 0.70f)
 
-    /** Maps user strength [0..1] -> FOA side width multiplier [1.0..2.75]. */
-    fun stageWidth(): Float = 1.0f + normalized().strength * 1.75f
+    /** Manual-mode FOA side width multiplier [1.10..3.40]. */
+    fun stageWidth(): Float = 1.10f + normalized().strength * 2.30f
 
-    /** Maps user strength [0..1] -> flat-spectrum Schroeder early-reflection externalization [0.10..0.36]. */
-    fun externalize(): Float = 0.10f + normalized().strength * 0.26f
+    /** Manual-mode flat-spectrum Schroeder early-reflection externalization [0.14..0.40]. */
+    fun externalize(): Float = 0.14f + normalized().strength * 0.26f
+
+    /**
+     * Auto-mode target binaural L/R correlation based on requested diff strength:
+     *   strength=0.0 -> 0.62 (subtle air)
+     *   strength=0.5 -> 0.37 (balanced wide)
+     *   strength=0.7 -> 0.27 (crisp wide 3D sweet spot)
+     *   strength=1.0 -> 0.13 (maximum clean out-of-head 3D width)
+     */
+    fun targetCorrelation(): Float = (0.62f - normalized().strength * 0.49f).coerceIn(0.12f, 0.65f)
 
     companion object {
         const val PREF_ENABLED_KEY: String = "spatialAudioEnabled"
+        const val PREF_AUTO_MODE_KEY: String = "spatialAudioAutoMode"
         const val PREF_STRENGTH_KEY: String = "spatialAudioStrength"
     }
 }

@@ -593,7 +593,9 @@
     <string name="audio_offload_desc">Let supported devices play audio using low-power hardware decoding. Some audio processing features are disabled.</string>
     <string name="spatial_audio">3D Spatial Audio (Neural)</string>
     <string name="spatial_audio_desc">Real-time streaming neural 3D soundstage with crisp binaural depth (downloads ~350 KB model once)</string>
-    <string name="spatial_audio_width">Spatial soundstage width</string>
+    <string name="spatial_audio_auto_mode">Auto-tune per song</string>
+    <string name="spatial_audio_auto_mode_desc">Tests multiple spatial configs live on each track and locks onto the widest clean match</string>
+    <string name="spatial_audio_width">Spatial intensity</string>
     <string name="pause_on_device_mute">Pause when device volume is 0</string>
     <string name="pause_on_device_mute_desc">Pause at zero volume, explain play attempts, and resume when volume increases</string>
     <string name="device_mute_recovery_volume">Increase volume from 0</string>

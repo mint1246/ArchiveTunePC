@@ -1266,6 +1266,7 @@ class MusicController(
     private fun syncSpatialAudio(settings: MusicSettings) {
         val spatial = SpatializerSettings(
             enabled = settings.spatialAudioEnabled,
+            autoMode = settings.spatialAudioAutoMode,
             strength = settings.spatialAudioStrength,
         ).normalized()
         val cached = spatialModelLoader.cachedOrNull()
@@ -1278,6 +1279,7 @@ class MusicController(
                     player.setSpatialAudio(
                         SpatializerSettings(
                             enabled = latest.spatialAudioEnabled,
+                            autoMode = latest.spatialAudioAutoMode,
                             strength = latest.spatialAudioStrength,
                         ).normalized(),
                         weights,

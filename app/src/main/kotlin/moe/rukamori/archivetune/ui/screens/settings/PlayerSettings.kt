@@ -61,6 +61,7 @@ import moe.rukamori.archivetune.constants.PlayerStreamClient
 import moe.rukamori.archivetune.constants.PlayerStreamClientKey
 import moe.rukamori.archivetune.constants.SeekExtraSeconds
 import moe.rukamori.archivetune.constants.SkipSilenceKey
+import moe.rukamori.archivetune.constants.SpatialAudioAutoModeKey
 import moe.rukamori.archivetune.constants.SpatialAudioEnabledKey
 import moe.rukamori.archivetune.constants.SpatialAudioStrengthKey
 import moe.rukamori.archivetune.constants.StopMusicOnTaskClearKey
@@ -206,6 +207,11 @@ fun PlayerSettings(navController: NavController) {
         rememberPreference(
             SpatialAudioEnabledKey,
             defaultValue = false,
+        )
+    val (spatialAudioAutoMode, onSpatialAudioAutoModeChange) =
+        rememberPreference(
+            SpatialAudioAutoModeKey,
+            defaultValue = true,
         )
     val (spatialAudioStrength, onSpatialAudioStrengthChange) =
         rememberPreference(
@@ -536,10 +542,29 @@ fun PlayerSettings(navController: NavController) {
                 }
 
                 item(visible = spatialAudioEnabled) {
+                    SwitchPreference(
+                        title = { Text(stringResource(R.string.spatial_audio_auto_mode)) },
+                        description = stringResource(R.string.spatial_audio_auto_mode_desc),
+                        icon = { Icon(painterResource(R.drawable.graphic_eq), null) },
+                        checked = spatialAudioAutoMode,
+                        onCheckedChange = onSpatialAudioAutoModeChange,
+                        isEnabled = spatialAudioEnabled,
+                    )
+                }
+
+                item(visible = spatialAudioEnabled) {
                     val context = LocalContext.current
                     val widthText =
                         remember(context) {
-                            { value: Int -> context.getString(R.string.percentage_format, value) }
+                            { value: Int ->
+                                val label = when {
+                                    value <= 25 -> "Subtle"
+                                    value <= 55 -> "Balanced"
+                                    value <= 80 -> "Wide 3D"
+                                    else -> "Max 3D"
+                                }
+                                "$label (${context.getString(R.string.percentage_format, value)})"
+                            }
                         }
                     NumberPickerPreference(
                         title = { Text(stringResource(R.string.spatial_audio_width)) },
