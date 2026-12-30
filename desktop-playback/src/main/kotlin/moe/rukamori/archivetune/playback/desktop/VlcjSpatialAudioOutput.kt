@@ -42,6 +42,7 @@ internal class VlcjSpatialAudioOutput(
 ) : AudioCallback, AutoCloseable {
     val outputPlayer: MediaPlayer = factory.mediaPlayers().newMediaPlayer()
 
+    private val processorLock = Any()
     private val processor = StreamingSpatializerProcessor(weights, SAMPLE_RATE).apply {
         applySettings(initialSettings)
     }
@@ -51,14 +52,23 @@ internal class VlcjSpatialAudioOutput(
     @Volatile
     private var paused = false
 
-    // Circular S16LE byte ring buffer (~400 ms @ 48 kHz stereo = 76,800 bytes)
+    // Circular S16LE byte ring buffer (1.5 s capacity @ 48 kHz stereo = 288,000 bytes)
+    // Backpressure keeps steady-state fill around ~260-320 ms so amem demux bursts never
+    // overflow and rawaud never starves, while keeping seekbar/lyrics tightly synced.
     private val ringLock = ReentrantLock()
     private val dataAvailable = ringLock.newCondition()
-    private val ringCapacity = FRAME_BYTES * (SAMPLE_RATE * 400 / 1000)
+    private val spaceAvailable = ringLock.newCondition()
+    private val ringCapacity = FRAME_BYTES * (SAMPLE_RATE * 1500 / 1000)
+    private val highWaterBytes = FRAME_BYTES * (SAMPLE_RATE * 320 / 1000)
     private val ringBuf = ByteArray(ringCapacity)
     private var ringReadPos = 0
     private var ringWritePos = 0
     private var ringSize = 0
+    private var clearGeneration = 0L
+
+    // Single monotonic 48 kHz output clock for rawaud (paces both music and idle silence at 1.000x)
+    private var clockOriginNanos = 0L
+    private var clockEmittedFrames = 0L
 
     // Reusable hot-path scratch buffers (zero GC allocation per audio callback)
     private var shortScratch = ShortArray(4096)
@@ -72,30 +82,59 @@ internal class VlcjSpatialAudioOutput(
         override fun onRead(buffer: ByteArray, bufferSize: Int): Int {
             val alignedMax = (bufferSize / FRAME_BYTES) * FRAME_BYTES
             if (alignedMax <= 0) return 0
+            val chunkBytes = minOf(alignedMax, CHUNK_BYTES)
             return ringLock.withLock {
-                while (!closed.get() && (paused || ringSize < FRAME_BYTES)) {
-                    dataAvailable.await(IDLE_WAIT_MS, TimeUnit.MILLISECONDS)
-                    if (!closed.get() && (paused || ringSize < FRAME_BYTES)) {
-                        // Feed a tiny silence frame so libVLC's rawaud demuxer stays warm across
-                        // pauses, seeks, and track switches without closing the audio output.
-                        val silenceBytes = minOf(alignedMax, SILENCE_CHUNK_BYTES)
-                        buffer.fill(0, 0, silenceBytes)
-                        return@withLock silenceBytes
+                while (!closed.get()) {
+                    val now = System.nanoTime()
+                    if (clockOriginNanos == 0L) {
+                        clockOriginNanos = now
+                        clockEmittedFrames = 0L
                     }
-                }
-                if (closed.get()) return@withLock 0
+                    val dueNanos = clockOriginNanos + (clockEmittedFrames * 1_000_000_000L) / SAMPLE_RATE
+                    val waitNs = dueNanos - now
+                    if (waitNs > 0L) {
+                        // Sleep until the exact wall-clock deadline for this chunk so rawaud
+                        // receives a rock-steady 48,000 Hz stream (never bursty, never early).
+                        dataAvailable.awaitNanos(waitNs)
+                        continue
+                    }
+                    // If the OS stalled us by > 250 ms, re-anchor the clock rather than bursting to catch up.
+                    if (-waitNs > MAX_CLOCK_LAG_NS) {
+                        clockOriginNanos = now
+                        clockEmittedFrames = 0L
+                    }
 
-                val toRead = (minOf(alignedMax, ringSize) / FRAME_BYTES) * FRAME_BYTES
-                if (toRead <= 0) return@withLock 0
-                val firstPart = minOf(toRead, ringCapacity - ringReadPos)
-                ringBuf.copyInto(buffer, destinationOffset = 0, startIndex = ringReadPos, endIndex = ringReadPos + firstPart)
-                val secondPart = toRead - firstPart
-                if (secondPart > 0) {
-                    ringBuf.copyInto(buffer, destinationOffset = firstPart, startIndex = 0, endIndex = secondPart)
+                    if (!paused && ringSize >= FRAME_BYTES) {
+                        val toRead = (minOf(chunkBytes, ringSize) / FRAME_BYTES) * FRAME_BYTES
+                        val firstPart = minOf(toRead, ringCapacity - ringReadPos)
+                        ringBuf.copyInto(
+                            buffer,
+                            destinationOffset = 0,
+                            startIndex = ringReadPos,
+                            endIndex = ringReadPos + firstPart,
+                        )
+                        val secondPart = toRead - firstPart
+                        if (secondPart > 0) {
+                            ringBuf.copyInto(
+                                buffer,
+                                destinationOffset = firstPart,
+                                startIndex = 0,
+                                endIndex = secondPart,
+                            )
+                        }
+                        ringReadPos = (ringReadPos + toRead) % ringCapacity
+                        ringSize -= toRead
+                        clockEmittedFrames += (toRead / FRAME_BYTES).toLong()
+                        spaceAvailable.signalAll()
+                        return@withLock toRead
+                    }
+
+                    // Paused or idle between tracks: emit one paced 20 ms silence chunk.
+                    buffer.fill(0, 0, chunkBytes)
+                    clockEmittedFrames += (chunkBytes / FRAME_BYTES).toLong()
+                    return@withLock chunkBytes
                 }
-                ringReadPos = (ringReadPos + toRead) % ringCapacity
-                ringSize -= toRead
-                toRead
+                0
             }
         }
 
@@ -103,12 +142,27 @@ internal class VlcjSpatialAudioOutput(
     }
 
     fun updateSettings(settings: SpatializerSettings) {
-        processor.applySettings(settings)
+        synchronized(processorLock) {
+            processor.applySettings(settings)
+        }
     }
 
     fun attachTo(decoderPlayer: MediaPlayer) {
+        warmUpProcessor()
         ensureOutputStarted()
         decoderPlayer.audio().callback("S16N", SAMPLE_RATE, CHANNELS, this, false)
+    }
+
+    private fun warmUpProcessor() {
+        // Run a short silent burst through the DSP/NN pipeline before opening the live audio
+        // clock so JVM JIT compiles the hot FFT/Conv/HRIR loops ahead of frame 0.
+        synchronized(processorLock) {
+            val warmupBlock = ShortArray(1024 * CHANNELS)
+            repeat(64) {
+                processor.processInterleavedShort(warmupBlock, 1024, offsetShorts = 0)
+            }
+            processor.reset()
+        }
     }
 
     override fun play(mediaPlayer: MediaPlayer, samples: Pointer, sampleCount: Int, pts: Long) {
@@ -122,7 +176,9 @@ internal class VlcjSpatialAudioOutput(
         val shorts = shortScratch
         samples.read(0L, shorts, 0, totalShorts)
 
-        processor.processInterleavedShort(shorts, sampleCount, offsetShorts = 0)
+        synchronized(processorLock) {
+            processor.processInterleavedShort(shorts, sampleCount, offsetShorts = 0)
+        }
 
         val totalBytes = totalShorts * 2
         if (byteScratch.size < totalBytes) {
@@ -146,12 +202,17 @@ internal class VlcjSpatialAudioOutput(
 
     override fun resume(mediaPlayer: MediaPlayer, pts: Long) {
         paused = false
-        ringLock.withLock { dataAvailable.signalAll() }
+        ringLock.withLock {
+            dataAvailable.signalAll()
+            spaceAvailable.signalAll()
+        }
     }
 
     override fun flush(mediaPlayer: MediaPlayer, pts: Long) {
         clearRing()
-        processor.reset()
+        synchronized(processorLock) {
+            processor.reset()
+        }
     }
 
     override fun drain(mediaPlayer: MediaPlayer) = Unit
@@ -164,7 +225,9 @@ internal class VlcjSpatialAudioOutput(
             ringReadPos = 0
             ringWritePos = 0
             ringSize = 0
+            clearGeneration++
             dataAvailable.signalAll()
+            spaceAvailable.signalAll()
         }
         runCatching { outputPlayer.controls().stop() }
         runCatching { outputPlayer.media().reset() }
@@ -182,6 +245,7 @@ internal class VlcjSpatialAudioOutput(
                 ":rawaud-samplerate=$SAMPLE_RATE",
                 ":rawaud-fourcc=s16l",
                 ":live-caching=$OUTPUT_CACHING_MS",
+                ":file-caching=$OUTPUT_CACHING_MS",
                 ":no-video",
             )
             if (!started) {
@@ -196,8 +260,18 @@ internal class VlcjSpatialAudioOutput(
 
     private fun enqueueRingBytes(src: ByteArray, length: Int) {
         ringLock.withLock {
-            if (closed.get()) return
-            // Non-blocking: if buffer overflows, drop oldest whole frames so decoder clock never stalls
+            if (closed.get() || paused) return
+            val myGen = clearGeneration
+            val deadlineNs = System.nanoTime() + MAX_BACKPRESSURE_WAIT_NS
+            // Backpressure like a real audio hardware buffer: pace libVLC's amem bursts to
+            // real-time without dropping audio, waking immediately on pause, flush, or close.
+            while (!closed.get() && !paused && clearGeneration == myGen && ringSize + length > highWaterBytes) {
+                val remaining = deadlineNs - System.nanoTime()
+                if (remaining <= 0L) break
+                spaceAvailable.awaitNanos(minOf(remaining, 25_000_000L))
+            }
+            if (closed.get() || paused || clearGeneration != myGen) return
+
             if (length >= ringCapacity) {
                 val keep = (ringCapacity / FRAME_BYTES) * FRAME_BYTES
                 val srcStart = length - keep
@@ -205,7 +279,6 @@ internal class VlcjSpatialAudioOutput(
                 ringReadPos = 0
                 ringWritePos = keep % ringCapacity
                 ringSize = keep
-                dataAvailable.signalAll()
                 return
             }
             val overflow = (ringSize + length) - ringCapacity
@@ -222,7 +295,6 @@ internal class VlcjSpatialAudioOutput(
             }
             ringWritePos = (ringWritePos + length) % ringCapacity
             ringSize += length
-            dataAvailable.signalAll()
         }
     }
 
@@ -231,7 +303,9 @@ internal class VlcjSpatialAudioOutput(
             ringReadPos = 0
             ringWritePos = 0
             ringSize = 0
+            clearGeneration++
             dataAvailable.signalAll()
+            spaceAvailable.signalAll()
         }
     }
 
@@ -240,8 +314,9 @@ internal class VlcjSpatialAudioOutput(
         const val CHANNELS: Int = 2
         private const val FRAME_BYTES: Int = CHANNELS * 2
         private const val READ_BUFFER_BYTES: Int = 8192
-        private const val SILENCE_CHUNK_BYTES: Int = FRAME_BYTES * 480 // 10 ms @ 48 kHz
-        private const val IDLE_WAIT_MS: Long = 10L
-        private const val OUTPUT_CACHING_MS: Int = 60
+        private const val CHUNK_BYTES: Int = FRAME_BYTES * 960 // 20 ms @ 48 kHz
+        private const val MAX_CLOCK_LAG_NS: Long = 250_000_000L
+        private const val MAX_BACKPRESSURE_WAIT_NS: Long = 600_000_000L
+        private const val OUTPUT_CACHING_MS: Int = 250
     }
 }
