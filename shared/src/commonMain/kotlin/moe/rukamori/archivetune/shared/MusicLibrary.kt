@@ -963,6 +963,8 @@ private object MusicLibraryJson {
             crossfadeGapless = obj.bool("crossfadeGapless") ?: d.crossfadeGapless,
             audioNormalization = obj.bool("audioNormalization") ?: d.audioNormalization,
             skipSilence = obj.bool("skipSilence") ?: d.skipSilence,
+            spatialAudioEnabled = obj.bool("spatialAudioEnabled") ?: d.spatialAudioEnabled,
+            spatialAudioStrength = (obj.float("spatialAudioStrength") ?: d.spatialAudioStrength).coerceIn(0f, 1f),
             autoDownloadOnLike = obj.bool("autoDownloadOnLike") ?: d.autoDownloadOnLike,
             keepScreenAwake = obj.bool("keepScreenAwake") ?: d.keepScreenAwake,
             sponsorBlockEnabled = obj.bool("sponsorBlockEnabled") ?: d.sponsorBlockEnabled,
@@ -1028,6 +1030,8 @@ private object MusicLibraryJson {
         put("crossfadeGapless", s.crossfadeGapless)
         put("audioNormalization", s.audioNormalization)
         put("skipSilence", s.skipSilence)
+        put("spatialAudioEnabled", s.spatialAudioEnabled)
+        put("spatialAudioStrength", s.spatialAudioStrength.coerceIn(0f, 1f))
         put("autoDownloadOnLike", s.autoDownloadOnLike)
         put("keepScreenAwake", s.keepScreenAwake)
         put("sponsorBlockEnabled", s.sponsorBlockEnabled)

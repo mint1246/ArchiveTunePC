@@ -53,6 +53,8 @@ import moe.rukamori.archivetune.playback.api.RepeatMode
 import moe.rukamori.archivetune.playback.api.ResolvedPlaybackSource
 import moe.rukamori.archivetune.playback.api.TransitionReason
 import moe.rukamori.archivetune.playback.api.shouldDoubleSkipDuringCrossfade
+import moe.rukamori.archivetune.spatial.SpatializerModelWeights
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.log.LogEventListener
 import uk.co.caprica.vlcj.log.LogLevel
@@ -76,6 +78,7 @@ class VlcjPlaybackController(
     initialAudioOutputDeviceId: String? = null,
     initialPitchSemitones: Float = 0f,
     mediaHttpClient: okhttp3.OkHttpClient? = null,
+    private val spatialWeightsProvider: suspend () -> SpatializerModelWeights? = { null },
 ) : PlaybackController, DesktopAudioOutputControl, DesktopCrossfadeControl {
     private data class LoadRequest(
         val generation: Long,
@@ -153,6 +156,9 @@ class VlcjPlaybackController(
     @Volatile private var externalAudioRendererActive = false
     @Volatile private var pitchSemitones = initialSafePitchSemitones
     @Volatile private var pitchNeedsApply = true
+    @Volatile private var spatialAudioSettings = SpatializerSettings()
+    @Volatile private var spatialAudioWeights: SpatializerModelWeights? = null
+    private var spatialAudioOutput: VlcjSpatialAudioOutput? = null
 
     override val state = _state.asStateFlow()
     override val events = _events.asSharedFlow()
@@ -163,6 +169,7 @@ class VlcjPlaybackController(
             synchronized(nativeLifecycleLock) { checkNotNull(equalizerBackend) }
         },
         applyLoudnessNormalizationEnabled = ::setLoudnessNormalizationEnabled,
+        applySpatialAudio = ::setSpatialAudio,
     )
     val audioEffects: DesktopAudioEffects = vlcjAudioEffects
     override val audioOutputState = audioOutputSelection.state
@@ -806,6 +813,39 @@ class VlcjPlaybackController(
         commandMutex.withLock { outputGain.setNormalizationEnabled(enabled) }
     }
 
+    private suspend fun setSpatialAudio(settings: SpatializerSettings) {
+        checkOpen()
+        val normalized = settings.normalized()
+        if (normalized.enabled && spatialAudioWeights == null) {
+            spatialAudioWeights = runCatching {
+                withContext(Dispatchers.IO) { spatialWeightsProvider() }
+            }.onFailure { error ->
+                logger.log(Level.WARNING, "Failed to load desktop neural spatializer weights", error)
+            }.getOrNull()
+        }
+        val reloadRequest = commandMutex.withLock {
+            spatialAudioSettings = normalized
+            val weights = spatialAudioWeights
+            val desiredActive = normalized.enabled && weights != null
+            spatialAudioOutput?.updateSettings(normalized)
+            val currentlyAttached = synchronized(nativeLifecycleLock) { spatialAudioOutput != null }
+            val hasPlayer = synchronized(nativeLifecycleLock) { player != null }
+            if (hasPlayer && currentlyAttached != desiredActive) {
+                val hadTrack = queue.current != null
+                val resumePositionMs = _state.value.positionMs.coerceAtLeast(0L)
+                releasePlayerForPitchReconfigureLocked()
+                if (hadTrack) {
+                    prepareReloadLocked(TransitionReason.RETRY, resumePositionMs)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        reloadRequest?.let(::enqueueLoad)
+    }
+
     override suspend fun setSpeed(speed: Float) {
         checkOpen()
         val safeSpeed = speed.takeIf(Float::isFinite)?.coerceIn(MIN_SPEED, MAX_SPEED) ?: 1f
@@ -1063,6 +1103,16 @@ class VlcjPlaybackController(
                         addLogListener(newNativeLogListener)
                     }
                     val newPlayer = newFactory.mediaPlayers().newMediaPlayer()
+                    val newSpatialOutput =
+                        if (spatialAudioSettings.enabled) {
+                            spatialAudioWeights?.let { weights ->
+                                VlcjSpatialAudioOutput(weights, spatialAudioSettings, logger).also { out ->
+                                    out.attachTo(newPlayer)
+                                }
+                            }
+                        } else {
+                            null
+                        }
                     val newEqualizerBackend = VlcjEqualizerBackend(newFactory, newPlayer)
                     val newOutputVolumeBackend = OutputVolumeBackend { percent -> newPlayer.audio().setVolume(percent) }
                     val newListener = createEventListener()
@@ -1071,6 +1121,7 @@ class VlcjPlaybackController(
                     nativeLog = newNativeLog
                     nativeLogListener = newNativeLogListener
                     player = newPlayer
+                    spatialAudioOutput = newSpatialOutput
                     pitchNeedsApply = true
                     equalizerBackend = newEqualizerBackend
                     outputVolumeBackend = newOutputVolumeBackend
@@ -2260,12 +2311,14 @@ class VlcjPlaybackController(
         equalizerBackend?.let(vlcjAudioEffects::detach)
         outputVolumeBackend?.let(outputGain::detach)
         runCatching { player?.release() }
+        runCatching { spatialAudioOutput?.close() }
         runCatching { nativeLog?.release() }
         runCatching { factory?.release() }
         listener = null
         nativeLogListener = null
         nativeLog = null
         player = null
+        spatialAudioOutput = null
         equalizerBackend = null
         outputVolumeBackend = null
         activeCallbackMedia = null
@@ -2299,12 +2352,14 @@ class VlcjPlaybackController(
             equalizerBackend?.let(vlcjAudioEffects::detach)
             outputVolumeBackend?.let(outputGain::detach)
             runCatching { player?.release() }
+            runCatching { spatialAudioOutput?.close() }
             runCatching { nativeLog?.release() }
             runCatching { factory?.release() }
             listener = null
             nativeLogListener = null
             nativeLog = null
             player = null
+            spatialAudioOutput = null
             equalizerBackend = null
             audioOutputSelection.replaceBackend(null)
             outputVolumeBackend = null

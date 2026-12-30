@@ -20,6 +20,7 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api(project(":playback-core"))
+            api(project(":spatial-sdk"))
             api(project(":sdk-lifecycle"))
             api(libs.coroutines.core)
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")

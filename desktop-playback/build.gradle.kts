@@ -12,6 +12,7 @@ kotlin {
 
 dependencies {
     api(project(":playback-core"))
+    api(project(":spatial-sdk"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation(libs.json)
     implementation("uk.co.caprica:vlcj:4.11.0")

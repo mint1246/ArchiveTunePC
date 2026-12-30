@@ -102,6 +102,7 @@ import moe.rukamori.archivetune.playback.desktop.DesktopCrossfadeConfiguration
 import moe.rukamori.archivetune.playback.desktop.DesktopCrossfadeControl
 import moe.rukamori.archivetune.playback.desktop.DesktopEqualizerCapabilities
 import moe.rukamori.archivetune.playback.desktop.DesktopEqualizerProfile
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import moe.rukamori.archivetune.sdk.settings.DesktopSettingsPolicy
 import moe.rukamori.archivetune.sdk.settings.DesktopSettingsSession
 import moe.rukamori.archivetune.sdk.settings.LyricsProviderToggleResult
@@ -381,6 +382,50 @@ fun DesktopSettingsPanel(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                HorizontalDivider()
+                ToggleRow(
+                    "3D Spatial Audio (Neural)",
+                    settings.spatialAudioEnabled,
+                    Icons.Rounded.GraphicEq,
+                ) { enabled ->
+                    update { it.copy(spatialAudioEnabled = enabled) }
+                    scope.launch {
+                        runCatching {
+                            audioEffects?.setSpatialAudio(
+                                SpatializerSettings(
+                                    enabled = enabled,
+                                    strength = settings.spatialAudioStrength,
+                                ),
+                            )
+                        }.onFailure { error = it.message ?: "Could not update 3D spatial audio." }
+                    }
+                }
+                Text(
+                    "Real-time streaming MobileSpatialNet v3 binaural 3D soundstage with crisp highs and rock-steady centered vocals. Downloads a ~350 KB model once from R2; works live without downloading full songs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (settings.spatialAudioEnabled) {
+                    val widthPct = (settings.spatialAudioStrength * 100f).roundToInt().coerceIn(0, 100)
+                    SettingSlider("Spatial soundstage width", "$widthPct%", Icons.Rounded.GraphicEq)
+                    Slider(
+                        value = settings.spatialAudioStrength,
+                        onValueChange = { value ->
+                            val clamped = value.coerceIn(0f, 1f)
+                            update { it.copy(spatialAudioStrength = clamped) }
+                            scope.launch {
+                                runCatching {
+                                    audioEffects?.setSpatialAudio(
+                                        SpatializerSettings(enabled = true, strength = clamped),
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        valueRange = 0f..1f,
+                        steps = 19,
+                    )
+                }
                 HorizontalDivider()
                 ToggleRow(
                     "Crossfade between tracks",

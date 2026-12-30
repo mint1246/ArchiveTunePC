@@ -197,6 +197,9 @@ import moe.rukamori.archivetune.constants.ScrobbleMinSongDurationKey
 import moe.rukamori.archivetune.constants.ShowLyricsKey
 import moe.rukamori.archivetune.constants.SkipSilenceKey
 import moe.rukamori.archivetune.constants.SmartTrimmerKey
+import moe.rukamori.archivetune.constants.SpatialAudioEnabledKey
+import moe.rukamori.archivetune.constants.SpatialAudioStrengthKey
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import moe.rukamori.archivetune.constants.StopMusicOnTaskClearKey
 import moe.rukamori.archivetune.constants.TogetherClientIdKey
 import moe.rukamori.archivetune.constants.WakelockKey
@@ -1757,6 +1760,12 @@ class MusicService :
             val volume = (prefs[PlayerVolumeKey] ?: 1f).coerceIn(0f, 1f)
             val offload = prefs[AudioOffload] ?: false
             val crossfadePrefEnabled = prefs[CrossfadeEnabledKey] ?: false
+            val spatialPrefEnabled = prefs[SpatialAudioEnabledKey] ?: false
+            val spatialPrefStrength = prefs[SpatialAudioStrengthKey] ?: 0.70f
+            spatializerRuntime.updateSettings(
+                SpatializerSettings(enabled = spatialPrefEnabled, strength = spatialPrefStrength),
+                scope,
+            )
             val preferredOutputId = prefs[PreferredAudioOutputKey]
             val persistedPlaybackParameters =
                 PlaybackParameterPersistence.sanitize(
@@ -1766,7 +1775,7 @@ class MusicService :
             withContext(Dispatchers.Main) {
                 player.repeatMode = repeatMode
                 playerVolume.value = volume
-                updateAudioOffload(offload && !crossfadePrefEnabled)
+                updateAudioOffload(offload && !crossfadePrefEnabled && !spatialPrefEnabled)
                 val outputResolution = audioOutputResolver.selectPreferredDevice(preferredOutputId)
                 applyPreferredAudioDevice(outputResolution.preferredDevice)
                 if (outputResolution.selectionDropped) {
@@ -1926,11 +1935,12 @@ class MusicService :
         combine(
             dataStore.data.map { it[AudioOffload] ?: false },
             dataStore.data.map { it[CrossfadeEnabledKey] ?: false },
-        ) { offloadEnabled, crossfadeEnabled ->
-            offloadEnabled to crossfadeEnabled
+            dataStore.data.map { it[SpatialAudioEnabledKey] ?: false },
+        ) { offloadEnabled, crossfadeEnabled, spatialEnabled ->
+            Triple(offloadEnabled, crossfadeEnabled, spatialEnabled)
         }.distinctUntilChanged()
-            .collectLatest(scope) { (offloadEnabled, crossfadeEnabled) ->
-                val effectiveOffload = offloadEnabled && !crossfadeEnabled
+            .collectLatest(scope) { (offloadEnabled, crossfadeEnabled, spatialEnabled) ->
+                val effectiveOffload = offloadEnabled && !crossfadeEnabled && !spatialEnabled
                 updateAudioOffload(effectiveOffload)
                 if (effectiveOffload) {
                     val skipSilenceEnabled = dataStore.get(SkipSilenceKey, false)
@@ -1939,6 +1949,16 @@ class MusicService :
                         localPlayer.skipSilenceEnabled = false
                     }
                 }
+            }
+
+        combine(
+            dataStore.data.map { it[SpatialAudioEnabledKey] ?: false },
+            dataStore.data.map { it[SpatialAudioStrengthKey] ?: 0.70f },
+        ) { enabled, strength ->
+            SpatializerSettings(enabled = enabled, strength = strength).normalized()
+        }.distinctUntilChanged()
+            .collectLatest(scope) { spatialSettings ->
+                spatializerRuntime.updateSettings(spatialSettings, scope)
             }
 
         combine(dataStore.data, togetherSessionState) { prefs, togetherState ->
@@ -8869,6 +8889,10 @@ if (
             bufferForPlaybackAfterRebufferMs = CROSSFADE_MIN_BUFFER_BEFORE_START_MS.toInt(),
         )
 
+    private val spatializerRuntime: AndroidSpatializerRuntime by lazy {
+        AndroidSpatializerRuntime(applicationContext)
+    }
+
     private fun createRenderersFactory() =
         object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -8881,6 +8905,7 @@ if (
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessorChain(
                     DefaultAudioSink.DefaultAudioProcessorChain(
+                        arrayOf(NeuralSpatializerAudioProcessor(spatializerRuntime)),
                         SilenceSkippingAudioProcessor(
                             1_500_000L,
                             0.35f,

@@ -11,7 +11,9 @@ package moe.rukamori.archivetune.shared
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.annotation.ExperimentalCoilApi
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.cValue
+import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -48,10 +50,14 @@ import platform.Foundation.NSURLSession
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUUID
 import platform.Foundation.NSUserDomainMask
+import platform.Foundation.create
+import platform.Foundation.dataWithContentsOfFile
 import platform.Foundation.dataWithContentsOfURL
 import platform.Foundation.downloadTaskWithRequest
 import platform.Foundation.setValue
 import platform.Foundation.stringWithContentsOfFile
+import platform.Foundation.writeToFile
+import platform.posix.memcpy
 import platform.UIKit.*
 import platform.UniformTypeIdentifiers.UTTypeAudio
 import platform.UniformTypeIdentifiers.UTTypeJSON
@@ -620,6 +626,27 @@ internal class IosPlatformBridge : MusicPlatformBridge {
             val rel = name as? String ?: return@forEach
             fm.removeItemAtPath("$dirPath/$rel", error = null)
         }
+    }
+
+    override fun readCachedSpatialModelBytes(): ByteArray? {
+        val path = "${appSupportSubdir("models")}/${moe.rukamori.archivetune.spatial.SpatializerModelSpec.FILE}"
+        val data = NSData.dataWithContentsOfFile(path) ?: return null
+        val len = data.length.toInt()
+        if (len <= 0) return null
+        val out = ByteArray(len)
+        out.usePinned { pinned ->
+            memcpy(pinned.addressOf(0), data.bytes, data.length)
+        }
+        return out
+    }
+
+    override fun writeCachedSpatialModelBytes(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val path = "${appSupportSubdir("models")}/${moe.rukamori.archivetune.spatial.SpatializerModelSpec.FILE}"
+        val nsData = bytes.usePinned { pinned ->
+            NSData.create(bytes = pinned.addressOf(0), length = bytes.size.toULong())
+        }
+        nsData.writeToFile(path, atomically = true)
     }
 
     private companion object {

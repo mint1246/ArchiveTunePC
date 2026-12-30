@@ -166,6 +166,26 @@
       "sha256": "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca",
       "backend": "cpu",
       "format": "onnx"
+    },
+    "spatializer": {
+      "version": "mobile-spatialnet-v3-stream-v1",
+      "file": "mobile-spatialnet-v3-stream.nsm",
+      "size": 347130,
+      "sha256": "e5f4fde94a8ecc39772061e6729e91a6739c511df7ed8d540a186c2d2704f92e",
+      "backend": "kmp-streaming-cpu",
+      "format": "nsm1",
+      "sampleRate": 48000,
+      "nFft": 1024,
+      "hopLength": 512,
+      "nErb": 64,
+      "wideYExpansion": true,
+      "assets": {
+        "onnx": {
+          "file": "mobile-spatialnet-v3-fp32.onnx",
+          "size": 1027297,
+          "sha256": "e2a1f0fae70c422eba501f7faec77b29657f85993137ad373e24225aa81b55e5"
+        }
+      }
     }
   }
 }

@@ -46,6 +46,8 @@ import moe.rukamori.archivetune.playback.desktop.VlcjPlaybackController
 import moe.rukamori.archivetune.playback.desktop.PlaybackQueueStore
 import moe.rukamori.archivetune.playback.desktop.stream.DesktopStreamDiagnostics
 import moe.rukamori.archivetune.playback.desktop.stream.DesktopStreamSourceResolver
+import moe.rukamori.archivetune.spatial.SpatializerModelWeights
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import moe.rukamori.archivetune.windowsmedia.PlaybackMediaCommandRouter
 import moe.rukamori.archivetune.windowsmedia.MediaCommand
 import moe.rukamori.archivetune.windowsmedia.WindowsGlobalKeyBinding
@@ -155,6 +157,14 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
         onStreamHttpFailure = streamSourceResolver::recoverFromStreamHttpFailure,
         initialAudioOutputDeviceId = settings.snapshot().audioOutputDeviceId,
         initialPitchSemitones = settings.snapshot().pitchSemitones,
+        spatialWeightsProvider = {
+            val bundle = DesktopModelRuntime.ensureModel(
+                directory = DesktopStemStorage.modelsDirectory(runtime.paths),
+                spec = DesktopModels.SPATIALIZER,
+                manifestUrl = DesktopBuildInfo.MODEL_MANIFEST_URL,
+            )
+            SpatializerModelWeights.parse(java.nio.file.Files.readAllBytes(bundle.model))
+        },
     )
     val stems = DesktopStemCoordinator(
         playback = VlcjStemPlaybackBridge(playback),
@@ -456,6 +466,14 @@ class DesktopMusicServices(private val runtime: DesktopRuntime) : AutoCloseable 
             playback.setShuffleEnabled(restored.shuffleEnabled)
             playback.audioEffects.applyEqualizer(restored.equalizer.toPlaybackProfile())
             playback.audioEffects.setLoudnessNormalizationEnabled(restored.loudnessNormalizationEnabled)
+            if (restored.spatialAudioEnabled) {
+                playback.audioEffects.setSpatialAudio(
+                    SpatializerSettings(
+                        enabled = restored.spatialAudioEnabled,
+                        strength = restored.spatialAudioStrength,
+                    ),
+                )
+            }
             playback.setCrossfadeConfiguration(
                 DesktopCrossfadeConfiguration(
                     enabled = restored.crossfadeEnabled,

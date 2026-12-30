@@ -133,6 +133,8 @@ data class DesktopSettings(
     val speed: Float = 1f,
     val pitchSemitones: Float = 0f,
     val loudnessNormalizationEnabled: Boolean = false,
+    val spatialAudioEnabled: Boolean = false,
+    val spatialAudioStrength: Float = 0.70f,
     val crossfadeEnabled: Boolean = false,
     val crossfadeDurationSeconds: Float = 5f,
     /** Preserve seamless album sequencing by skipping crossfade between tracks from the same album. */
@@ -240,6 +242,8 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
                 speed = values.getProperty("playback.speed")?.toFloatOrNull() ?: 1f,
                 pitchSemitones = values.getProperty("playback.pitchSemitones")?.toFloatOrNull() ?: 0f,
                 loudnessNormalizationEnabled = values.getProperty("playback.loudnessNormalization")?.toBooleanStrictOrNull() ?: false,
+                spatialAudioEnabled = values.getProperty("playback.spatialAudio.enabled")?.toBooleanStrictOrNull() ?: false,
+                spatialAudioStrength = (values.getProperty("playback.spatialAudio.strength")?.toFloatOrNull() ?: 0.70f).coerceIn(0f, 1f),
                 crossfadeEnabled = values.getProperty("playback.crossfade.enabled")?.toBooleanStrictOrNull() ?: false,
                 crossfadeDurationSeconds = values.getProperty("playback.crossfade.durationSeconds")?.toFloatOrNull() ?: 5f,
                 crossfadeGaplessAlbumTransitions = values.getProperty("playback.crossfade.gaplessAlbumTransitions")?.toBooleanStrictOrNull() ?: true,
@@ -311,6 +315,8 @@ class DesktopSettingsStore(file: Path) : AutoCloseable {
             setProperty("playback.speed", settings.speed.toString())
             setProperty("playback.pitchSemitones", settings.pitchSemitones.toString())
             setProperty("playback.loudnessNormalization", settings.loudnessNormalizationEnabled.toString())
+            setProperty("playback.spatialAudio.enabled", settings.spatialAudioEnabled.toString())
+            setProperty("playback.spatialAudio.strength", settings.spatialAudioStrength.coerceIn(0f, 1f).toString())
             setProperty("playback.crossfade.enabled", settings.crossfadeEnabled.toString())
             setProperty("playback.crossfade.durationSeconds", settings.crossfadeDurationSeconds.toString())
             setProperty("playback.crossfade.gaplessAlbumTransitions", settings.crossfadeGaplessAlbumTransitions.toString())

@@ -8,6 +8,7 @@
 package moe.rukamori.archivetune.playback.desktop
 
 import java.util.concurrent.atomic.AtomicReference
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.player.base.MediaPlayer
 
@@ -31,6 +32,9 @@ interface DesktopAudioEffects {
 
     /** Local-only output correction; does not alter PlaybackSnapshot.volume. */
     suspend fun setLoudnessNormalizationEnabled(enabled: Boolean)
+
+    /** Live streaming 3D neural spatializer settings (no full-song download required). */
+    suspend fun setSpatialAudio(settings: SpatializerSettings) = Unit
 }
 
 internal interface EqualizerBackend {
@@ -48,6 +52,7 @@ internal interface EqualizerBackend {
  */
 internal class VlcjAudioEffects(
     private val applyLoudnessNormalizationEnabled: suspend (Boolean) -> Unit = {},
+    private val applySpatialAudio: suspend (SpatializerSettings) -> Unit = {},
     private val ensureBackend: suspend () -> EqualizerBackend,
 ) : DesktopAudioEffects {
     private val desiredProfile = AtomicReference(DesktopEqualizerProfile())
@@ -67,6 +72,10 @@ internal class VlcjAudioEffects(
 
     override suspend fun setLoudnessNormalizationEnabled(enabled: Boolean) {
         applyLoudnessNormalizationEnabled(enabled)
+    }
+
+    override suspend fun setSpatialAudio(settings: SpatializerSettings) {
+        applySpatialAudio(settings.normalized())
     }
 
     fun attach(attached: EqualizerBackend) {

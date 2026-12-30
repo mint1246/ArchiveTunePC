@@ -116,6 +116,8 @@ data class MusicSettings(
     val crossfadeGapless: Boolean = true,
     val audioNormalization: Boolean = true,
     val skipSilence: Boolean = false,
+    val spatialAudioEnabled: Boolean = false,
+    val spatialAudioStrength: Float = 0.70f,
     val autoDownloadOnLike: Boolean = false,
     val keepScreenAwake: Boolean = false,
     val sponsorBlockEnabled: Boolean = false,

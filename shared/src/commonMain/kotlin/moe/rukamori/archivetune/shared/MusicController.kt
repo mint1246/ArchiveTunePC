@@ -24,6 +24,7 @@ import moe.rukamori.archivetune.sdk.discovery.DiscoveryContentCache
 import moe.rukamori.archivetune.sdk.discovery.DiscoveryFanOut
 import moe.rukamori.archivetune.sdk.discovery.DiscoveryKeys
 import moe.rukamori.archivetune.sdk.lifecycle.SdkLifecycle
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 
 data class MusicUiState(
     val query: String = "",
@@ -58,6 +59,7 @@ class MusicController(
     val social: MusicSocialController? = null,
     val news: MusicNewsController? = null,
     val platformBridge: MusicPlatformBridge = NoOpPlatformBridge,
+    spatialHttpClient: io.ktor.client.HttpClient? = null,
 ) : AutoCloseable {
     constructor(
         catalog: MusicCatalog,
@@ -69,6 +71,7 @@ class MusicController(
         social: MusicSocialController? = null,
         news: MusicNewsController? = null,
         platformBridge: MusicPlatformBridge = NoOpPlatformBridge,
+        spatialHttpClient: io.ktor.client.HttpClient? = null,
     ) : this(
         catalog = catalog,
         player = IosEnginePlayerBridge(engine, scope),
@@ -79,6 +82,7 @@ class MusicController(
         social = social,
         news = news,
         platformBridge = platformBridge,
+        spatialHttpClient = spatialHttpClient,
     ) {
         engine.bindRemoteCommands(
             IosRemoteCommandHandlers(
@@ -98,6 +102,8 @@ class MusicController(
 
     private val lifecycle = SdkLifecycle.forScope(scope)
     private val applicationScope = lifecycle.scope()
+    private val spatialModelLoader = SharedSpatializerModelLoader(spatialHttpClient, platformBridge)
+    private var spatialLoadJob: Job? = null
     private var youtubeListenRepeat = 0L
     private val youtubeListenClock = kotlin.time.TimeSource.Monotonic.markNow()
     private fun youtubeListenEnabled(): Boolean = libraryController?.state?.value?.settings?.let {
@@ -219,6 +225,7 @@ class MusicController(
                         syncRemoteNavigationAvailability()
                         mutableState.update { it.copy(queue = restoredQueue, queueIndex = restoredIndex) }
                     }
+                    syncSpatialAudio(settings)
                 }
             }
         }
@@ -1250,8 +1257,33 @@ class MusicController(
         catalog.setAudioQuality(updated.audioQuality)
         lyricsController?.setProviderPreferences(updated.enableYouLyPlus, updated.enableLrclib)
         platformBridge.setKeepScreenAwake(updated.keepScreenAwake)
+        syncSpatialAudio(updated)
         if (updated.playbackSpeed != playbackOptions.value.speed) {
             setSpeed(updated.playbackSpeed)
+        }
+    }
+
+    private fun syncSpatialAudio(settings: MusicSettings) {
+        val spatial = SpatializerSettings(
+            enabled = settings.spatialAudioEnabled,
+            strength = settings.spatialAudioStrength,
+        ).normalized()
+        val cached = spatialModelLoader.cachedOrNull()
+        player.setSpatialAudio(spatial, cached)
+        if (spatial.enabled && cached == null && spatialLoadJob?.isActive != true) {
+            spatialLoadJob = applicationScope.launch {
+                val weights = runCatching { spatialModelLoader.ensureWeights() }.getOrNull() ?: return@launch
+                if (!lifecycle.isClosed) {
+                    val latest = libraryController?.state?.value?.settings ?: settings
+                    player.setSpatialAudio(
+                        SpatializerSettings(
+                            enabled = latest.spatialAudioEnabled,
+                            strength = latest.spatialAudioStrength,
+                        ).normalized(),
+                        weights,
+                    )
+                }
+            }
         }
     }
 
@@ -1500,6 +1532,10 @@ private class IosEnginePlayerBridge(
 
     override fun setSpeed(speed: Float) = engine.setSpeed(speed)
     override fun setVolume(volume: Float) = engine.setVolume(volume)
+    override fun setSpatialAudio(
+        settings: SpatializerSettings,
+        weights: moe.rukamori.archivetune.spatial.SpatializerModelWeights?,
+    ) = engine.setSpatialAudio(settings, weights)
 
     override fun stop() {
         loadedTrack = null

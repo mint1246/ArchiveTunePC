@@ -61,6 +61,8 @@ import moe.rukamori.archivetune.constants.PlayerStreamClient
 import moe.rukamori.archivetune.constants.PlayerStreamClientKey
 import moe.rukamori.archivetune.constants.SeekExtraSeconds
 import moe.rukamori.archivetune.constants.SkipSilenceKey
+import moe.rukamori.archivetune.constants.SpatialAudioEnabledKey
+import moe.rukamori.archivetune.constants.SpatialAudioStrengthKey
 import moe.rukamori.archivetune.constants.StopMusicOnTaskClearKey
 import moe.rukamori.archivetune.constants.WakelockKey
 import moe.rukamori.archivetune.sponsorblock.DEFAULT_SPONSOR_BLOCK_API_URL
@@ -199,6 +201,16 @@ fun PlayerSettings(navController: NavController) {
         rememberPreference(
             AudioOffload,
             defaultValue = false,
+        )
+    val (spatialAudioEnabled, onSpatialAudioEnabledChange) =
+        rememberPreference(
+            SpatialAudioEnabledKey,
+            defaultValue = false,
+        )
+    val (spatialAudioStrength, onSpatialAudioStrengthChange) =
+        rememberPreference(
+            SpatialAudioStrengthKey,
+            defaultValue = 0.70f,
         )
 
     val (seekExtraSeconds, onSeekExtraSeconds) =
@@ -510,6 +522,41 @@ fun PlayerSettings(navController: NavController) {
 
                 item {
                     SwitchPreference(
+                        title = { Text(stringResource(R.string.spatial_audio)) },
+                        description = stringResource(R.string.spatial_audio_desc),
+                        icon = { Icon(painterResource(R.drawable.graphic_eq), null) },
+                        checked = spatialAudioEnabled,
+                        onCheckedChange = { enabled ->
+                            onSpatialAudioEnabledChange(enabled)
+                            if (enabled && audioOffload) {
+                                onAudioOffloadChange(false)
+                            }
+                        },
+                    )
+                }
+
+                item(visible = spatialAudioEnabled) {
+                    val context = LocalContext.current
+                    val widthText =
+                        remember(context) {
+                            { value: Int -> context.getString(R.string.percentage_format, value) }
+                        }
+                    NumberPickerPreference(
+                        title = { Text(stringResource(R.string.spatial_audio_width)) },
+                        icon = { Icon(painterResource(R.drawable.equalizer), null) },
+                        value = (spatialAudioStrength * 100f).toInt().coerceIn(0, 100),
+                        onValueChange = { pct ->
+                            onSpatialAudioStrengthChange((pct.coerceIn(0, 100) / 100f))
+                        },
+                        minValue = 0,
+                        maxValue = 100,
+                        valueText = widthText,
+                        isEnabled = spatialAudioEnabled,
+                    )
+                }
+
+                item {
+                    SwitchPreference(
                         title = { Text(stringResource(R.string.audio_offload)) },
                         description = stringResource(R.string.audio_offload_desc),
                         icon = { Icon(painterResource(R.drawable.speed), null) },
@@ -519,6 +566,7 @@ fun PlayerSettings(navController: NavController) {
                             if (enabled) {
                                 onSkipSilenceChange(false)
                                 onCrossfadeEnabledChange(false)
+                                onSpatialAudioEnabledChange(false)
                             }
                         },
                     )

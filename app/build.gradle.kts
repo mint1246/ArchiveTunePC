@@ -470,6 +470,7 @@ dependencies {
     implementation(project(":discovery-sdk"))
     implementation(project(":download-sdk"))
     implementation(project(":equalizer-sdk"))
+    implementation(project(":spatial-sdk"))
     implementation(project(":local-media-sdk"))
     implementation(project(":lyrics-sdk"))
     implementation(project(":lyrics-timeline"))

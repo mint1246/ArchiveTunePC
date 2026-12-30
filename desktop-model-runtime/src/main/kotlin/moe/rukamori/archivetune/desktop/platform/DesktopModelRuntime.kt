@@ -171,6 +171,17 @@ object DesktopModels {
             sha256 = "22620917f12eccb0b3a5193ad901d15412e48d5212bbc8b752520c4c6babd5a6",
             modelPathEnvironment = "ARCHIVETUNE_LINK_SCORER_MODEL",
         )
+
+    val SPATIALIZER =
+        DesktopModelSpec(
+            id = "spatializer",
+            manifestKey = "spatializer",
+            version = "mobile-spatialnet-v3-stream-v1",
+            file = "mobile-spatialnet-v3-stream.nsm",
+            size = 347_130L,
+            sha256 = "e5f4fde94a8ecc39772061e6729e91a6739c511df7ed8d540a186c2d2704f92e",
+            modelPathEnvironment = "ARCHIVETUNE_SPATIALIZER_MODEL",
+        )
 }
 
 data class DesktopModelManifestAsset(

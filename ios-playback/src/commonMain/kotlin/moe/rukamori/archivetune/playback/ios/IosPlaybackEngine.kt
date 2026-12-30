@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.StateFlow
 import moe.rukamori.archivetune.playback.api.PlaybackFailure
 import moe.rukamori.archivetune.playback.api.PlaybackItem
 import moe.rukamori.archivetune.playback.api.ResolvedPlaybackSource
+import moe.rukamori.archivetune.spatial.SpatializerModelWeights
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 
 /** Transport state reported by an underlying iOS media player implementation. */
 data class IosEngineState(
@@ -59,5 +61,6 @@ interface IosPlaybackEngine : AutoCloseable {
     fun seekTo(positionMs: Long)
     fun setSpeed(speed: Float) {}
     fun setVolume(volume: Float) {}
+    fun setSpatialAudio(settings: SpatializerSettings, weights: SpatializerModelWeights?) {}
     fun stop()
 }

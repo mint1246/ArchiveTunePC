@@ -1,6 +1,8 @@
 package moe.rukamori.archivetune.shared
 
 import kotlinx.coroutines.flow.StateFlow
+import moe.rukamori.archivetune.spatial.SpatializerModelWeights
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import moe.rukamori.archivetune.playback.api.PlaybackAlbum
 import moe.rukamori.archivetune.playback.api.PlaybackArtist
 import moe.rukamori.archivetune.playback.api.PlaybackFailure
@@ -197,6 +199,7 @@ interface PlayerEngine : AutoCloseable {
     fun seekTo(positionMs: Long)
     fun setSpeed(speed: Float) {}
     fun setVolume(volume: Float) {}
+    fun setSpatialAudio(settings: SpatializerSettings, weights: SpatializerModelWeights?) {}
     fun stop()
     override fun close()
 }

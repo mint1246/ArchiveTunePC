@@ -62,6 +62,10 @@ interface MusicPlatformBridge {
     fun computeStorageUsage(): MusicStorageUsage = MusicStorageUsage()
     fun clearImageCache() {}
     fun clearAudioCache() {}
+
+    /** Optional persistent byte cache for verified R2 neural spatializer weights. */
+    fun readCachedSpatialModelBytes(): ByteArray? = null
+    fun writeCachedSpatialModelBytes(bytes: ByteArray) {}
 }
 
 object NoOpPlatformBridge : MusicPlatformBridge

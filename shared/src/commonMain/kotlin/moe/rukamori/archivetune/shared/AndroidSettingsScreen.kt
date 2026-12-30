@@ -714,6 +714,30 @@ private fun PlaybackSettingsPage(controller: MusicController, settings: MusicSet
                 onCheckedChange = { v -> controller.updateSettings { it.copy(skipSilence = v) } },
             )
         }
+        item {
+            AndroidSwitchPreference(
+                title = "3D Spatial Audio (Neural)",
+                subtitle = "Real-time streaming 3D soundstage (~350 KB model downloaded once)",
+                checked = settings.spatialAudioEnabled,
+                icon = Res.drawable.graphic_eq,
+                onCheckedChange = { v -> controller.updateSettings { it.copy(spatialAudioEnabled = v) } },
+            )
+        }
+        if (settings.spatialAudioEnabled) {
+            item {
+                AndroidSliderPreference(
+                    title = "Spatial soundstage width",
+                    valueText = "${(settings.spatialAudioStrength * 100f).roundToInt()}%",
+                    value = settings.spatialAudioStrength,
+                    valueRange = 0f..1f,
+                    steps = 19,
+                    icon = Res.drawable.equalizer,
+                    onValueChange = { v ->
+                        controller.updateSettings { it.copy(spatialAudioStrength = v.coerceIn(0f, 1f)) }
+                    },
+                )
+            }
+        }
         item { AndroidPreferenceGroupHeader("Crossfade") }
         item {
             AndroidSwitchPreference(

@@ -20,6 +20,8 @@ import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.playback.api.PlaybackFailure
 import moe.rukamori.archivetune.playback.api.PlaybackItem
 import moe.rukamori.archivetune.playback.api.ResolvedPlaybackSource
+import moe.rukamori.archivetune.spatial.SpatializerModelWeights
+import moe.rukamori.archivetune.spatial.SpatializerSettings
 import platform.AVFAudio.AVAudioSession
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
 import platform.AVFAudio.AVAudioSessionInterruptionNotification
@@ -129,6 +131,8 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
     private var artworkGraceTimer: NSTimer? = null
     private var expandedBufferGeneration: Long = -1L
     private var disabledVideoTracksGeneration: Long = -1L
+    private val spatialTapState = IosSpatialTapState()
+    private var spatialTapAttachedGeneration: Long = -1L
 
     init {
         inBackground = platform.UIKit.UIApplication.sharedApplication.applicationState ==
@@ -247,8 +251,12 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
         artworkGraceTimer = null
         pendingArtworkItem = item
         pendingArtworkGeneration = generation
+        spatialTapAttachedGeneration = -1L
         player.replaceCurrentItemWithPlayerItem(avItem)
         scheduleDeferredNowPlayingArtwork(expectedGeneration = generation)
+        if (spatialTapState.isReadyAndEnabled()) {
+            attachSpatialTapIfNeeded(avItem, expectedGeneration = generation)
+        }
 
         val clampedStart = startPositionMs.coerceAtLeast(0L)
         val initialDuration = item.metadata.durationHintMs?.coerceAtLeast(0L) ?: 0L
@@ -342,6 +350,25 @@ class AvFoundationPlaybackEngine : IosPlaybackEngine {
 
     override fun setVolume(volume: Float) {
         if (!closed && volume.isFinite()) player.volume = volume.coerceIn(0f, 1f)
+    }
+
+    override fun setSpatialAudio(settings: SpatializerSettings, weights: SpatializerModelWeights?) {
+        if (closed) return
+        spatialTapState.update(settings, weights)
+        val activeItem = currentItem
+        if (activeItem != null && spatialTapState.isReadyAndEnabled() && spatialTapAttachedGeneration != generation) {
+            attachSpatialTapIfNeeded(activeItem, expectedGeneration = generation)
+        }
+    }
+
+    private fun attachSpatialTapIfNeeded(avItem: AVPlayerItem, expectedGeneration: Long) {
+        if (spatialTapAttachedGeneration == expectedGeneration) return
+        IosSpatialAudioTap.attachAsync(
+            item = avItem,
+            state = spatialTapState,
+            isStillCurrent = { !closed && isCurrent(expectedGeneration, avItem) },
+            onAttached = { spatialTapAttachedGeneration = expectedGeneration },
+        )
     }
 
     override fun pause() {

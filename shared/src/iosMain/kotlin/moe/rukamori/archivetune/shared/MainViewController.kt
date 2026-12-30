@@ -143,6 +143,7 @@ private object IosServices {
             social = social,
             news = news,
             platformBridge = platformBridge,
+            spatialHttpClient = sharedHttpClient,
         ),
     )
 
